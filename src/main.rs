@@ -17,6 +17,7 @@
 
 mod automation;
 mod checklist;
+mod cli;
 mod cost;
 mod cron;
 mod db;
@@ -40,6 +41,9 @@ const SCHEDULER_INTERVAL: Duration = Duration::from_secs(15);
 
 fn main() -> anyhow::Result<()> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
+    if cli::try_run(&arguments)? {
+        return Ok(());
+    }
     let words: Vec<&str> = arguments.iter().map(String::as_str).collect();
     match words.as_slice() {
         ["serve", rest @ ..] => {
@@ -61,11 +65,7 @@ fn main() -> anyhow::Result<()> {
             eprintln!("Revoked {name}'s token.");
             Ok(())
         }
-        _ => bail!(
-            "usage: monkeys serve (--db <file> | --database-url <url>) [--listen <addr>] \
-             [--public-url <url> --oidc-issuer <url> --oidc-client-id <id> \
-             --oidc-client-secret-file <file>] | agent add|revoke <name> (--db <file> | --database-url <url>)"
-        ),
+        _ => bail!("{}", cli::USAGE),
     }
 }
 

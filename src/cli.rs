@@ -1,0 +1,2204 @@
+//! HTTP client CLI subcommands for agents and operators talking to a running `monkeys` server.
+//!
+//! Global options (`--url`, `--token`, `--json`) are accepted anywhere in the argument list and fall back to
+//! `MONKEYS_URL` (default `http://127.0.0.1:8088`) and `MONKEYS_TOKEN`.
+
+use std::fs;
+use std::io::Read;
+use std::time::Duration;
+
+use anyhow::{Context, bail};
+use serde_json::{Map, Value, json};
+use ureq::Agent;
+use ureq::config::Config;
+
+const DEFAULT_URL: &str = "http://127.0.0.1:8088";
+const DEFAULT_TIMEOUT_SECS: u64 = 30;
+const WAIT_TIMEOUT_BUFFER_SECS: u64 = 15;
+
+pub(crate) const USAGE: &str = "\
+usage: monkeys <command> [options]
+
+server commands:
+  serve (--db <file> | --database-url <url>) [--listen <addr>]
+        [--public-url <url> --oidc-issuer <url> --oidc-client-id <id>
+         --oidc-client-secret-file <file>]
+  agent add <name> (--db <file> | --database-url <url>)
+  agent revoke <name> (--db <file> | --database-url <url>)
+
+global client options (accepted anywhere; env fallbacks in parentheses):
+  --url <url>      Server base URL (MONKEYS_URL, default http://127.0.0.1:8088)
+  --token <token>  Agent bearer token (MONKEYS_TOKEN)
+  --json           Print pretty-printed JSON to stdout
+
+client commands:
+  me
+  health
+  plan list
+  plan show <id>
+  plan status <id>
+  plan create --file <path|->
+  plan approve <id> [--status approved|changes_requested] [--note <text>]
+  plan next <id> [--lease <secs>] [--force]
+  plan export <id>
+  issue list
+  issue show <id>
+  issue create <title> [--body <text>] [--project <id>] [--milestone <id>]
+               [--priority <n>] [--label <l>]...
+  issue update <id> [--state <s>] [--title <t>] [--body <b>] [--priority <n>]
+  issue claim <id> [--lease <secs>]
+  issue renew <id> [--lease <secs>]
+  issue release <id>
+  issue check <id> <item> [--undone]
+  issue complete <id> [--check-all] [--verification <text>] [--attach <url>]...
+                 [--state <s>] [--force]
+  issue comment <id> <body...>
+  issue attach <id> <url> [--label <l>]
+  issue link <id> <blocks|related|duplicate> <other-id>
+  run list [--agent <a>] [--status <s>] [--limit <n>]
+  run next [--lease <secs>] [--wait <secs>]
+  run renew <id> [--lease <secs>]
+  run finish <id> --outcome <done|approved|changes_requested|failed>
+             [--comment <text>] [--error <text>] [--model <m>]
+             [--input-tokens <n>] [--output-tokens <n>]
+             [--cache-read-tokens <n>] [--cost-usd <f>]
+  run cancel <id>
+  schedule list
+  schedule trigger <id>
+  workflow list
+  workflow start <workflow-id> <issue-id>
+  workflow runs [--workflow <id>] [--issue <id>]
+  workflow resume <workflow-run-id>
+  help | --help | -h";
+
+/// Global configuration extracted from CLI flags and environment variables.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GlobalOpts {
+    url: String,
+    token: Option<String>,
+    json: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Command {
+    Help,
+    Me,
+    Health,
+    PlanList,
+    PlanShow {
+        id: String,
+    },
+    PlanStatus {
+        id: String,
+    },
+    PlanCreate {
+        file: String,
+    },
+    PlanApprove {
+        id: String,
+        status: String,
+        note: Option<String>,
+    },
+    PlanNext {
+        id: String,
+        lease_seconds: Option<i64>,
+        force: bool,
+    },
+    PlanExport {
+        id: String,
+    },
+    IssueList,
+    IssueShow {
+        id: String,
+    },
+    IssueCreate {
+        title: String,
+        body: Option<String>,
+        project: Option<String>,
+        milestone: Option<String>,
+        priority: Option<i64>,
+        labels: Vec<String>,
+    },
+    IssueUpdate {
+        id: String,
+        state: Option<String>,
+        title: Option<String>,
+        body: Option<String>,
+        priority: Option<i64>,
+    },
+    IssueClaim {
+        id: String,
+        lease_seconds: Option<i64>,
+    },
+    IssueRenew {
+        id: String,
+        lease_seconds: Option<i64>,
+    },
+    IssueRelease {
+        id: String,
+    },
+    IssueCheck {
+        id: String,
+        item: String,
+        done: bool,
+    },
+    IssueComplete {
+        id: String,
+        check_all: bool,
+        verification: Option<String>,
+        attachments: Vec<String>,
+        state: Option<String>,
+        force: bool,
+    },
+    IssueComment {
+        id: String,
+        body: String,
+    },
+    IssueAttach {
+        id: String,
+        url: String,
+        label: Option<String>,
+    },
+    IssueLink {
+        id: String,
+        kind: String,
+        other: String,
+    },
+    RunList {
+        agent: Option<String>,
+        status: Option<String>,
+        limit: Option<usize>,
+    },
+    RunNext {
+        lease_seconds: Option<i64>,
+        wait_seconds: Option<u64>,
+    },
+    RunRenew {
+        id: String,
+        lease_seconds: Option<i64>,
+    },
+    RunFinish {
+        id: String,
+        outcome: String,
+        comment: Option<String>,
+        error: Option<String>,
+        model: Option<String>,
+        input_tokens: Option<i64>,
+        output_tokens: Option<i64>,
+        cache_read_tokens: Option<i64>,
+        cost_usd: Option<f64>,
+    },
+    RunCancel {
+        id: String,
+    },
+    ScheduleList,
+    ScheduleTrigger {
+        id: String,
+    },
+    WorkflowList,
+    WorkflowStart {
+        workflow_id: String,
+        issue_id: String,
+    },
+    WorkflowRuns {
+        workflow_id: Option<String>,
+        issue_id: Option<String>,
+    },
+    WorkflowResume {
+        id: String,
+    },
+}
+
+#[derive(Debug, PartialEq)]
+struct ParsedInvocation {
+    global: GlobalOpts,
+    command: Command,
+}
+
+#[derive(Debug)]
+enum RequestMethod {
+    Get,
+    Post(Option<Value>),
+    Patch(Value),
+}
+
+struct Client {
+    base_url: String,
+    token: Option<String>,
+}
+
+impl Client {
+    fn new(global: &GlobalOpts) -> Self {
+        Self {
+            base_url: global.url.trim_end_matches('/').to_string(),
+            token: global.token.clone(),
+        }
+    }
+
+    fn request(
+        &self,
+        method: RequestMethod,
+        path: &str,
+        auth_required: bool,
+        timeout: Duration,
+    ) -> anyhow::Result<Value> {
+        let token = if auth_required {
+            Some(
+                self.token
+                    .as_deref()
+                    .filter(|t| !t.is_empty())
+                    .context("missing token: pass --token <token> or set MONKEYS_TOKEN")?,
+            )
+        } else {
+            None
+        };
+
+        let agent = Agent::new_with_config(
+            Config::builder()
+                .http_status_as_error(false)
+                .timeout_global(Some(timeout))
+                .build(),
+        );
+        let url = format!("{}{path}", self.base_url);
+
+        let mut response = match method {
+            RequestMethod::Get => {
+                let mut req = agent.get(&url);
+                if let Some(tok) = token {
+                    req = req.header("Authorization", &format!("Bearer {tok}"));
+                }
+                req.call()
+                    .with_context(|| format!("request failed: GET {url}"))?
+            }
+            RequestMethod::Post(body) => {
+                let mut req = agent.post(&url);
+                if let Some(tok) = token {
+                    req = req.header("Authorization", &format!("Bearer {tok}"));
+                }
+                match body {
+                    Some(payload) => req
+                        .send_json(&payload)
+                        .with_context(|| format!("request failed: POST {url}"))?,
+                    None => req
+                        .send_empty()
+                        .with_context(|| format!("request failed: POST {url}"))?,
+                }
+            }
+            RequestMethod::Patch(payload) => {
+                let mut req = agent.patch(&url);
+                if let Some(tok) = token {
+                    req = req.header("Authorization", &format!("Bearer {tok}"));
+                }
+                req.send_json(&payload)
+                    .with_context(|| format!("request failed: PATCH {url}"))?
+            }
+        };
+
+        let status = response.status().as_u16();
+        let text = response
+            .body_mut()
+            .read_to_string()
+            .with_context(|| format!("failed to read response body from {url}"))?;
+
+        let parsed_json: Option<Value> = if text.trim().is_empty() {
+            None
+        } else {
+            serde_json::from_str(&text).ok()
+        };
+
+        if !(200..300).contains(&status) {
+            if let Some(err_msg) = parsed_json
+                .as_ref()
+                .and_then(|v| v.get("error"))
+                .and_then(Value::as_str)
+            {
+                bail!("server returned HTTP {status}: {err_msg}");
+            }
+            let snippet = text.trim();
+            if snippet.is_empty() {
+                bail!("server returned HTTP {status}");
+            }
+            bail!("server returned HTTP {status}: {snippet}");
+        }
+
+        match parsed_json {
+            Some(value) => Ok(value),
+            None => bail!("server returned invalid JSON (HTTP {status}): {text}"),
+        }
+    }
+
+    fn get(&self, path: &str, auth_required: bool) -> anyhow::Result<Value> {
+        self.request(
+            RequestMethod::Get,
+            path,
+            auth_required,
+            Duration::from_secs(DEFAULT_TIMEOUT_SECS),
+        )
+    }
+
+    fn post(&self, path: &str, body: Option<Value>) -> anyhow::Result<Value> {
+        self.request(
+            RequestMethod::Post(body),
+            path,
+            true,
+            Duration::from_secs(DEFAULT_TIMEOUT_SECS),
+        )
+    }
+
+    fn post_with_timeout(
+        &self,
+        path: &str,
+        body: Option<Value>,
+        timeout: Duration,
+    ) -> anyhow::Result<Value> {
+        self.request(RequestMethod::Post(body), path, true, timeout)
+    }
+
+    fn patch(&self, path: &str, body: Value) -> anyhow::Result<Value> {
+        self.request(
+            RequestMethod::Patch(body),
+            path,
+            true,
+            Duration::from_secs(DEFAULT_TIMEOUT_SECS),
+        )
+    }
+}
+
+/// Attempts to run a client CLI subcommand. Returns `Ok(true)` if handled, `Ok(false)` if not a client subcommand.
+pub fn try_run(args: &[String]) -> anyhow::Result<bool> {
+    if args.is_empty() {
+        return Ok(false);
+    }
+    if matches!(args[0].as_str(), "serve" | "agent") {
+        return Ok(false);
+    }
+
+    let env_url = std::env::var("MONKEYS_URL")
+        .ok()
+        .filter(|value| !value.is_empty());
+    let env_token = std::env::var("MONKEYS_TOKEN")
+        .ok()
+        .filter(|value| !value.is_empty());
+
+    let Some(invocation) = parse_invocation(args, env_url.as_deref(), env_token.as_deref())? else {
+        return Ok(false);
+    };
+
+    if invocation.command == Command::Help {
+        println!("{USAGE}");
+        return Ok(true);
+    }
+
+    let client = Client::new(&invocation.global);
+    let as_json = invocation.global.json;
+    let value = execute(&client, &invocation.command)?;
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    } else {
+        print!("{}", format_human(&invocation.command, &value));
+    }
+    Ok(true)
+}
+
+fn parse_invocation(
+    args: &[String],
+    env_url: Option<&str>,
+    env_token: Option<&str>,
+) -> anyhow::Result<Option<ParsedInvocation>> {
+    let mut url = env_url.unwrap_or(DEFAULT_URL).to_string();
+    let mut token = env_token.map(ToOwned::to_owned);
+    let mut json_output = false;
+    let mut rest: Vec<String> = Vec::with_capacity(args.len());
+
+    let mut i = 0;
+    let mut after_double_dash = false;
+    while i < args.len() {
+        let arg = &args[i];
+        if after_double_dash {
+            rest.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        match arg.as_str() {
+            "--" => {
+                after_double_dash = true;
+                rest.push(arg.clone());
+                i += 1;
+            }
+            "--json" => {
+                json_output = true;
+                i += 1;
+            }
+            "--url" => {
+                let value = args
+                    .get(i + 1)
+                    .context("--url requires a value")?
+                    .to_string();
+                url = value;
+                i += 2;
+            }
+            "--token" => {
+                let value = args
+                    .get(i + 1)
+                    .context("--token requires a value")?
+                    .to_string();
+                token = Some(value);
+                i += 2;
+            }
+            _ => {
+                if let Some(value) = arg.strip_prefix("--url=") {
+                    url = value.to_string();
+                    i += 1;
+                } else if let Some(value) = arg.strip_prefix("--token=") {
+                    token = Some(value.to_string());
+                    i += 1;
+                } else {
+                    rest.push(arg.clone());
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    let Some(first) = rest.first().map(String::as_str) else {
+        return Ok(None);
+    };
+    if matches!(first, "serve" | "agent") {
+        return Ok(None);
+    }
+
+    let command = match first {
+        "help" | "--help" | "-h" => Command::Help,
+        "me" => {
+            ensure_no_extra(&rest[1..], "me")?;
+            Command::Me
+        }
+        "health" => {
+            ensure_no_extra(&rest[1..], "health")?;
+            Command::Health
+        }
+        "plan" => parse_plan(&rest[1..])?,
+        "issue" => parse_issue(&rest[1..])?,
+        "run" => parse_run(&rest[1..])?,
+        "schedule" => parse_schedule(&rest[1..])?,
+        "workflow" => parse_workflow(&rest[1..])?,
+        _ => return Ok(None),
+    };
+
+    Ok(Some(ParsedInvocation {
+        global: GlobalOpts {
+            url,
+            token,
+            json: json_output,
+        },
+        command,
+    }))
+}
+
+fn ensure_no_extra(args: &[String], context: &str) -> anyhow::Result<()> {
+    if let Some(first) = args.first() {
+        bail!("unexpected argument '{first}' for `{context}`");
+    }
+    Ok(())
+}
+
+fn take_value(args: &[String], index: &mut usize, flag: &str) -> anyhow::Result<String> {
+    let arg = &args[*index];
+    if let Some((_, val)) = arg.split_once('=') {
+        *index += 1;
+        return Ok(val.to_string());
+    }
+    let val = args
+        .get(*index + 1)
+        .with_context(|| format!("{flag} requires a value"))?;
+    *index += 2;
+    Ok(val.clone())
+}
+
+fn parse_i64_value(raw: &str, flag: &str) -> anyhow::Result<i64> {
+    raw.parse::<i64>()
+        .with_context(|| format!("{flag} expects an integer, got '{raw}'"))
+}
+
+fn parse_u64_value(raw: &str, flag: &str) -> anyhow::Result<u64> {
+    raw.parse::<u64>()
+        .with_context(|| format!("{flag} expects a non-negative integer, got '{raw}'"))
+}
+
+fn parse_usize_value(raw: &str, flag: &str) -> anyhow::Result<usize> {
+    raw.parse::<usize>()
+        .with_context(|| format!("{flag} expects a non-negative integer, got '{raw}'"))
+}
+
+fn parse_f64_value(raw: &str, flag: &str) -> anyhow::Result<f64> {
+    let value = raw
+        .parse::<f64>()
+        .with_context(|| format!("{flag} expects a number, got '{raw}'"))?;
+    if !value.is_finite() {
+        bail!("{flag} expects a finite number, got '{raw}'");
+    }
+    Ok(value)
+}
+
+fn parse_plan(args: &[String]) -> anyhow::Result<Command> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        bail!("usage: monkeys plan <list|show|status|create|approve|next|export> ...");
+    };
+    let tail = &args[1..];
+    match sub {
+        "list" => {
+            ensure_no_extra(tail, "plan list")?;
+            Ok(Command::PlanList)
+        }
+        "show" => {
+            let [id] = tail else {
+                bail!("usage: monkeys plan show <id>");
+            };
+            Ok(Command::PlanShow { id: id.clone() })
+        }
+        "status" => {
+            let [id] = tail else {
+                bail!("usage: monkeys plan status <id>");
+            };
+            Ok(Command::PlanStatus { id: id.clone() })
+        }
+        "export" => {
+            let [id] = tail else {
+                bail!("usage: monkeys plan export <id>");
+            };
+            Ok(Command::PlanExport { id: id.clone() })
+        }
+        "create" => {
+            let mut file: Option<String> = None;
+            let mut i = 0;
+            while i < tail.len() {
+                let arg = tail[i].as_str();
+                if arg == "--file" || arg.starts_with("--file=") {
+                    file = Some(take_value(tail, &mut i, "--file")?);
+                } else {
+                    bail!("unknown option '{arg}' for `plan create`");
+                }
+            }
+            let file = file.context("usage: monkeys plan create --file <path|->")?;
+            Ok(Command::PlanCreate { file })
+        }
+        "approve" => {
+            let Some(id) = tail.first() else {
+                bail!(
+                    "usage: monkeys plan approve <id> [--status approved|changes_requested] [--note <text>]"
+                );
+            };
+            let mut status = "approved".to_string();
+            let mut note: Option<String> = None;
+            let mut i = 1;
+            while i < tail.len() {
+                let arg = tail[i].as_str();
+                if arg == "--status" || arg.starts_with("--status=") {
+                    status = take_value(tail, &mut i, "--status")?;
+                } else if arg == "--note" || arg.starts_with("--note=") {
+                    note = Some(take_value(tail, &mut i, "--note")?);
+                } else {
+                    bail!("unknown option '{arg}' for `plan approve`");
+                }
+            }
+            if !matches!(status.as_str(), "approved" | "changes_requested") {
+                bail!("--status must be 'approved' or 'changes_requested', got '{status}'");
+            }
+            Ok(Command::PlanApprove {
+                id: id.clone(),
+                status,
+                note,
+            })
+        }
+        "next" => {
+            let Some(id) = tail.first() else {
+                bail!("usage: monkeys plan next <id> [--lease <secs>] [--force]");
+            };
+            let mut lease_seconds = None;
+            let mut force = false;
+            let mut i = 1;
+            while i < tail.len() {
+                let arg = tail[i].as_str();
+                if arg == "--lease" || arg.starts_with("--lease=") {
+                    let raw = take_value(tail, &mut i, "--lease")?;
+                    lease_seconds = Some(parse_i64_value(&raw, "--lease")?);
+                } else if arg == "--force" {
+                    force = true;
+                    i += 1;
+                } else {
+                    bail!("unknown option '{arg}' for `plan next`");
+                }
+            }
+            Ok(Command::PlanNext {
+                id: id.clone(),
+                lease_seconds,
+                force,
+            })
+        }
+        _ => bail!(
+            "unknown `plan` subcommand '{sub}'; expected list, show, status, create, approve, next, or export"
+        ),
+    }
+}
+
+fn parse_issue(args: &[String]) -> anyhow::Result<Command> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        bail!(
+            "usage: monkeys issue <list|show|create|update|claim|renew|release|check|complete|comment|attach|link> ..."
+        );
+    };
+    let tail = &args[1..];
+    match sub {
+        "list" => {
+            ensure_no_extra(tail, "issue list")?;
+            Ok(Command::IssueList)
+        }
+        "show" => {
+            let [id] = tail else {
+                bail!("usage: monkeys issue show <id>");
+            };
+            Ok(Command::IssueShow { id: id.clone() })
+        }
+        "create" => {
+            let mut title: Option<String> = None;
+            let mut body: Option<String> = None;
+            let mut project: Option<String> = None;
+            let mut milestone: Option<String> = None;
+            let mut priority: Option<i64> = None;
+            let mut labels: Vec<String> = Vec::new();
+            let mut i = 0;
+            let mut after_dd = false;
+            while i < tail.len() {
+                let arg = tail[i].as_str();
+                if after_dd {
+                    if title.is_none() {
+                        title = Some(arg.to_string());
+                        i += 1;
+                    } else {
+                        bail!("unexpected positional argument '{arg}' for `issue create`");
+                    }
+                    continue;
+                }
+                if arg == "--" {
+                    after_dd = true;
+                    i += 1;
+                } else if arg == "--body" || arg.starts_with("--body=") {
+                    body = Some(take_value(tail, &mut i, "--body")?);
+                } else if arg == "--project" || arg.starts_with("--project=") {
+                    project = Some(take_value(tail, &mut i, "--project")?);
+                } else if arg == "--milestone" || arg.starts_with("--milestone=") {
+                    milestone = Some(take_value(tail, &mut i, "--milestone")?);
+                } else if arg == "--priority" || arg.starts_with("--priority=") {
+                    let raw = take_value(tail, &mut i, "--priority")?;
+                    priority = Some(parse_i64_value(&raw, "--priority")?);
+                } else if arg == "--label" || arg.starts_with("--label=") {
+                    labels.push(take_value(tail, &mut i, "--label")?);
+                } else if arg.starts_with('-') {
+                    bail!("unknown option '{arg}' for `issue create`");
+                } else if title.is_none() {
+                    title = Some(arg.to_string());
+                    i += 1;
+                } else {
+                    bail!("unexpected positional argument '{arg}' for `issue create`");
+                }
+            }
+            let title = title.context(
+                "usage: monkeys issue create <title> [--body <text>] [--project <id>] [--milestone <id>] [--priority <n>] [--label <l>]...",
+            )?;
+            Ok(Command::IssueCreate {
+                title,
+                body,
+                project,
+                milestone,
+                priority,
+                labels,
+            })
+        }
+        "update" => {
+            let Some(id) = tail.first() else {
+                bail!(
+                    "usage: monkeys issue update <id> [--state <s>] [--title <t>] [--body <b>] [--priority <n>]"
+                );
+            };
+            let mut state = None;
+            let mut title = None;
+            let mut body = None;
+            let mut priority = None;
+            let mut i = 1;
+            while i < tail.len() {
+                let arg = tail[i].as_str();
+                if arg == "--state" || arg.starts_with("--state=") {
+                    state = Some(take_value(tail, &mut i, "--state")?);
+                } else if arg == "--title" || arg.starts_with("--title=") {
+                    title = Some(take_value(tail, &mut i, "--title")?);
+                } else if arg == "--body" || arg.starts_with("--body=") {
+                    body = Some(take_value(tail, &mut i, "--body")?);
+                } else if arg == "--priority" || arg.starts_with("--priority=") {
+                    let raw = take_value(tail, &mut i, "--priority")?;
+                    priority = Some(parse_i64_value(&raw, "--priority")?);
+                } else {
+                    bail!("unknown option '{arg}' for `issue update`");
+                }
+            }
+            Ok(Command::IssueUpdate {
+                id: id.clone(),
+                state,
+                title,
+                body,
+                priority,
+            })
+        }
+        "claim" => {
+            let (id, lease_seconds) = parse_id_and_lease(tail, "issue claim")?;
+            Ok(Command::IssueClaim { id, lease_seconds })
+        }
+        "renew" => {
+            let (id, lease_seconds) = parse_id_and_lease(tail, "issue renew")?;
+            Ok(Command::IssueRenew { id, lease_seconds })
+        }
+        "release" => {
+            let [id] = tail else {
+                bail!("usage: monkeys issue release <id>");
+            };
+            Ok(Command::IssueRelease { id: id.clone() })
+        }
+        "check" => {
+            let mut positionals = Vec::new();
+            let mut done = true;
+            let mut i = 0;
+            let mut after_dd = false;
+            while i < tail.len() {
+                let arg = tail[i].as_str();
+                if after_dd {
+                    positionals.push(arg.to_string());
+                    i += 1;
+                    continue;
+                }
+                if arg == "--" {
+                    after_dd = true;
+                    i += 1;
+                } else if arg == "--undone" {
+                    done = false;
+                    i += 1;
+                } else if arg.starts_with('-') {
+                    bail!("unknown option '{arg}' for `issue check`");
+                } else {
+                    positionals.push(arg.to_string());
+                    i += 1;
+                }
+            }
+            let [id, item] = positionals.as_slice() else {
+                bail!("usage: monkeys issue check <id> <item> [--undone]");
+            };
+            Ok(Command::IssueCheck {
+                id: id.clone(),
+                item: item.clone(),
+                done,
+            })
+        }
+        "complete" => {
+            let Some(id) = tail.first() else {
+                bail!(
+                    "usage: monkeys issue complete <id> [--check-all] [--verification <text>] [--attach <url>]... [--state <s>] [--force]"
+                );
+            };
+            let mut check_all = false;
+            let mut verification = None;
+            let mut attachments = Vec::new();
+            let mut state = None;
+            let mut force = false;
+            let mut i = 1;
+            while i < tail.len() {
+                let arg = tail[i].as_str();
+                if arg == "--check-all" {
+                    check_all = true;
+                    i += 1;
+                } else if arg == "--verification" || arg.starts_with("--verification=") {
+                    verification = Some(take_value(tail, &mut i, "--verification")?);
+                } else if arg == "--attach" || arg.starts_with("--attach=") {
+                    attachments.push(take_value(tail, &mut i, "--attach")?);
+                } else if arg == "--state" || arg.starts_with("--state=") {
+                    state = Some(take_value(tail, &mut i, "--state")?);
+                } else if arg == "--force" {
+                    force = true;
+                    i += 1;
+                } else {
+                    bail!("unknown option '{arg}' for `issue complete`");
+                }
+            }
+            Ok(Command::IssueComplete {
+                id: id.clone(),
+                check_all,
+                verification,
+                attachments,
+                state,
+                force,
+            })
+        }
+        "comment" => {
+            let Some(id) = tail.first() else {
+                bail!("usage: monkeys issue comment <id> <body...>");
+            };
+            let body_parts = match tail.get(1).map(String::as_str) {
+                Some("--") => &tail[2..],
+                _ => &tail[1..],
+            };
+            if body_parts.is_empty() {
+                bail!("usage: monkeys issue comment <id> <body...>");
+            }
+            Ok(Command::IssueComment {
+                id: id.clone(),
+                body: body_parts.join(" "),
+            })
+        }
+        "attach" => {
+            let mut positionals = Vec::new();
+            let mut label = None;
+            let mut i = 0;
+            while i < tail.len() {
+                let arg = tail[i].as_str();
+                if arg == "--label" || arg.starts_with("--label=") {
+                    label = Some(take_value(tail, &mut i, "--label")?);
+                } else if arg.starts_with('-') {
+                    bail!("unknown option '{arg}' for `issue attach`");
+                } else {
+                    positionals.push(arg.to_string());
+                    i += 1;
+                }
+            }
+            let [id, url] = positionals.as_slice() else {
+                bail!("usage: monkeys issue attach <id> <url> [--label <l>]");
+            };
+            Ok(Command::IssueAttach {
+                id: id.clone(),
+                url: url.clone(),
+                label,
+            })
+        }
+        "link" => {
+            let [id, kind, other] = tail else {
+                bail!("usage: monkeys issue link <id> <blocks|related|duplicate> <other-id>");
+            };
+            if !matches!(kind.as_str(), "blocks" | "related" | "duplicate") {
+                bail!("link kind must be 'blocks', 'related', or 'duplicate', got '{kind}'");
+            }
+            Ok(Command::IssueLink {
+                id: id.clone(),
+                kind: kind.clone(),
+                other: other.clone(),
+            })
+        }
+        _ => bail!(
+            "unknown `issue` subcommand '{sub}'; expected list, show, create, update, claim, renew, release, check, complete, comment, attach, or link"
+        ),
+    }
+}
+
+fn parse_run(args: &[String]) -> anyhow::Result<Command> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        bail!("usage: monkeys run <list|next|renew|finish|cancel> ...");
+    };
+    let tail = &args[1..];
+    match sub {
+        "list" => {
+            let mut agent = None;
+            let mut status = None;
+            let mut limit = None;
+            let mut i = 0;
+            while i < tail.len() {
+                let arg = tail[i].as_str();
+                if arg == "--agent" || arg.starts_with("--agent=") {
+                    agent = Some(take_value(tail, &mut i, "--agent")?);
+                } else if arg == "--status" || arg.starts_with("--status=") {
+                    status = Some(take_value(tail, &mut i, "--status")?);
+                } else if arg == "--limit" || arg.starts_with("--limit=") {
+                    let raw = take_value(tail, &mut i, "--limit")?;
+                    limit = Some(parse_usize_value(&raw, "--limit")?);
+                } else {
+                    bail!("unknown option '{arg}' for `run list`");
+                }
+            }
+            Ok(Command::RunList {
+                agent,
+                status,
+                limit,
+            })
+        }
+        "next" => {
+            let mut lease_seconds = None;
+            let mut wait_seconds = None;
+            let mut i = 0;
+            while i < tail.len() {
+                let arg = tail[i].as_str();
+                if arg == "--lease" || arg.starts_with("--lease=") {
+                    let raw = take_value(tail, &mut i, "--lease")?;
+                    lease_seconds = Some(parse_i64_value(&raw, "--lease")?);
+                } else if arg == "--wait" || arg.starts_with("--wait=") {
+                    let raw = take_value(tail, &mut i, "--wait")?;
+                    wait_seconds = Some(parse_u64_value(&raw, "--wait")?);
+                } else {
+                    bail!("unknown option '{arg}' for `run next`");
+                }
+            }
+            Ok(Command::RunNext {
+                lease_seconds,
+                wait_seconds,
+            })
+        }
+        "renew" => {
+            let (id, lease_seconds) = parse_id_and_lease(tail, "run renew")?;
+            Ok(Command::RunRenew { id, lease_seconds })
+        }
+        "finish" => {
+            let Some(id) = tail.first() else {
+                bail!(
+                    "usage: monkeys run finish <id> --outcome <done|approved|changes_requested|failed> [--comment <text>] [--error <text>] [--model <m>] [--input-tokens <n>] [--output-tokens <n>] [--cache-read-tokens <n>] [--cost-usd <f>]"
+                );
+            };
+            let mut outcome = None;
+            let mut comment = None;
+            let mut error = None;
+            let mut model = None;
+            let mut input_tokens = None;
+            let mut output_tokens = None;
+            let mut cache_read_tokens = None;
+            let mut cost_usd = None;
+            let mut i = 1;
+            while i < tail.len() {
+                let arg = tail[i].as_str();
+                if arg == "--outcome" || arg.starts_with("--outcome=") {
+                    outcome = Some(take_value(tail, &mut i, "--outcome")?);
+                } else if arg == "--comment" || arg.starts_with("--comment=") {
+                    comment = Some(take_value(tail, &mut i, "--comment")?);
+                } else if arg == "--error" || arg.starts_with("--error=") {
+                    error = Some(take_value(tail, &mut i, "--error")?);
+                } else if arg == "--model" || arg.starts_with("--model=") {
+                    model = Some(take_value(tail, &mut i, "--model")?);
+                } else if arg == "--input-tokens" || arg.starts_with("--input-tokens=") {
+                    let raw = take_value(tail, &mut i, "--input-tokens")?;
+                    input_tokens = Some(parse_i64_value(&raw, "--input-tokens")?);
+                } else if arg == "--output-tokens" || arg.starts_with("--output-tokens=") {
+                    let raw = take_value(tail, &mut i, "--output-tokens")?;
+                    output_tokens = Some(parse_i64_value(&raw, "--output-tokens")?);
+                } else if arg == "--cache-read-tokens" || arg.starts_with("--cache-read-tokens=") {
+                    let raw = take_value(tail, &mut i, "--cache-read-tokens")?;
+                    cache_read_tokens = Some(parse_i64_value(&raw, "--cache-read-tokens")?);
+                } else if arg == "--cost-usd" || arg.starts_with("--cost-usd=") {
+                    let raw = take_value(tail, &mut i, "--cost-usd")?;
+                    cost_usd = Some(parse_f64_value(&raw, "--cost-usd")?);
+                } else {
+                    bail!("unknown option '{arg}' for `run finish`");
+                }
+            }
+            let outcome = outcome
+                .context("--outcome is required (done, approved, changes_requested, or failed)")?;
+            if !matches!(
+                outcome.as_str(),
+                "done" | "approved" | "changes_requested" | "failed"
+            ) {
+                bail!(
+                    "--outcome must be 'done', 'approved', 'changes_requested', or 'failed', got '{outcome}'"
+                );
+            }
+            Ok(Command::RunFinish {
+                id: id.clone(),
+                outcome,
+                comment,
+                error,
+                model,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cost_usd,
+            })
+        }
+        "cancel" => {
+            let [id] = tail else {
+                bail!("usage: monkeys run cancel <id>");
+            };
+            Ok(Command::RunCancel { id: id.clone() })
+        }
+        _ => {
+            bail!("unknown `run` subcommand '{sub}'; expected list, next, renew, finish, or cancel")
+        }
+    }
+}
+
+fn parse_schedule(args: &[String]) -> anyhow::Result<Command> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        bail!("usage: monkeys schedule <list|trigger> ...");
+    };
+    let tail = &args[1..];
+    match sub {
+        "list" => {
+            ensure_no_extra(tail, "schedule list")?;
+            Ok(Command::ScheduleList)
+        }
+        "trigger" => {
+            let [id] = tail else {
+                bail!("usage: monkeys schedule trigger <id>");
+            };
+            Ok(Command::ScheduleTrigger { id: id.clone() })
+        }
+        _ => bail!("unknown `schedule` subcommand '{sub}'; expected list or trigger"),
+    }
+}
+
+fn parse_workflow(args: &[String]) -> anyhow::Result<Command> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        bail!("usage: monkeys workflow <list|start|runs|resume> ...");
+    };
+    let tail = &args[1..];
+    match sub {
+        "list" => {
+            ensure_no_extra(tail, "workflow list")?;
+            Ok(Command::WorkflowList)
+        }
+        "start" => {
+            let [workflow_id, issue_id] = tail else {
+                bail!("usage: monkeys workflow start <workflow-id> <issue-id>");
+            };
+            Ok(Command::WorkflowStart {
+                workflow_id: workflow_id.clone(),
+                issue_id: issue_id.clone(),
+            })
+        }
+        "runs" => {
+            let mut workflow_id = None;
+            let mut issue_id = None;
+            let mut i = 0;
+            while i < tail.len() {
+                let arg = tail[i].as_str();
+                if arg == "--workflow" || arg.starts_with("--workflow=") {
+                    workflow_id = Some(take_value(tail, &mut i, "--workflow")?);
+                } else if arg == "--issue" || arg.starts_with("--issue=") {
+                    issue_id = Some(take_value(tail, &mut i, "--issue")?);
+                } else {
+                    bail!("unknown option '{arg}' for `workflow runs`");
+                }
+            }
+            Ok(Command::WorkflowRuns {
+                workflow_id,
+                issue_id,
+            })
+        }
+        "resume" => {
+            let [id] = tail else {
+                bail!("usage: monkeys workflow resume <workflow-run-id>");
+            };
+            Ok(Command::WorkflowResume { id: id.clone() })
+        }
+        _ => bail!("unknown `workflow` subcommand '{sub}'; expected list, start, runs, or resume"),
+    }
+}
+
+fn parse_id_and_lease(tail: &[String], context: &str) -> anyhow::Result<(String, Option<i64>)> {
+    let Some(id) = tail.first() else {
+        bail!("usage: monkeys {context} <id> [--lease <secs>]");
+    };
+    let mut lease_seconds = None;
+    let mut i = 1;
+    while i < tail.len() {
+        let arg = tail[i].as_str();
+        if arg == "--lease" || arg.starts_with("--lease=") {
+            let raw = take_value(tail, &mut i, "--lease")?;
+            lease_seconds = Some(parse_i64_value(&raw, "--lease")?);
+        } else {
+            bail!("unknown option '{arg}' for `{context}`");
+        }
+    }
+    Ok((id.clone(), lease_seconds))
+}
+
+fn execute(client: &Client, command: &Command) -> anyhow::Result<Value> {
+    match command {
+        Command::Help => unreachable!("help is handled before execute"),
+        Command::Me => client.get("/me", true),
+        Command::Health => client.get("/healthz", false),
+        Command::PlanList => client.get("/projects", true),
+        Command::PlanShow { id } => client.get(&format!("/projects/{}", encode_segment(id)), true),
+        Command::PlanStatus { id } => {
+            client.get(&format!("/projects/{}/status", encode_segment(id)), true)
+        }
+        Command::PlanCreate { file } => {
+            let raw = if file == "-" {
+                let mut buf = String::new();
+                std::io::stdin()
+                    .read_to_string(&mut buf)
+                    .context("failed to read plan JSON from stdin")?;
+                buf
+            } else {
+                fs::read_to_string(file)
+                    .with_context(|| format!("failed to read plan file '{file}'"))?
+            };
+            let payload: Value =
+                serde_json::from_str(&raw).context("plan input is not valid JSON")?;
+            client.post("/projects", Some(payload))
+        }
+        Command::PlanApprove { id, status, note } => {
+            let mut body = Map::new();
+            body.insert("status".to_string(), json!(status));
+            if let Some(note) = note {
+                body.insert("note".to_string(), json!(note));
+            }
+            client.post(
+                &format!("/projects/{}/approve", encode_segment(id)),
+                Some(Value::Object(body)),
+            )
+        }
+        Command::PlanNext {
+            id,
+            lease_seconds,
+            force,
+        } => {
+            let mut body = Map::new();
+            if let Some(secs) = lease_seconds {
+                body.insert("lease_seconds".to_string(), json!(secs));
+            }
+            if *force {
+                body.insert("force".to_string(), json!(true));
+            }
+            client.post(
+                &format!("/projects/{}/next", encode_segment(id)),
+                Some(Value::Object(body)),
+            )
+        }
+        Command::PlanExport { id } => {
+            client.get(&format!("/projects/{}/export", encode_segment(id)), true)
+        }
+        Command::IssueList => client.get("/issues", true),
+        Command::IssueShow { id } => client.get(&format!("/issues/{}", encode_segment(id)), true),
+        Command::IssueCreate {
+            title,
+            body,
+            project,
+            milestone,
+            priority,
+            labels,
+        } => {
+            let mut payload = Map::new();
+            payload.insert("title".to_string(), json!(title));
+            if let Some(body) = body {
+                payload.insert("body".to_string(), json!(body));
+            }
+            if let Some(project) = project {
+                payload.insert("project".to_string(), json!(project));
+            }
+            if let Some(milestone) = milestone {
+                payload.insert("milestone".to_string(), json!(milestone));
+            }
+            if let Some(priority) = priority {
+                payload.insert("priority".to_string(), json!(priority));
+            }
+            if !labels.is_empty() {
+                payload.insert("labels".to_string(), json!(labels));
+            }
+            client.post("/issues", Some(Value::Object(payload)))
+        }
+        Command::IssueUpdate {
+            id,
+            state,
+            title,
+            body,
+            priority,
+        } => {
+            let mut payload = Map::new();
+            if let Some(state) = state {
+                payload.insert("state".to_string(), json!(state));
+            }
+            if let Some(title) = title {
+                payload.insert("title".to_string(), json!(title));
+            }
+            if let Some(body) = body {
+                payload.insert("body".to_string(), json!(body));
+            }
+            if let Some(priority) = priority {
+                payload.insert("priority".to_string(), json!(priority));
+            }
+            client.patch(
+                &format!("/issues/{}", encode_segment(id)),
+                Value::Object(payload),
+            )
+        }
+        Command::IssueClaim { id, lease_seconds } => {
+            let body = lease_body(*lease_seconds);
+            client.post(&format!("/issues/{}/claim", encode_segment(id)), body)
+        }
+        Command::IssueRenew { id, lease_seconds } => {
+            let body = lease_body(*lease_seconds);
+            client.post(&format!("/issues/{}/renew", encode_segment(id)), body)
+        }
+        Command::IssueRelease { id } => {
+            client.post(&format!("/issues/{}/release", encode_segment(id)), None)
+        }
+        Command::IssueCheck { id, item, done } => client.post(
+            &format!("/issues/{}/check", encode_segment(id)),
+            Some(json!({ "item": item, "done": done })),
+        ),
+        Command::IssueComplete {
+            id,
+            check_all,
+            verification,
+            attachments,
+            state,
+            force,
+        } => {
+            let mut payload = Map::new();
+            if *check_all {
+                payload.insert("check_all".to_string(), json!(true));
+            }
+            if let Some(verification) = verification {
+                payload.insert("verification".to_string(), json!(verification));
+            }
+            if !attachments.is_empty() {
+                payload.insert("attachments".to_string(), json!(attachments));
+            }
+            if let Some(state) = state {
+                payload.insert("state".to_string(), json!(state));
+            }
+            if *force {
+                payload.insert("force".to_string(), json!(true));
+            }
+            client.post(
+                &format!("/issues/{}/complete", encode_segment(id)),
+                Some(Value::Object(payload)),
+            )
+        }
+        Command::IssueComment { id, body } => client.post(
+            &format!("/issues/{}/comments", encode_segment(id)),
+            Some(json!({ "body": body })),
+        ),
+        Command::IssueAttach { id, url, label } => {
+            let mut payload = Map::new();
+            payload.insert("url".to_string(), json!(url));
+            if let Some(label) = label {
+                payload.insert("label".to_string(), json!(label));
+            }
+            client.post(
+                &format!("/issues/{}/attachments", encode_segment(id)),
+                Some(Value::Object(payload)),
+            )
+        }
+        Command::IssueLink { id, kind, other } => client.post(
+            &format!("/issues/{}/links", encode_segment(id)),
+            Some(json!({ "kind": kind, "other": other })),
+        ),
+        Command::RunList {
+            agent,
+            status,
+            limit,
+        } => {
+            let mut params = Vec::new();
+            if let Some(agent) = agent {
+                params.push(("agent", agent.as_str()));
+            }
+            if let Some(status) = status {
+                params.push(("status", status.as_str()));
+            }
+            let limit_str = limit.map(|n| n.to_string());
+            if let Some(ref limit_str) = limit_str {
+                params.push(("limit", limit_str.as_str()));
+            }
+            let path = format!("/runs{}", format_query(&params));
+            client.get(&path, true)
+        }
+        Command::RunNext {
+            lease_seconds,
+            wait_seconds,
+        } => {
+            let mut payload = Map::new();
+            if let Some(secs) = lease_seconds {
+                payload.insert("lease_seconds".to_string(), json!(secs));
+            }
+            let wait = wait_seconds.unwrap_or(0);
+            if wait_seconds.is_some() {
+                payload.insert("wait_seconds".to_string(), json!(wait));
+            }
+            let timeout = Duration::from_secs(
+                wait.saturating_add(WAIT_TIMEOUT_BUFFER_SECS)
+                    .max(DEFAULT_TIMEOUT_SECS),
+            );
+            client.post_with_timeout("/runs/next", Some(Value::Object(payload)), timeout)
+        }
+        Command::RunRenew { id, lease_seconds } => {
+            let body = lease_body(*lease_seconds);
+            client.post(&format!("/runs/{}/renew", encode_segment(id)), body)
+        }
+        Command::RunFinish {
+            id,
+            outcome,
+            comment,
+            error,
+            model,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cost_usd,
+        } => {
+            let mut payload = Map::new();
+            payload.insert("outcome".to_string(), json!(outcome));
+            if let Some(comment) = comment {
+                payload.insert("comment".to_string(), json!(comment));
+            }
+            if let Some(error) = error {
+                payload.insert("error".to_string(), json!(error));
+            }
+            let mut usage = Map::new();
+            if let Some(model) = model {
+                usage.insert("model".to_string(), json!(model));
+            }
+            if let Some(input_tokens) = input_tokens {
+                usage.insert("input_tokens".to_string(), json!(input_tokens));
+            }
+            if let Some(output_tokens) = output_tokens {
+                usage.insert("output_tokens".to_string(), json!(output_tokens));
+            }
+            if let Some(cache_read_tokens) = cache_read_tokens {
+                usage.insert("cache_read_tokens".to_string(), json!(cache_read_tokens));
+            }
+            if let Some(cost_usd) = cost_usd {
+                usage.insert("cost_usd".to_string(), json!(cost_usd));
+            }
+            if !usage.is_empty() {
+                payload.insert("usage".to_string(), Value::Object(usage));
+            }
+            client.post(
+                &format!("/runs/{}/finish", encode_segment(id)),
+                Some(Value::Object(payload)),
+            )
+        }
+        Command::RunCancel { id } => {
+            client.post(&format!("/runs/{}/cancel", encode_segment(id)), None)
+        }
+        Command::ScheduleList => client.get("/schedules", true),
+        Command::ScheduleTrigger { id } => {
+            client.post(&format!("/schedules/{}/trigger", encode_segment(id)), None)
+        }
+        Command::WorkflowList => client.get("/workflows", true),
+        Command::WorkflowStart {
+            workflow_id,
+            issue_id,
+        } => client.post(
+            &format!("/workflows/{}/start", encode_segment(workflow_id)),
+            Some(json!({ "issue_id": issue_id })),
+        ),
+        Command::WorkflowRuns {
+            workflow_id,
+            issue_id,
+        } => {
+            let mut params = Vec::new();
+            if let Some(workflow_id) = workflow_id {
+                params.push(("workflow_id", workflow_id.as_str()));
+            }
+            if let Some(issue_id) = issue_id {
+                params.push(("issue_id", issue_id.as_str()));
+            }
+            let path = format!("/workflow-runs{}", format_query(&params));
+            client.get(&path, true)
+        }
+        Command::WorkflowResume { id } => client.post(
+            &format!("/workflow-runs/{}/resume", encode_segment(id)),
+            None,
+        ),
+    }
+}
+
+fn lease_body(lease_seconds: Option<i64>) -> Option<Value> {
+    lease_seconds.map(|secs| json!({ "lease_seconds": secs }))
+}
+
+fn encode_segment(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(hex_digit(byte >> 4));
+            out.push(hex_digit(byte & 0x0f));
+        }
+    }
+    out
+}
+
+fn format_query(params: &[(&str, &str)]) -> String {
+    if params.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<String> = params
+        .iter()
+        .map(|(k, v)| format!("{}={}", encode_segment(k), encode_segment(v)))
+        .collect();
+    format!("?{}", parts.join("&"))
+}
+
+fn hex_digit(nibble: u8) -> char {
+    match nibble {
+        0..=9 => (b'0' + nibble) as char,
+        10..=15 => (b'A' + (nibble - 10)) as char,
+        _ => unreachable!("nibble is 0..=15"),
+    }
+}
+
+fn format_human(command: &Command, value: &Value) -> String {
+    match command {
+        Command::Help => format!("{USAGE}\n"),
+        Command::Me => format!("{} (via {})\n", s(value, "agent"), s(value, "via")),
+        Command::Health => {
+            if value.get("ok").and_then(Value::as_bool) == Some(true) {
+                "ok\n".to_string()
+            } else {
+                "unhealthy\n".to_string()
+            }
+        }
+        Command::PlanList => {
+            let Some(items) = value.as_array() else {
+                return format!("{value}\n");
+            };
+            if items.is_empty() {
+                return "no plans\n".to_string();
+            }
+            let mut out = String::new();
+            for item in items {
+                let p = &item["project"];
+                let c = &item["counts"];
+                out.push_str(&format!(
+                    "{}  {}  [{}/{}]  {}/{} done ({} ready, {} blocked)\n",
+                    s(p, "id"),
+                    s(p, "name"),
+                    s(p, "approval_status"),
+                    s(p, "status"),
+                    n(c, "done"),
+                    n(c, "total"),
+                    n(c, "ready"),
+                    n(c, "blocked"),
+                ));
+            }
+            out
+        }
+        Command::PlanShow { .. } => {
+            let p = &value["project"];
+            let mut out = format!(
+                "{}  {}  [{}/{}]\n",
+                s(p, "id"),
+                s(p, "name"),
+                s(p, "approval_status"),
+                s(p, "status"),
+            );
+            let summary = s(p, "summary");
+            if !summary.is_empty() {
+                out.push_str(&format!("{summary}\n"));
+            }
+            if let Some(issues) = value.get("issues").and_then(Value::as_array) {
+                for issue in issues {
+                    out.push_str(&format!(
+                        "  {}  [{}]  {}\n",
+                        s(issue, "id"),
+                        s(issue, "state"),
+                        s(issue, "title"),
+                    ));
+                }
+            }
+            out
+        }
+        Command::PlanStatus { .. } => {
+            let p = &value["project"];
+            let c = &value["counts"];
+            let mut out = format!(
+                "{}  {}  [{}/{}]\n{}/{} done, {} in_progress, {} in_review, {} ready, {} blocked\n",
+                s(p, "id"),
+                s(p, "name"),
+                s(p, "approval_status"),
+                s(p, "status"),
+                n(c, "done"),
+                n(c, "total"),
+                n(c, "in_progress"),
+                n(c, "in_review"),
+                n(c, "ready"),
+                n(c, "blocked"),
+            );
+            for (label, key) in [("ready", "ready"), ("in_progress", "in_progress")] {
+                if let Some(arr) = value.get(key).and_then(Value::as_array)
+                    && !arr.is_empty()
+                {
+                    out.push_str(&format!("{label}:\n"));
+                    for issue in arr {
+                        out.push_str(&format!("  {}  {}\n", s(issue, "id"), s(issue, "title")));
+                    }
+                }
+            }
+            if let Some(arr) = value.get("blocked").and_then(Value::as_array)
+                && !arr.is_empty()
+            {
+                out.push_str("blocked:\n");
+                for entry in arr {
+                    let issue = &entry["issue"];
+                    let blockers: Vec<&str> = entry
+                        .get("blocked_by")
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(Value::as_str).collect())
+                        .unwrap_or_default();
+                    out.push_str(&format!(
+                        "  {}  {} (by {})\n",
+                        s(issue, "id"),
+                        s(issue, "title"),
+                        blockers.join(", "),
+                    ));
+                }
+            }
+            out
+        }
+        Command::PlanCreate { .. } => {
+            let p = &value["project"];
+            let issue_count = value
+                .get("issues")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            let ready_count = value
+                .get("ready")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            format!(
+                "created {} ({}): {issue_count} issue(s), {ready_count} ready\n",
+                s(p, "id"),
+                s(p, "name"),
+            )
+        }
+        Command::PlanApprove { .. } => {
+            let note = value
+                .get("approval_note")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            match note {
+                Some(note) => format!(
+                    "{}: {} ({note})\n",
+                    s(value, "id"),
+                    s(value, "approval_status"),
+                ),
+                None => format!("{}: {}\n", s(value, "id"), s(value, "approval_status")),
+            }
+        }
+        Command::PlanNext { .. } => {
+            if value.is_null() {
+                return "no ready step\n".to_string();
+            }
+            let issue = &value["issue"];
+            let mut out = format!(
+                "{}  [{}]  {}\n",
+                s(issue, "id"),
+                s(issue, "state"),
+                s(issue, "title"),
+            );
+            if let Some(warning) = value.get("warning").and_then(Value::as_str) {
+                out.push_str(&format!("warning: {warning}\n"));
+            }
+            out
+        }
+        Command::PlanExport { .. } => {
+            let md = value.get("markdown").and_then(Value::as_str).unwrap_or("");
+            if md.is_empty() || md.ends_with('\n') {
+                md.to_string()
+            } else {
+                format!("{md}\n")
+            }
+        }
+        Command::IssueList => {
+            let Some(items) = value.as_array() else {
+                return format!("{value}\n");
+            };
+            if items.is_empty() {
+                return "no issues\n".to_string();
+            }
+            let mut out = String::new();
+            for issue in items {
+                out.push_str(&format!(
+                    "{}  [{}]  p{}  {}\n",
+                    s(issue, "id"),
+                    s(issue, "state"),
+                    n(issue, "priority"),
+                    s(issue, "title"),
+                ));
+            }
+            out
+        }
+        Command::IssueShow { .. } => {
+            let mut out = format!(
+                "{}  [{}]  p{}  {}\n",
+                s(value, "id"),
+                s(value, "state"),
+                n(value, "priority"),
+                s(value, "title"),
+            );
+            if let Some(project) = value.get("project").and_then(Value::as_str) {
+                out.push_str(&format!("project: {project}\n"));
+            }
+            if let Some(claimed_by) = value.get("claimed_by").and_then(Value::as_str) {
+                let until = n(value, "lease_until");
+                out.push_str(&format!("claimed_by: {claimed_by} (until {until})\n"));
+            }
+            let body = s(value, "body");
+            if !body.is_empty() {
+                out.push_str(&format!("\n{body}\n"));
+            }
+            out
+        }
+        Command::IssueCreate { .. } | Command::IssueUpdate { .. } => {
+            format!(
+                "{}  [{}]  {}\n",
+                s(value, "id"),
+                s(value, "state"),
+                s(value, "title"),
+            )
+        }
+        Command::IssueClaim { .. } => format!(
+            "{} claimed by {} until {}\n",
+            s(value, "id"),
+            s(value, "claimed_by"),
+            n(value, "lease_until"),
+        ),
+        Command::IssueRenew { .. } => format!(
+            "{} renewed until {}\n",
+            s(value, "id"),
+            n(value, "lease_until"),
+        ),
+        Command::IssueRelease { .. } => format!("{} released\n", s(value, "id")),
+        Command::IssueCheck { .. } => {
+            let issue = &value["issue"];
+            let criteria = value.get("criteria").and_then(Value::as_array);
+            match criteria {
+                Some(items) => {
+                    let done = items
+                        .iter()
+                        .filter(|c| c.get("checked").and_then(Value::as_bool) == Some(true))
+                        .count();
+                    format!(
+                        "{} updated ({done}/{} checked)\n",
+                        s(issue, "id"),
+                        items.len()
+                    )
+                }
+                None => format!("{} updated\n", s(issue, "id")),
+            }
+        }
+        Command::IssueComplete { .. } => {
+            let issue = &value["issue"];
+            let mut out = format!("{}  [{}]\n", s(issue, "id"), s(issue, "state"));
+            if let Some(ready) = value.get("newly_ready").and_then(Value::as_array)
+                && !ready.is_empty()
+            {
+                let ids: Vec<&str> = ready
+                    .iter()
+                    .filter_map(|i| i.get("id").and_then(Value::as_str))
+                    .collect();
+                out.push_str(&format!("newly ready: {}\n", ids.join(", ")));
+            }
+            out
+        }
+        Command::IssueComment { .. } => {
+            format!("comment #{} on {}\n", n(value, "id"), s(value, "issue"),)
+        }
+        Command::IssueAttach { .. } => format!(
+            "attachment #{} on {}: {}\n",
+            n(value, "id"),
+            s(value, "issue"),
+            s(value, "url"),
+        ),
+        Command::IssueLink { .. } => format!(
+            "{} {} {}\n",
+            s(value, "issue"),
+            s(value, "kind"),
+            s(value, "other"),
+        ),
+        Command::RunList { .. } => {
+            let Some(items) = value.as_array() else {
+                return format!("{value}\n");
+            };
+            if items.is_empty() {
+                return "no runs\n".to_string();
+            }
+            let mut out = String::new();
+            for run in items {
+                out.push_str(&format_run_line(run));
+            }
+            out
+        }
+        Command::RunNext { .. } => {
+            if value.is_null() {
+                return "no queued run\n".to_string();
+            }
+            let mut out = format_run_line(value);
+            let prompt = s(value, "prompt");
+            if !prompt.is_empty() {
+                out.push_str(&format!("\n{prompt}\n"));
+            }
+            out
+        }
+        Command::RunRenew { .. } => format!(
+            "{} renewed until {}\n",
+            s(value, "id"),
+            n(value, "lease_until"),
+        ),
+        Command::RunFinish { .. } => {
+            let run = &value["run"];
+            let mut out = format!(
+                "{}  [{}]  outcome={}\n",
+                s(run, "id"),
+                s(run, "status"),
+                s(run, "outcome"),
+            );
+            if let Some(wf) = value.get("workflow_run").filter(|v| !v.is_null()) {
+                out.push_str(&format!(
+                    "workflow_run: {} [{}]\n",
+                    s(wf, "id"),
+                    s(wf, "status"),
+                ));
+            }
+            if let Some(next) = value.get("next_run").filter(|v| !v.is_null()) {
+                out.push_str(&format!(
+                    "next_run: {} ({})\n",
+                    s(next, "id"),
+                    s(next, "agent_name"),
+                ));
+            }
+            out
+        }
+        Command::RunCancel { .. } => format!("{}  [{}]\n", s(value, "id"), s(value, "status")),
+        Command::ScheduleList => {
+            let Some(items) = value.as_array() else {
+                return format!("{value}\n");
+            };
+            if items.is_empty() {
+                return "no schedules\n".to_string();
+            }
+            let mut out = String::new();
+            for sched in items {
+                let enabled = if sched.get("enabled").and_then(Value::as_bool) == Some(true) {
+                    "enabled"
+                } else {
+                    "disabled"
+                };
+                out.push_str(&format!(
+                    "{}  {enabled}  {}  {}  {}\n",
+                    s(sched, "id"),
+                    s(sched, "kind"),
+                    s(sched, "agent_name"),
+                    s(sched, "name"),
+                ));
+            }
+            out
+        }
+        Command::ScheduleTrigger { .. } => format!(
+            "enqueued {} for {}\n",
+            s(value, "id"),
+            s(value, "agent_name"),
+        ),
+        Command::WorkflowList => {
+            let Some(items) = value.as_array() else {
+                return format!("{value}\n");
+            };
+            if items.is_empty() {
+                return "no workflows\n".to_string();
+            }
+            let mut out = String::new();
+            for wf in items {
+                let enabled = if wf.get("enabled").and_then(Value::as_bool) == Some(true) {
+                    "enabled"
+                } else {
+                    "disabled"
+                };
+                out.push_str(&format!("{}  {enabled}  {}\n", s(wf, "id"), s(wf, "name"),));
+            }
+            out
+        }
+        Command::WorkflowStart { .. } | Command::WorkflowResume { .. } => {
+            let wf_run = &value["workflow_run"];
+            let run = &value["run"];
+            format!(
+                "workflow_run={} [{}]  run={}\n",
+                s(wf_run, "id"),
+                s(wf_run, "status"),
+                s(run, "id"),
+            )
+        }
+        Command::WorkflowRuns { .. } => {
+            let Some(items) = value.as_array() else {
+                return format!("{value}\n");
+            };
+            if items.is_empty() {
+                return "no workflow runs\n".to_string();
+            }
+            let mut out = String::new();
+            for wf_run in items {
+                let step = wf_run
+                    .get("current_step")
+                    .and_then(Value::as_str)
+                    .unwrap_or("-");
+                out.push_str(&format!(
+                    "{}  [{}]  wf={}  issue={}  step={step}  loops={}\n",
+                    s(wf_run, "id"),
+                    s(wf_run, "status"),
+                    s(wf_run, "workflow_id"),
+                    s(wf_run, "issue_id"),
+                    n(wf_run, "loop_count"),
+                ));
+            }
+            out
+        }
+    }
+}
+
+fn format_run_line(run: &Value) -> String {
+    let step_or_kind = run
+        .get("step_key")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| s(run, "trigger_kind"));
+    let issue = run.get("issue_id").and_then(Value::as_str).unwrap_or("-");
+    format!(
+        "{}  [{}]  {}  {step_or_kind}  {issue}\n",
+        s(run, "id"),
+        s(run, "status"),
+        s(run, "agent_name"),
+    )
+}
+
+fn s<'a>(value: &'a Value, key: &str) -> &'a str {
+    value.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+fn n(value: &Value, key: &str) -> i64 {
+    value.get(key).and_then(Value::as_i64).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn global_flags_are_accepted_anywhere_and_default_from_env() {
+        let parsed = parse_invocation(
+            &args(&[
+                "--json",
+                "plan",
+                "status",
+                "--url",
+                "http://example.test:9000",
+                "PRJ-1",
+                "--token",
+                "tok-123",
+            ]),
+            Some("http://env.test"),
+            Some("env-tok"),
+        )
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(
+            parsed.global,
+            GlobalOpts {
+                url: "http://example.test:9000".to_string(),
+                token: Some("tok-123".to_string()),
+                json: true,
+            }
+        );
+        assert_eq!(
+            parsed.command,
+            Command::PlanStatus {
+                id: "PRJ-1".to_string(),
+            }
+        );
+
+        let from_env = parse_invocation(&args(&["me"]), Some("http://env.test"), Some("env-tok"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(from_env.global.url, "http://env.test");
+        assert_eq!(from_env.global.token.as_deref(), Some("env-tok"));
+        assert!(!from_env.global.json);
+    }
+
+    #[test]
+    fn global_flags_support_equals_syntax_and_defaults() {
+        let parsed = parse_invocation(
+            &args(&["--url=http://127.0.0.1:7777", "--token=abc", "health"]),
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(parsed.global.url, "http://127.0.0.1:7777");
+        assert_eq!(parsed.global.token.as_deref(), Some("abc"));
+        assert_eq!(parsed.command, Command::Health);
+
+        let default_url = parse_invocation(&args(&["health"]), None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(default_url.global.url, DEFAULT_URL);
+        assert_eq!(default_url.global.token, None);
+    }
+
+    #[test]
+    fn server_and_unknown_commands_are_not_claimed_by_client_cli() {
+        assert_eq!(
+            parse_invocation(&args(&["serve", "--db", "a.sqlite"]), None, None).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_invocation(
+                &args(&["agent", "add", "bot", "--db", "a.sqlite"]),
+                None,
+                None
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_invocation(&args(&["unknown"]), None, None).unwrap(),
+            None
+        );
+        assert_eq!(parse_invocation(&args(&[]), None, None).unwrap(), None);
+    }
+
+    #[test]
+    fn repeated_labels_and_attachments_parse_with_positionals() {
+        let created = parse_invocation(
+            &args(&[
+                "issue",
+                "create",
+                "Ship CLI",
+                "--body",
+                "Add client commands",
+                "--project",
+                "PRJ-1",
+                "--milestone",
+                "MS-1",
+                "--priority",
+                "2",
+                "--label",
+                "cli",
+                "--label=agent",
+                "--json",
+            ]),
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(created.global.json);
+        assert_eq!(
+            created.command,
+            Command::IssueCreate {
+                title: "Ship CLI".to_string(),
+                body: Some("Add client commands".to_string()),
+                project: Some("PRJ-1".to_string()),
+                milestone: Some("MS-1".to_string()),
+                priority: Some(2),
+                labels: vec!["cli".to_string(), "agent".to_string()],
+            }
+        );
+
+        let completed = parse_invocation(
+            &args(&[
+                "issue",
+                "complete",
+                "ISS-9",
+                "--check-all",
+                "--verification",
+                "all green",
+                "--attach",
+                "https://example.test/pr/1",
+                "--attach",
+                "https://example.test/ci/2",
+                "--state",
+                "in_review",
+                "--force",
+            ]),
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            completed.command,
+            Command::IssueComplete {
+                id: "ISS-9".to_string(),
+                check_all: true,
+                verification: Some("all green".to_string()),
+                attachments: vec![
+                    "https://example.test/pr/1".to_string(),
+                    "https://example.test/ci/2".to_string(),
+                ],
+                state: Some("in_review".to_string()),
+                force: true,
+            }
+        );
+    }
+
+    #[test]
+    fn issue_comment_check_attach_and_link_parse_correctly() {
+        let comment = parse_invocation(
+            &args(&["issue", "comment", "ISS-1", "Looks", "good", "to", "me"]),
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            comment.command,
+            Command::IssueComment {
+                id: "ISS-1".to_string(),
+                body: "Looks good to me".to_string(),
+            }
+        );
+
+        let check = parse_invocation(
+            &args(&["issue", "check", "ISS-1", "Write tests", "--undone"]),
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            check.command,
+            Command::IssueCheck {
+                id: "ISS-1".to_string(),
+                item: "Write tests".to_string(),
+                done: false,
+            }
+        );
+
+        let attach = parse_invocation(
+            &args(&[
+                "issue",
+                "attach",
+                "ISS-1",
+                "https://example.test/log",
+                "--label",
+                "CI Log",
+            ]),
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            attach.command,
+            Command::IssueAttach {
+                id: "ISS-1".to_string(),
+                url: "https://example.test/log".to_string(),
+                label: Some("CI Log".to_string()),
+            }
+        );
+
+        let link = parse_invocation(
+            &args(&["issue", "link", "ISS-1", "blocks", "ISS-2"]),
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            link.command,
+            Command::IssueLink {
+                id: "ISS-1".to_string(),
+                kind: "blocks".to_string(),
+                other: "ISS-2".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn run_and_workflow_subcommands_parse_all_options() {
+        let finish = parse_invocation(
+            &args(&[
+                "run",
+                "finish",
+                "RUN-7",
+                "--outcome",
+                "done",
+                "--comment",
+                "Shipped",
+                "--model",
+                "claude-sonnet-4",
+                "--input-tokens",
+                "1200",
+                "--output-tokens",
+                "300",
+                "--cache-read-tokens",
+                "400",
+                "--cost-usd",
+                "0.0125",
+            ]),
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            finish.command,
+            Command::RunFinish {
+                id: "RUN-7".to_string(),
+                outcome: "done".to_string(),
+                comment: Some("Shipped".to_string()),
+                error: None,
+                model: Some("claude-sonnet-4".to_string()),
+                input_tokens: Some(1200),
+                output_tokens: Some(300),
+                cache_read_tokens: Some(400),
+                cost_usd: Some(0.0125),
+            }
+        );
+
+        let next = parse_invocation(
+            &args(&["run", "next", "--lease", "600", "--wait", "20"]),
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            next.command,
+            Command::RunNext {
+                lease_seconds: Some(600),
+                wait_seconds: Some(20),
+            }
+        );
+
+        let wf_runs = parse_invocation(
+            &args(&["workflow", "runs", "--workflow", "WF-1", "--issue", "ISS-2"]),
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            wf_runs.command,
+            Command::WorkflowRuns {
+                workflow_id: Some("WF-1".to_string()),
+                issue_id: Some("ISS-2".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn help_flags_parse_to_help_command() {
+        for flag in ["help", "--help", "-h"] {
+            let parsed = parse_invocation(&args(&[flag]), None, None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(parsed.command, Command::Help);
+        }
+    }
+
+    #[test]
+    fn query_encoding_escapes_reserved_characters() {
+        assert_eq!(
+            format_query(&[("agent", "build bot"), ("status", "running")]),
+            "?agent=build%20bot&status=running"
+        );
+        assert_eq!(format_query(&[]), "");
+    }
+}

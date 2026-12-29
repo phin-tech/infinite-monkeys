@@ -609,3 +609,184 @@ fn mcp_and_plan_lifecycle_work_over_live_http() {
     );
     assert!(markdown.contains("Phase 1"), "got markdown:\n{markdown}");
 }
+
+fn run_cli(
+    server: &TestServer,
+    token: Option<&str>,
+    args: &[&str],
+    stdin_data: Option<&str>,
+) -> String {
+    let mut cmd = Command::new(BIN);
+    cmd.args(args)
+        .env("MONKEYS_URL", &server.base_url)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(tok) = token {
+        cmd.env("MONKEYS_TOKEN", tok);
+    } else {
+        cmd.env_remove("MONKEYS_TOKEN");
+    }
+    if stdin_data.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+    let mut child = cmd
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn monkeys {args:?}: {e}"));
+    if let Some(data) = stdin_data {
+        use std::io::Write;
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin pipe")
+            .write_all(data.as_bytes())
+            .expect("write stdin to monkeys CLI");
+    }
+    let output = child
+        .wait_with_output()
+        .unwrap_or_else(|e| panic!("wait monkeys {args:?}: {e}"));
+    assert!(
+        output.status.success(),
+        "monkeys {args:?} failed ({}):\nstdout: {}\nstderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("monkeys CLI stdout utf8")
+}
+
+#[test]
+fn agent_cli_commands_drive_plan_and_run_queue_against_live_server() {
+    let server = TestServer::start();
+
+    // health requires no token
+    let health_out = run_cli(&server, None, &["health", "--json"], None);
+    let health: Value = serde_json::from_str(&health_out).expect("health JSON");
+    assert_eq!(health, json!({ "ok": true }));
+
+    // me identifies the token holder
+    let me_out = run_cli(
+        &server,
+        Some(&server.builder_token),
+        &["me", "--json"],
+        None,
+    );
+    let me: Value = serde_json::from_str(&me_out).expect("me JSON");
+    assert_eq!(me["agent"], "builder");
+    assert_eq!(me["via"], "token");
+
+    // plan create reads JSON from stdin (`-`)
+    let plan_input = json!({
+        "name": "CLI Live Plan",
+        "summary": "Drive plan commands over the monkeys CLI.",
+        "milestones": [{ "name": "Alpha" }],
+        "issues": [
+            {
+                "ref": "first",
+                "title": "Draft contract",
+                "body": "- [ ] Write schema\n- [ ] Check edge cases",
+                "milestone": "Alpha",
+                "priority": 1
+            },
+            {
+                "ref": "second",
+                "title": "Build handler",
+                "body": "- [ ] Wire route",
+                "milestone": "Alpha",
+                "priority": 2,
+                "blocked_by": ["first"]
+            }
+        ]
+    })
+    .to_string();
+    let create_out = run_cli(
+        &server,
+        Some(&server.admin_token),
+        &["plan", "create", "--file", "-", "--json"],
+        Some(&plan_input),
+    );
+    let created: Value = serde_json::from_str(&create_out).expect("plan create JSON");
+    let project_id = created["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+    let first_id = created["refs"]["first"]
+        .as_str()
+        .expect("first issue id")
+        .to_string();
+    let second_id = created["refs"]["second"]
+        .as_str()
+        .expect("second issue id")
+        .to_string();
+
+    // plan approve
+    let approve_out = run_cli(
+        &server,
+        Some(&server.reviewer_token),
+        &[
+            "plan",
+            "approve",
+            &project_id,
+            "--note",
+            "ship it",
+            "--json",
+        ],
+        None,
+    );
+    let approved: Value = serde_json::from_str(&approve_out).expect("plan approve JSON");
+    assert_eq!(approved["approval_status"], "approved");
+    assert_eq!(approved["approval_note"], "ship it");
+
+    // plan next claims the ready first issue
+    let next_out = run_cli(
+        &server,
+        Some(&server.builder_token),
+        &["plan", "next", &project_id, "--json"],
+        None,
+    );
+    let next: Value = serde_json::from_str(&next_out).expect("plan next JSON");
+    assert_eq!(next["issue"]["id"], first_id);
+    assert_eq!(next["issue"]["state"], "in_progress");
+
+    // issue complete checks all criteria, closes first, and reports second as newly_ready
+    let complete_out = run_cli(
+        &server,
+        Some(&server.builder_token),
+        &[
+            "issue",
+            "complete",
+            &first_id,
+            "--check-all",
+            "--verification",
+            "all green",
+            "--json",
+        ],
+        None,
+    );
+    let completed: Value = serde_json::from_str(&complete_out).expect("issue complete JSON");
+    assert_eq!(completed["issue"]["state"], "done");
+    let newly_ready = completed["newly_ready"]
+        .as_array()
+        .expect("newly_ready array");
+    assert_eq!(newly_ready.len(), 1);
+    assert_eq!(newly_ready[0]["id"], second_id);
+
+    // plan export prints raw Markdown without --json
+    let markdown = run_cli(
+        &server,
+        Some(&server.builder_token),
+        &["plan", "export", &project_id],
+        None,
+    );
+    assert!(
+        markdown.contains("CLI Live Plan"),
+        "expected plan name in markdown:\n{markdown}"
+    );
+    assert!(
+        markdown.contains("Draft contract"),
+        "expected first issue in markdown:\n{markdown}"
+    );
+    assert!(
+        markdown.contains("Build handler"),
+        "expected second issue in markdown:\n{markdown}"
+    );
+}
