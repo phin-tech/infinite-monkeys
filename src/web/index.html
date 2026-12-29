@@ -958,6 +958,91 @@ details.fold > summary:hover { color: var(--text); }
   border-color: var(--danger-border);
 }
 
+/* Context menu */
+.ctx-menu {
+  position: fixed;
+  z-index: 2000;
+  min-width: 190px;
+  max-width: 300px;
+  padding: 5px;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  box-shadow: var(--shadow-lg);
+  color: var(--text);
+  font-size: 12.5px;
+  user-select: none;
+}
+.ctx-header {
+  padding: 4px 8px 5px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ctx-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--border);
+}
+button.ctx-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.3;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 110ms var(--ease-out), color 110ms var(--ease-out);
+}
+button.ctx-item:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+button.ctx-item:active:not(:disabled) {
+  transform: scale(0.99);
+}
+button.ctx-item:focus-visible {
+  outline: 2px solid var(--running-border);
+  outline-offset: -2px;
+}
+button.ctx-item.danger {
+  color: var(--danger-text);
+}
+button.ctx-item.danger:hover:not(:disabled) {
+  background: var(--danger-bg);
+  color: var(--danger-text);
+}
+button.ctx-item:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.ctx-hint {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+button.ctx-item.danger .ctx-hint {
+  color: var(--danger-text);
+  opacity: 0.75;
+}
+
 /* Auth empty state */
 .signed-out-card { max-width: 480px; margin: 48px auto; text-align: center; padding: 28px 24px; }
 
@@ -1450,6 +1535,126 @@ function showBanner(message, kind) {
   if (kind === "ok") bannerTimer = setTimeout(() => box.replaceChildren(), 3500);
 }
 
+function copyText(text, successMessage) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(String(text)).then(
+      () => showBanner(successMessage || "Copied to clipboard.", "ok"),
+      () => showBanner("Could not copy to clipboard.", "error"),
+    );
+  } else {
+    showBanner("Clipboard is unavailable in this browser.", "error");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Shared Context Menu
+// ---------------------------------------------------------------------------
+
+let activeCtxMenu = null;
+let activeCtxCleanup = null;
+
+function closeContextMenu() {
+  if (activeCtxCleanup) {
+    activeCtxCleanup();
+    activeCtxCleanup = null;
+  }
+  if (activeCtxMenu) {
+    activeCtxMenu.remove();
+    activeCtxMenu = null;
+  }
+}
+
+function openContextMenu(event, headerText, rawItems) {
+  event.preventDefault();
+  event.stopPropagation();
+  closeContextMenu();
+
+  // Strip falsy entries and collapse leading, trailing, or consecutive separators.
+  const items = [];
+  for (const item of rawItems || []) {
+    if (!item) continue;
+    if (item.sep) {
+      if (items.length && !items[items.length - 1].sep) items.push(item);
+      continue;
+    }
+    items.push(item);
+  }
+  while (items.length && items[items.length - 1].sep) items.pop();
+  if (!items.length) return;
+
+  const children = [];
+  if (headerText) {
+    children.push(el("div", { class: "ctx-header" }, headerText));
+    children.push(el("div", { class: "ctx-sep", role: "separator" }));
+  }
+  for (const item of items) {
+    if (item.sep) {
+      children.push(el("div", { class: "ctx-sep", role: "separator" }));
+      continue;
+    }
+    children.push(el("button", {
+      class: "ctx-item" + (item.danger ? " danger" : ""),
+      type: "button",
+      role: "menuitem",
+      disabled: Boolean(item.disabled),
+      onclick: (clickEvent) => {
+        clickEvent.stopPropagation();
+        if (item.disabled) return;
+        closeContextMenu();
+        if (typeof item.action === "function") item.action();
+      },
+    },
+      el("span", {}, item.label),
+      item.hint ? el("span", { class: "ctx-hint" }, item.hint) : null,
+    ));
+  }
+
+  const menu = el("div", {
+    class: "ctx-menu",
+    role: "menu",
+    style: "left:0px; top:0px; visibility:hidden",
+  }, ...children);
+
+  document.body.append(menu);
+  activeCtxMenu = menu;
+
+  const rect = menu.getBoundingClientRect();
+  const pad = 8;
+  const maxLeft = Math.max(pad, window.innerWidth - rect.width - pad);
+  const maxTop = Math.max(pad, window.innerHeight - rect.height - pad);
+  const left = Math.min(Math.max(pad, event.clientX), maxLeft);
+  const top = Math.min(Math.max(pad, event.clientY), maxTop);
+  menu.style.left = left + "px";
+  menu.style.top = top + "px";
+  menu.style.visibility = "visible";
+
+  const onOutsidePointer = (e) => {
+    if (activeCtxMenu && !activeCtxMenu.contains(e.target)) closeContextMenu();
+  };
+  const onKeyDown = (e) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeContextMenu();
+    }
+  };
+  const onClose = () => closeContextMenu();
+
+  document.addEventListener("pointerdown", onOutsidePointer, true);
+  document.addEventListener("click", onOutsidePointer, true);
+  document.addEventListener("keydown", onKeyDown, true);
+  window.addEventListener("resize", onClose);
+  window.addEventListener("scroll", onClose, true);
+
+  activeCtxCleanup = () => {
+    document.removeEventListener("pointerdown", onOutsidePointer, true);
+    document.removeEventListener("click", onOutsidePointer, true);
+    document.removeEventListener("keydown", onKeyDown, true);
+    window.removeEventListener("resize", onClose);
+    window.removeEventListener("scroll", onClose, true);
+  };
+}
+
 function makeSelect(attrs, options, selectedValue) {
   const select = el("select", attrs, ...options.map((opt) =>
     el("option", { value: opt.value, selected: String(opt.value) === String(selectedValue ?? "") }, opt.label)
@@ -1678,6 +1883,7 @@ function renderProjectsSidebar() {
       class: "card" + (selectedProjectId === project.id ? " selected" : "") + (project.archived_at ? " archived" : ""),
       type: "button",
       onclick: () => selectProject(project.id),
+      oncontextmenu: (event) => openProjectContextMenu(event, project),
     },
       el("div", { class: "between", style: "margin-bottom:4px" },
         el("span", { class: "title", style: "margin:0" }, project.name),
@@ -1712,6 +1918,7 @@ function issueCard(issue, blockedByIds, showProjectTag) {
     class: "card" + (issue.id === selectedIssueId ? " selected" : "") + (issue.archived_at ? " archived" : ""),
     type: "button",
     onclick: () => selectIssue(issue.id),
+    oncontextmenu: (event) => openIssueContextMenu(event, issue),
   },
     el("div", { class: "row", style: "gap:5px; margin-bottom:4px" },
       pill(issue.state || "todo", issue.state || "todo"),
@@ -2031,6 +2238,105 @@ async function approveProject(projectId, approvalStatus, note) {
   } catch (error) {
     showBanner(error.message, "error");
   }
+}
+
+async function claimNextReadyStep(projectId) {
+  try {
+    const result = await api("POST", "/projects/" + encodeURIComponent(projectId) + "/next", { lease_seconds: DEFAULT_LEASE });
+    if (!result) {
+      showBanner("No ready steps available in this Plan.", "ok");
+      return;
+    }
+    const issue = result.issue || result;
+    if (issue && issue.id) {
+      selectedProjectId = projectId;
+      selectedIssueId = issue.id;
+      showBanner("Claimed " + issue.id + (issue.title ? " — " + issue.title : "") + ".", "ok");
+    } else {
+      showBanner("Claimed next ready step.", "ok");
+    }
+    await refreshPlans();
+  } catch (error) {
+    showBanner(error.message, "error");
+  }
+}
+
+async function setIssueState(issueId, state) {
+  try {
+    await api("PATCH", "/issues/" + encodeURIComponent(issueId), { state });
+    showBanner("Updated " + issueId + " to " + labelForState(state) + ".", "ok");
+    await refreshPlans();
+  } catch (error) {
+    showBanner(error.message, "error");
+  }
+}
+
+async function completeIssueStep(issueId) {
+  try {
+    await api("POST", "/issues/" + encodeURIComponent(issueId) + "/complete", { check_all: true });
+    showBanner("Completed " + issueId + ".", "ok");
+    await refreshPlans();
+  } catch (error) {
+    showBanner(error.message, "error");
+  }
+}
+
+function openProjectContextMenu(event, project) {
+  openContextMenu(event, project.id, [
+    project.approval_status !== "approved"
+      ? { label: "Approve Plan", action: () => approveProject(project.id, "approved", "") }
+      : null,
+    {
+      label: "Request Changes",
+      action: async () => {
+        showRequestChangesBox = true;
+        if (selectedProjectId !== project.id) {
+          selectedProjectId = project.id;
+          await refreshPlans();
+        } else {
+          renderPlansMain();
+        }
+      },
+    },
+    { label: "Claim Next Ready Step", action: () => claimNextReadyStep(project.id) },
+    { sep: true },
+    { label: "Archive Done Issues", action: () => archiveDoneIssues(project.id) },
+    {
+      label: project.archived_at ? "Unarchive Plan" : "Archive Plan",
+      action: () => setProjectArchived(project.id, !project.archived_at),
+    },
+    { sep: true },
+    { label: "Copy Plan ID", hint: project.id, action: () => copyText(project.id, "Plan ID copied.") },
+  ]);
+}
+
+function openIssueContextMenu(event, issue) {
+  const currentState = issue.state || "todo";
+  const quickStates = [
+    ["todo", "Set Todo"],
+    ["in_progress", "Set In Progress"],
+    ["in_review", "Set In Review"],
+    ["done", "Set Done"],
+    ["canceled", "Set Canceled"],
+  ].filter(([st]) => st !== currentState);
+
+  openContextMenu(event, issue.id, [
+    ...quickStates.map(([st, label]) => ({
+      label,
+      action: () => setIssueState(issue.id, st),
+    })),
+    { sep: true },
+    issue.claimed_by
+      ? { label: "Release Lease", hint: issue.claimed_by, action: () => issueLeaseAction("release", issue) }
+      : { label: "Claim Lease", action: () => issueLeaseAction("claim", issue) },
+    { label: "Complete Step", hint: "check all + done", action: () => completeIssueStep(issue.id) },
+    { sep: true },
+    {
+      label: issue.archived_at ? "Unarchive Issue" : "Archive Issue",
+      action: () => setIssueArchived(issue.id, !issue.archived_at),
+    },
+    { label: "Copy Issue ID", hint: issue.id, action: () => copyText(issue.id, "Issue ID copied.") },
+  ]);
 }
 
 async function selectIssue(id) {
@@ -2466,7 +2772,11 @@ function renderSchedulesList() {
           onclick: () => { confirmDeleteScheduleId = sch.id; renderSchedulesList(); },
         }, "Delete");
 
-    return el("div", { class: "panel", style: "margin-bottom:10px" },
+    return el("div", {
+      class: "panel",
+      style: "margin-bottom:10px",
+      oncontextmenu: (event) => openScheduleContextMenu(event, sch),
+    },
       el("div", { class: "between", style: "margin-bottom:6px" },
         el("div", { class: "row", style: "gap:7px" },
           el("h3", {}, sch.name),
@@ -2609,7 +2919,10 @@ function renderWebhooksList() {
           onclick: () => { confirmDeleteWebhookId = hook.id; renderWebhooksList(); },
         }, "Delete");
 
-    return el("div", { class: "run-item" },
+    return el("div", {
+      class: "run-item",
+      oncontextmenu: (event) => openWebhookContextMenu(event, hook, receiveUrl),
+    },
       el("div", { class: "between", style: "margin-bottom:5px" },
         el("div", { class: "row", style: "gap:6px" },
           el("strong", {}, hook.name),
@@ -2627,6 +2940,86 @@ function renderWebhooksList() {
       ),
     );
   }));
+}
+
+function openScheduleContextMenu(event, sch) {
+  openContextMenu(event, sch.id, [
+    {
+      label: "Run Now",
+      action: async () => {
+        try {
+          await api("POST", "/schedules/" + encodeURIComponent(sch.id) + "/trigger");
+          showBanner("Enqueued run for “" + sch.name + "”.", "ok");
+          await refreshSchedules();
+        } catch (error) {
+          showBanner(error.message, "error");
+        }
+      },
+    },
+    {
+      label: sch.enabled ? "Disable" : "Enable",
+      action: async () => {
+        try {
+          await api("PATCH", "/schedules/" + encodeURIComponent(sch.id), { enabled: !sch.enabled });
+          showBanner((sch.enabled ? "Disabled" : "Enabled") + " “" + sch.name + "”.", "ok");
+          await refreshSchedules();
+        } catch (error) {
+          showBanner(error.message, "error");
+        }
+      },
+    },
+    { sep: true },
+    {
+      label: "Delete Schedule",
+      danger: true,
+      action: async () => {
+        try {
+          await api("DELETE", "/schedules/" + encodeURIComponent(sch.id));
+          if (confirmDeleteScheduleId === sch.id) confirmDeleteScheduleId = null;
+          showBanner("Schedule deleted.", "ok");
+          await refreshSchedules();
+        } catch (error) {
+          showBanner(error.message, "error");
+        }
+      },
+    },
+  ]);
+}
+
+function openWebhookContextMenu(event, hook, receiveUrl) {
+  openContextMenu(event, hook.id, [
+    {
+      label: "Copy Receive URL",
+      action: () => copyText(receiveUrl, "Receive URL copied."),
+    },
+    {
+      label: hook.enabled ? "Disable" : "Enable",
+      action: async () => {
+        try {
+          await api("PATCH", "/webhooks/" + encodeURIComponent(hook.id), { enabled: !hook.enabled });
+          showBanner((hook.enabled ? "Disabled" : "Enabled") + " “" + hook.name + "”.", "ok");
+          await refreshSchedules();
+        } catch (error) {
+          showBanner(error.message, "error");
+        }
+      },
+    },
+    { sep: true },
+    {
+      label: "Delete Webhook",
+      danger: true,
+      action: async () => {
+        try {
+          await api("DELETE", "/webhooks/" + encodeURIComponent(hook.id));
+          if (confirmDeleteWebhookId === hook.id) confirmDeleteWebhookId = null;
+          showBanner("Webhook deleted.", "ok");
+          await refreshSchedules();
+        } catch (error) {
+          showBanner(error.message, "error");
+        }
+      },
+    },
+  ]);
 }
 
 function renderRunsList() {
@@ -3304,6 +3697,7 @@ function renderWorkflowCanvas() {
     const node = el("div", {
       class: cls,
       style: "left:" + step.pos_x + "px; top:" + step.pos_y + "px",
+      oncontextmenu: (event) => openStepContextMenu(event, step),
     },
       el("div", { class: "wf-node-head" },
         el("span", { class: "meta mono" }, step.step_key),
@@ -3336,6 +3730,72 @@ function renderWorkflowCanvas() {
     el("div", { class: "wf-terminal", dataset: { termKey: t.key }, style: "left:" + t.x + "px; top:" + t.y + "px" }, "Finish"),
   );
   layer.replaceChildren(...nodes, ...termEls);
+}
+
+function openStepContextMenu(event, step) {
+  if (!wfDraft) return;
+  const isWait = (step.step_kind || "agent") === "wait";
+  openContextMenu(event, step.step_key, [
+    {
+      label: "Edit Step",
+      action: () => {
+        wfSelectedStepKey = step.step_key;
+        renderWorkflowCanvas();
+        renderWorkflowStepEditor();
+      },
+    },
+    {
+      label: isWait ? "Switch to Agent step" : "Switch to Wait / Gate ($0)",
+      action: () => {
+        step.step_kind = isWait ? "agent" : "wait";
+        markWfDirty(true);
+        renderWorkflowCanvas();
+        renderWorkflowStepEditor();
+      },
+    },
+    {
+      label: "Set as Entry Step",
+      disabled: Boolean(step.is_entry),
+      action: () => {
+        for (const s of wfDraft.steps) s.is_entry = (s === step);
+        markWfDirty(true);
+        renderWorkflowCanvas();
+        renderWorkflowStepEditor();
+      },
+    },
+    {
+      label: "Add Outgoing Edge from Here",
+      action: () => {
+        wfSelectedStepKey = step.step_key;
+        renderWorkflowEdgesEditor();
+        const fromEl = $("edge-from");
+        if (fromEl) fromEl.value = step.step_key;
+        const toEl = $("edge-to");
+        if (toEl) {
+          toEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+          toEl.focus();
+        }
+      },
+    },
+    wfDraft.steps.length > 1 ? { sep: true } : null,
+    wfDraft.steps.length > 1
+      ? {
+          label: "Remove Step",
+          danger: true,
+          action: () => {
+            const removed = step.step_key;
+            wfDraft.steps = wfDraft.steps.filter((s) => s !== step);
+            wfDraft.edges = wfDraft.edges.filter((edge) => edge.from_step !== removed && edge.to_step !== removed);
+            if (step.is_entry && wfDraft.steps[0]) wfDraft.steps[0].is_entry = true;
+            wfSelectedStepKey = wfDraft.steps[0] ? wfDraft.steps[0].step_key : null;
+            markWfDirty(true);
+            renderWorkflowCanvas();
+            renderWorkflowStepEditor();
+            renderWorkflowEdgesEditor();
+          },
+        }
+      : null,
+  ]);
 }
 
 function markerDef(id, color) {
@@ -3595,8 +4055,8 @@ function renderWorkflowEdgesEditor() {
     );
   });
 
-  const fromSelect = makeSelect({}, stepKeys.map((k) => ({ value: k, label: k })), wfSelectedStepKey || stepKeys[0] || "");
-  const toSelect = makeSelect({}, [{ value: "", label: "Finish" }, ...stepKeys.map((k) => ({ value: k, label: k }))], "");
+  const fromSelect = makeSelect({ id: "edge-from" }, stepKeys.map((k) => ({ value: k, label: k })), wfSelectedStepKey || stepKeys[0] || "");
+  const toSelect = makeSelect({ id: "edge-to" }, [{ value: "", label: "Finish" }, ...stepKeys.map((k) => ({ value: k, label: k }))], "");
   const outcomeSelect = makeSelect({}, OUTCOMES.map((o) => ({ value: o, label: o })), "done");
   const setStateSelect = makeSelect({}, stateOptions(true, "No state change"), "");
   const maxInput = el("input", {
