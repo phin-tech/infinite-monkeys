@@ -170,6 +170,7 @@ const V2_TABLES: &str = "
         workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
         step_key TEXT NOT NULL,
         name TEXT NOT NULL,
+        step_kind TEXT NOT NULL DEFAULT 'agent',
         agent_name TEXT NOT NULL,
         prompt_template TEXT NOT NULL DEFAULT '',
         enter_state TEXT,
@@ -453,6 +454,9 @@ impl Store {
         }
         if version < 5 {
             migrate_v5(&mut connection)?;
+        }
+        if version < 6 {
+            migrate_v6(&mut connection)?;
         }
         Ok(Store {
             db: Db::Sqlite(connection),
@@ -1330,6 +1334,23 @@ fn migrate_v5(connection: &mut Connection) -> Result<(), WorkError> {
     Ok(())
 }
 
+fn migrate_v6(connection: &mut Connection) -> Result<(), WorkError> {
+    let tx = connection.transaction()?;
+    let step_cols: HashSet<String> = {
+        let mut statement = tx.prepare("PRAGMA table_info(workflow_steps)")?;
+        let mapped = statement.query_map([], |row| row.get::<_, String>(1))?;
+        mapped.collect::<Result<HashSet<_>, _>>()?
+    };
+    if !step_cols.contains("step_kind") {
+        tx.execute_batch(
+            "ALTER TABLE workflow_steps ADD COLUMN step_kind TEXT NOT NULL DEFAULT 'agent';",
+        )?;
+    }
+    tx.pragma_update(None, "user_version", 6)?;
+    tx.commit()?;
+    Ok(())
+}
+
 pub(crate) fn parse_col<T>(parsed: Result<T, WorkError>) -> Result<T, DbError> {
     parsed.map_err(|error| DbError::Message(error.to_string()))
 }
@@ -1640,8 +1661,9 @@ mod tests {
             .query_row("PRAGMA user_version", &[], |row| row.get_i64(0))
             .unwrap();
         // v3 adds runs.step_order, v4 adds workflow_edges.max_traversals and runs.via_edge_id,
-        // and v5 adds schedules.{workflow_id, event_kind, mention_filter} and webhooks.
-        assert_eq!(v, 5);
+        // v5 adds schedules.{workflow_id, event_kind, mention_filter} and webhooks,
+        // and v6 adds workflow_steps.step_kind.
+        assert_eq!(v, 6);
         store.health_check().unwrap();
 
         let issue = store.issue("WORK-old1").unwrap();
@@ -1728,6 +1750,14 @@ mod tests {
         assert!(schedule_cols.iter().any(|name| name == "workflow_id"));
         assert!(schedule_cols.iter().any(|name| name == "event_kind"));
         assert!(schedule_cols.iter().any(|name| name == "mention_filter"));
+
+        let step_cols = store
+            .db()
+            .query_all("PRAGMA table_info(workflow_steps)", &[], |row| {
+                row.get_string(1)
+            })
+            .unwrap();
+        assert!(step_cols.iter().any(|name| name == "step_kind"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

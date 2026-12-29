@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use crate::automation::{self, FinishRunInput, ScheduleInput};
 use crate::checklist;
 use crate::plan::{self, AddStepsInput, CompleteStepInput, CreatePlanInput};
-use crate::state::{ApprovalStatus, IssueState, LinkKind, RunStatus};
+use crate::state::{ApprovalStatus, IssueState, LinkKind, RunOutcome, RunStatus};
 use crate::store::{Issue, IssueDraft, IssuePatch, Store, WorkError};
 use crate::webhooks::{self, WebhookInput};
 
@@ -688,6 +688,24 @@ fn handle_tools_list() -> Value {
             }),
         ),
         tool_def(
+            "signal_workflow_run",
+            "Signal a waiting workflow run gate with an outcome and optional comment to resume or complete it.",
+            false,
+            json!({
+                "type": "object",
+                "properties": {
+                    "workflow_run_id": { "type": "string", "description": "Workflow run id (e.g. WFR-...)." },
+                    "outcome": {
+                        "type": "string",
+                        "enum": ["done", "approved", "changes_requested", "failed"],
+                        "description": "Outcome used to match the outgoing edge from the wait step.",
+                    },
+                    "comment": { "type": "string", "description": "Optional comment posted onto the issue and passed to the next step." },
+                },
+                "required": ["workflow_run_id", "outcome"],
+            }),
+        ),
+        tool_def(
             "next_run",
             "Claim the oldest queued automation run (or expired running run) assigned to the calling agent.",
             false,
@@ -1102,6 +1120,25 @@ fn dispatch_tool(
             Ok(json!({
                 "workflow_run": workflow_run,
                 "run": run,
+            }))
+        }
+        "signal_workflow_run" => {
+            let workflow_run_id = req_str(args, "workflow_run_id")?;
+            let outcome = RunOutcome::parse(req_str(args, "outcome")?).map_err(err_text)?;
+            let comment = opt_str(args, "comment")?;
+            let (workflow_run, run, posted_comment) = automation::signal_workflow_run(
+                store,
+                workflow_run_id,
+                outcome,
+                comment,
+                agent,
+                now,
+            )
+            .map_err(err_text)?;
+            Ok(json!({
+                "workflow_run": workflow_run,
+                "run": run,
+                "comment": posted_comment,
             }))
         }
         "next_run" => {
@@ -1938,12 +1975,13 @@ mod tests {
             "trigger_schedule",
             "create_webhook",
             "start_workflow",
+            "signal_workflow_run",
             "next_run",
             "finish_run",
         ] {
             assert!(names.contains(expected), "missing tool {expected}");
         }
-        assert_eq!(tools.len(), 31);
+        assert_eq!(tools.len(), 32);
 
         // create_plan
         let (is_err, created) = call_tool(

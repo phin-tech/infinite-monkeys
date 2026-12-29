@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use crate::automation::{self, FinishRunInput, Run, ScheduleInput, SchedulePatch, WorkflowInput};
 use crate::plan::{self, AddStepsInput, CompleteStepInput, CreatePlanInput, PlanCounts};
-use crate::state::{ApprovalStatus, IssueState, LinkKind, RunStatus};
+use crate::state::{ApprovalStatus, IssueState, LinkKind, RunOutcome, RunStatus};
 use crate::store::{IssueDraft, IssuePatch, Project, ProjectPatch, Store, WorkError};
 use crate::webhooks::{self, WebhookHeaders, WebhookInput, WebhookPatch};
 
@@ -123,6 +123,13 @@ struct DetachAttachmentRequest {
 #[derive(Deserialize)]
 struct StartWorkflowRequest {
     issue_id: String,
+}
+
+#[derive(Deserialize)]
+struct SignalWorkflowRequest {
+    outcome: RunOutcome,
+    #[serde(default)]
+    comment: Option<String>,
 }
 
 /// Answers one request without a query string, discarding queued webhooks.
@@ -598,6 +605,29 @@ pub fn handle_with_query(
                     (200, json!({ "workflow_run": workflow_run, "run": run }))
                 })
                 .map_err(Failure::Work)
+        }
+        ("POST", ["workflow-runs", id, "signal"]) => {
+            parse::<SignalWorkflowRequest>(body).and_then(|req| {
+                automation::signal_workflow_run(
+                    store,
+                    id,
+                    req.outcome,
+                    req.comment.as_deref(),
+                    &agent,
+                    now,
+                )
+                .map(|(workflow_run, run, comment)| {
+                    (
+                        200,
+                        json!({
+                            "workflow_run": workflow_run,
+                            "run": run,
+                            "comment": comment,
+                        }),
+                    )
+                })
+                .map_err(Failure::Work)
+            })
         }
         ("POST", ["workflow-runs", id, "cancel"]) => {
             automation::cancel_workflow_run(store, id, &agent, now)

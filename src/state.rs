@@ -14,14 +14,14 @@ macro_rules! string_enum {
     (
         $(#[$meta:meta])*
         $vis:vis enum $name:ident, label = $label:literal {
-            $( $variant:ident => $text:literal ),+ $(,)?
+            $( $(#[$vmeta:meta])* $variant:ident => $text:literal ),+ $(,)?
         }
     ) => {
         $(#[$meta])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
         #[serde(rename_all = "snake_case")]
         $vis enum $name {
-            $( $variant ),+
+            $( $(#[$vmeta])* $variant ),+
         }
 
         impl $name {
@@ -192,9 +192,20 @@ impl RunStatus {
 }
 
 string_enum! {
+    /// Execution kind for a Workflow step.
+    #[derive(Default)]
+    pub enum StepKind, label = "step kind" {
+        #[default]
+        Agent => "agent",
+        Wait => "wait",
+    }
+}
+
+string_enum! {
     /// Execution state machine for a multi-agent Workflow run.
     pub enum WorkflowRunStatus, label = "workflow run status" {
         Running => "running",
+        Waiting => "waiting",
         Completed => "completed",
         Failed => "failed",
         PausedMaxLoops => "paused_max_loops",
@@ -207,14 +218,16 @@ impl WorkflowRunStatus {
     /// Validates and returns the next state in the Workflow run lifecycle.
     ///
     /// Legal transitions:
-    /// - `Running -> Running | Completed | Failed | PausedMaxLoops | PausedBudget | Canceled`
+    /// - `Running -> Running | Waiting | Completed | Failed | PausedMaxLoops | PausedBudget | Canceled`
+    /// - `Waiting -> Running | Waiting | Completed | Failed | PausedMaxLoops | PausedBudget | Canceled`
     /// - `PausedMaxLoops | PausedBudget -> Running | Canceled`
     /// - Terminal states (`Completed`, `Failed`, `Canceled`) reject all transitions.
     pub fn transition(self, next: WorkflowRunStatus) -> Result<WorkflowRunStatus, WorkError> {
         match (self, next) {
             (
-                Self::Running,
+                Self::Running | Self::Waiting,
                 Self::Running
+                | Self::Waiting
                 | Self::Completed
                 | Self::Failed
                 | Self::PausedMaxLoops
@@ -258,6 +271,7 @@ mod tests {
         assert_round_trip(WebhookSource::ALL);
         assert_round_trip(RunOutcome::ALL);
         assert_round_trip(RunStatus::ALL);
+        assert_round_trip(StepKind::ALL);
         assert_round_trip(WorkflowRunStatus::ALL);
 
         for &s in IssueState::ALL {
@@ -287,6 +301,9 @@ mod tests {
         for &s in RunStatus::ALL {
             assert_eq!(RunStatus::parse(s.as_str()).unwrap(), s);
         }
+        for &s in StepKind::ALL {
+            assert_eq!(StepKind::parse(s.as_str()).unwrap(), s);
+        }
         for &s in WorkflowRunStatus::ALL {
             assert_eq!(WorkflowRunStatus::parse(s.as_str()).unwrap(), s);
         }
@@ -307,6 +324,10 @@ mod tests {
         assert_eq!(WebhookSource::Github.as_str(), "github");
         assert_eq!(WebhookSource::Linear.as_str(), "linear");
         assert_eq!(RunOutcome::ChangesRequested.as_str(), "changes_requested");
+        assert_eq!(StepKind::Agent.as_str(), "agent");
+        assert_eq!(StepKind::Wait.as_str(), "wait");
+        assert_eq!(StepKind::default(), StepKind::Agent);
+        assert_eq!(WorkflowRunStatus::Waiting.as_str(), "waiting");
         assert_eq!(
             WorkflowRunStatus::PausedMaxLoops.as_str(),
             "paused_max_loops"
@@ -348,6 +369,10 @@ mod tests {
         ));
         assert!(matches!(
             RunStatus::parse("paused"),
+            Err(WorkError::Invalid(_))
+        ));
+        assert!(matches!(
+            StepKind::parse("human"),
             Err(WorkError::Invalid(_))
         ));
         assert!(matches!(
@@ -398,8 +423,14 @@ mod tests {
                 let expected = matches!(
                     (from, to),
                     (
-                        Running,
-                        Running | Completed | Failed | PausedMaxLoops | PausedBudget | Canceled
+                        Running | Waiting,
+                        Running
+                            | Waiting
+                            | Completed
+                            | Failed
+                            | PausedMaxLoops
+                            | PausedBudget
+                            | Canceled
                     ) | (PausedMaxLoops | PausedBudget, Running | Canceled)
                 );
                 let result = from.transition(to);

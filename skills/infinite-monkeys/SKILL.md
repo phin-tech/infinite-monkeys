@@ -86,6 +86,8 @@ monkeys workflow list
 monkeys workflow start <workflow-id> <issue-id>
 monkeys workflow runs [--workflow <id>] [--issue <id>]
 monkeys workflow resume <workflow-run-id>
+monkeys workflow signal <workflow-run-id> --outcome <done|approved|changes_requested|failed> \
+                        [--comment <text>]
 ```
 
 ## Example Workflow

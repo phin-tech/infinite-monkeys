@@ -17,7 +17,7 @@ use rusqlite::{Connection, params_from_iter};
 
 use crate::state::{
     ApprovalStatus, IssueState, LinkKind, ProjectStatus, RunOutcome, RunStatus, ScheduleKind,
-    TriggerEventKind, WebhookSource, WorkflowRunStatus,
+    StepKind, TriggerEventKind, WebhookSource, WorkflowRunStatus,
 };
 
 static NEXT_TX_ID: AtomicU64 = AtomicU64::new(1);
@@ -178,6 +178,7 @@ const POSTGRES_V2_SCHEMA: &str = "
         workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
         step_key TEXT NOT NULL,
         name TEXT NOT NULL,
+        step_kind TEXT NOT NULL DEFAULT 'agent',
         agent_name TEXT NOT NULL,
         prompt_template TEXT NOT NULL DEFAULT '',
         enter_state TEXT,
@@ -383,6 +384,7 @@ impl_state_enum_into_dbval!(
     WebhookSource,
     RunStatus,
     RunOutcome,
+    StepKind,
     WorkflowRunStatus,
 );
 
@@ -812,7 +814,7 @@ impl Db {
         }
     }
 
-    /// Creates all v2 tables and indexes in Postgres if version 2 has not yet been applied, then applies v4 and v5 migrations.
+    /// Creates all v2 tables and indexes in Postgres if version 2 has not yet been applied, then applies v4 through v6 migrations.
     pub fn migrate_postgres(&self) -> Result<(), DbError> {
         self.execute_batch(POSTGRES_SCHEMA_MIGRATIONS)?;
         self.with_transaction(|tx| {
@@ -872,6 +874,20 @@ impl Db {
                 tx.execute(
                     "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
                     &[DbVal::Int(5)],
+                )?;
+            }
+            let v6_applied = tx.query_opt(
+                "SELECT version FROM schema_migrations WHERE version = ?1",
+                &[DbVal::Int(6)],
+                |row| row.get_i64(0),
+            )?;
+            if v6_applied.is_none() {
+                tx.execute_batch(
+                    "ALTER TABLE workflow_steps ADD COLUMN IF NOT EXISTS step_kind TEXT NOT NULL DEFAULT 'agent';",
+                )?;
+                tx.execute(
+                    "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
+                    &[DbVal::Int(6)],
                 )?;
             }
             Ok::<(), DbError>(())

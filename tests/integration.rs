@@ -987,3 +987,227 @@ fn github_webhook_hmac_signature_and_label_filter_delegate_to_workflow_live() {
     assert_eq!(claimed["id"], ok_json["run"]["id"]);
     assert_eq!(claimed["step_key"], "fix");
 }
+
+#[test]
+fn github_pr_review_and_check_suite_drive_wait_gate_loop_live() {
+    let server = TestServer::start();
+
+    let (status, issue) = server.post(
+        "/issues",
+        Some(&server.admin_token),
+        &json!({
+            "title": "Add PR gate loop",
+            "body": "Ship feature via autonomous PR gate."
+        }),
+    );
+    assert_eq!(status, 201, "create issue: {issue}");
+    let issue_id = issue["id"].as_str().expect("issue id").to_string();
+
+    let (status, wf) = server.post(
+        "/workflows",
+        Some(&server.admin_token),
+        &json!({
+            "name": "PR Wait Gate Loop",
+            "max_loops": 3,
+            "steps": [
+                {
+                    "step_key": "implement",
+                    "name": "Implement",
+                    "step_kind": "agent",
+                    "agent_name": "builder",
+                    "prompt_template": "Implement {{issue.id}}",
+                    "enter_state": "in_progress",
+                    "is_entry": true
+                },
+                {
+                    "step_key": "wait-pr",
+                    "name": "Wait for PR",
+                    "step_kind": "wait",
+                    "agent_name": "",
+                    "prompt_template": "",
+                    "enter_state": "in_review",
+                    "is_entry": false
+                }
+            ],
+            "edges": [
+                {
+                    "from_step": "implement",
+                    "to_step": "wait-pr",
+                    "on_outcome": "done"
+                },
+                {
+                    "from_step": "wait-pr",
+                    "to_step": "implement",
+                    "on_outcome": "changes_requested",
+                    "max_traversals": 3
+                },
+                {
+                    "from_step": "wait-pr",
+                    "to_step": null,
+                    "on_outcome": "approved",
+                    "set_state": "done"
+                }
+            ]
+        }),
+    );
+    assert_eq!(status, 201, "create workflow: {wf}");
+    let wf_id = wf["workflow"]["id"]
+        .as_str()
+        .expect("workflow id")
+        .to_string();
+
+    let (status, hook) = server.post(
+        "/webhooks",
+        Some(&server.admin_token),
+        &json!({
+            "name": "GH PR Signals",
+            "source": "github",
+            "workflow_id": wf_id
+        }),
+    );
+    assert_eq!(status, 201, "create webhook: {hook}");
+    let hook_id = hook["webhook"]["id"].as_str().expect("hook id").to_string();
+    let secret = hook["signing_secret"]
+        .as_str()
+        .expect("signing secret")
+        .to_string();
+    let receive_url = format!("{}/webhooks/{hook_id}/receive", server.base_url);
+
+    let send_github = |event: &str, payload: &Value| -> Value {
+        let body = payload.to_string();
+        let sig = format!("sha256={}", hmac_sha256_hex(&secret, &body));
+        let mut resp = server
+            .client
+            .post(&receive_url)
+            .header("X-GitHub-Event", event)
+            .header("X-Hub-Signature-256", &sig)
+            .header("Content-Type", "application/json")
+            .send(&body)
+            .expect("send github webhook");
+        assert_eq!(resp.status().as_u16(), 200);
+        resp.body_mut().read_json().expect("webhook json")
+    };
+
+    // Start workflow and attach PR URL during implement step.
+    let (status, started) = server.post(
+        &format!("/workflows/{wf_id}/start"),
+        Some(&server.admin_token),
+        &json!({ "issue_id": issue_id }),
+    );
+    assert_eq!(status, 201, "start workflow: {started}");
+    let wf_run_id = started["workflow_run"]["id"]
+        .as_str()
+        .expect("workflow run id")
+        .to_string();
+
+    let pr_html_url = "https://github.com/phin-tech/infinite-monkeys/pull/42";
+    let pr_api_url = "https://api.github.com/repos/phin-tech/infinite-monkeys/pulls/42";
+
+    let (status, attached) = server.post(
+        &format!("/issues/{issue_id}/attachments"),
+        Some(&server.builder_token),
+        &json!({ "url": pr_html_url, "label": "PR #42" }),
+    );
+    assert_eq!(status, 201, "attach PR url: {attached}");
+
+    // Builder finishes first implement pass -> parks at wait-pr.
+    let (status, run1) = server.post(
+        "/runs/next",
+        Some(&server.builder_token),
+        &json!({ "lease_seconds": 300 }),
+    );
+    assert_eq!(status, 200, "claim run 1: {run1}");
+    let run1_id = run1["id"].as_str().expect("run 1 id");
+    let (status, fin1) = server.post(
+        &format!("/runs/{run1_id}/finish"),
+        Some(&server.builder_token),
+        &json!({ "outcome": "done", "comment": "Opened PR #42" }),
+    );
+    assert_eq!(status, 200, "finish run 1: {fin1}");
+    assert_eq!(fin1["workflow_run"]["status"], "waiting");
+    assert_eq!(fin1["workflow_run"]["current_step"], "wait-pr");
+    assert!(fin1["next_run"].is_null());
+
+    // Review requests changes -> immediately loops back to implement with feedback.
+    let reject = send_github(
+        "pull_request_review",
+        &json!({
+            "action": "submitted",
+            "review": {
+                "state": "changes_requested",
+                "body": "add error handling"
+            },
+            "pull_request": {
+                "html_url": pr_html_url
+            }
+        }),
+    );
+    assert_eq!(reject["accepted"], true);
+    assert_eq!(reject["ignored"], false);
+    assert_eq!(reject["workflow_run"]["id"], wf_run_id);
+    assert_eq!(reject["workflow_run"]["status"], "running");
+    assert_eq!(reject["workflow_run"]["current_step"], "implement");
+    assert!(
+        reject["run"]["prompt"]
+            .as_str()
+            .unwrap_or("")
+            .contains("add error handling")
+    );
+
+    // Builder fixes feedback and parks at wait-pr again.
+    let (status, run2) = server.post(
+        "/runs/next",
+        Some(&server.builder_token),
+        &json!({ "lease_seconds": 300 }),
+    );
+    assert_eq!(status, 200, "claim run 2: {run2}");
+    let run2_id = run2["id"].as_str().expect("run 2 id");
+    let (status, fin2) = server.post(
+        &format!("/runs/{run2_id}/finish"),
+        Some(&server.builder_token),
+        &json!({ "outcome": "done", "comment": "Added error handling" }),
+    );
+    assert_eq!(status, 200, "finish run 2: {fin2}");
+    assert_eq!(fin2["workflow_run"]["status"], "waiting");
+
+    // Green check_suite using API PR URL matches html_url attachment and holds waiting for approval.
+    let check_ok = send_github(
+        "check_suite",
+        &json!({
+            "action": "completed",
+            "check_suite": {
+                "conclusion": "success",
+                "url": "https://api.github.com/repos/phin-tech/infinite-monkeys/check-suites/99",
+                "app": { "name": "GitHub Actions" },
+                "pull_requests": [{ "url": pr_api_url }]
+            }
+        }),
+    );
+    assert_eq!(check_ok["accepted"], true);
+    assert_eq!(check_ok["ignored"], false);
+    assert_eq!(check_ok["reason"], "waiting for checks/approval");
+    assert_eq!(check_ok["workflow_run"]["status"], "waiting");
+
+    // Final approved review satisfies both gates -> completes workflow and moves Issue to done.
+    let approve = send_github(
+        "pull_request_review",
+        &json!({
+            "action": "submitted",
+            "review": {
+                "state": "approved",
+                "body": "LGTM!"
+            },
+            "pull_request": {
+                "html_url": pr_html_url
+            }
+        }),
+    );
+    assert_eq!(approve["accepted"], true);
+    assert_eq!(approve["ignored"], false);
+    assert_eq!(approve["workflow_run"]["status"], "completed");
+
+    let (status, final_issue) =
+        server.get(&format!("/issues/{issue_id}"), Some(&server.admin_token));
+    assert_eq!(status, 200, "get final issue: {final_issue}");
+    assert_eq!(final_issue["state"], "done");
+}

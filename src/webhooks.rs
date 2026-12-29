@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 
 use crate::automation::{self, EnqueueRun, Run, WorkflowRun};
 use crate::db::{DbError, DbRow};
-use crate::state::WebhookSource;
+use crate::state::{RunOutcome, WebhookSource, WorkflowRunStatus};
 use crate::store::{Issue, IssueDraft, IssuePatch, Store, WorkError, parse_col};
 
 const WEBHOOK_COLUMNS: &str = "id, name, enabled, source, project_id, label_filter, \
@@ -109,6 +109,26 @@ struct ParsedPayload {
     url: Option<String>,
     issue_id: Option<String>,
     prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrReviewState {
+    Approved,
+    ChangesRequested,
+}
+
+enum PrGateSignal {
+    Review {
+        pr_urls: Vec<String>,
+        state: PrReviewState,
+        comment: String,
+    },
+    Check {
+        pr_urls: Vec<String>,
+        conclusion: String,
+        detail_url: Option<String>,
+        name: String,
+    },
 }
 
 // -----------------------------------------------------------------------------
@@ -341,6 +361,31 @@ pub fn receive(
     let payload_json: Value = serde_json::from_str(raw_body)
         .map_err(|error| WorkError::Invalid(format!("invalid webhook JSON: {error}")))?;
 
+    let actor = format!("webhook:{}", webhook.name);
+
+    // GitHub PR review and CI check events target an existing waiting Workflow by attached PR URL,
+    // bypassing label_filter because GitHub check_suite/review payloads rarely carry Issue labels.
+    if webhook.source == WebhookSource::Github
+        && let Some(signal) = parse_github_pr_gate_signal(headers.github_event, &payload_json)
+    {
+        if let Some(outcome) = handle_pr_gate_signal(store, &webhook, &signal, &actor, now)? {
+            return Ok(outcome);
+        }
+        if matches!(
+            headers.github_event,
+            Some("pull_request_review" | "check_suite")
+        ) {
+            return Ok(WebhookOutcome {
+                accepted: true,
+                ignored: true,
+                reason: Some("no waiting workflow matched PR URL".to_string()),
+                issue: None,
+                run: None,
+                workflow_run: None,
+            });
+        }
+    }
+
     let parsed = match parse_payload(webhook.source, headers, &payload_json) {
         Ok(Some(payload)) => payload,
         Ok(None) => {
@@ -381,7 +426,6 @@ pub fn receive(
         });
     }
 
-    let actor = format!("webhook:{}", webhook.name);
     let issue = resolve_issue(store, &webhook, &parsed, &actor, now)?;
 
     if let Some(wf_id) = clean_opt(webhook.workflow_id.as_deref()) {
@@ -478,6 +522,462 @@ fn parse_payload(
         WebhookSource::Linear => parse_linear_payload(payload),
         WebhookSource::Generic => Ok(Some(parse_generic_payload(payload))),
     }
+}
+
+fn parse_github_pr_gate_signal(
+    event_header: Option<&str>,
+    payload: &Value,
+) -> Option<PrGateSignal> {
+    let event = event_header?;
+    let action = payload.get("action").and_then(Value::as_str).unwrap_or("");
+    match event {
+        "pull_request_review" => {
+            if action != "submitted" {
+                return None;
+            }
+            let review = payload.get("review")?;
+            let state = match review
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "changes_requested" => PrReviewState::ChangesRequested,
+                "approved" => PrReviewState::Approved,
+                _ => return None,
+            };
+            let pr = payload.get("pull_request")?;
+            let mut pr_urls = Vec::new();
+            for key in ["html_url", "url"] {
+                if let Some(u) = pr
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    pr_urls.push(u.to_string());
+                }
+            }
+            if pr_urls.is_empty() {
+                return None;
+            }
+            let default_comment = match state {
+                PrReviewState::ChangesRequested => "PR review requested changes.",
+                PrReviewState::Approved => "PR review approved.",
+            };
+            let comment = review
+                .get("body")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(default_comment)
+                .to_string();
+            Some(PrGateSignal::Review {
+                pr_urls,
+                state,
+                comment,
+            })
+        }
+        "check_suite" => {
+            if action != "completed" {
+                return None;
+            }
+            let suite = payload.get("check_suite")?;
+            let conclusion = suite
+                .get("conclusion")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !matches!(
+                conclusion.as_str(),
+                "failure" | "timed_out" | "cancelled" | "success"
+            ) {
+                return None;
+            }
+            let pr_urls = extract_pr_urls(suite.get("pull_requests"));
+            if pr_urls.is_empty() {
+                return None;
+            }
+            let detail_url = suite
+                .get("html_url")
+                .or_else(|| suite.get("url"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let name = suite
+                .get("app")
+                .and_then(|app| app.get("name"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("CI checks")
+                .to_string();
+            Some(PrGateSignal::Check {
+                pr_urls,
+                conclusion,
+                detail_url,
+                name,
+            })
+        }
+        "workflow_run" => {
+            if action != "completed" {
+                return None;
+            }
+            let wf = payload.get("workflow_run")?;
+            let conclusion = wf
+                .get("conclusion")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !matches!(
+                conclusion.as_str(),
+                "failure" | "timed_out" | "cancelled" | "success"
+            ) {
+                return None;
+            }
+            let mut pr_urls = extract_pr_urls(wf.get("pull_requests"));
+            if pr_urls.is_empty()
+                && let Some(url) = wf
+                    .get("html_url")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            {
+                pr_urls.push(url.to_string());
+            }
+            if pr_urls.is_empty() {
+                return None;
+            }
+            let detail_url = wf
+                .get("html_url")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let name = wf
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("workflow")
+                .to_string();
+            Some(PrGateSignal::Check {
+                pr_urls,
+                conclusion,
+                detail_url,
+                name,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn extract_pr_urls(raw: Option<&Value>) -> Vec<String> {
+    let mut urls = Vec::new();
+    let Some(items) = raw.and_then(Value::as_array) else {
+        return urls;
+    };
+    for item in items {
+        for key in ["html_url", "url"] {
+            if let Some(u) = item
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                && !urls.iter().any(|existing| existing == u)
+            {
+                urls.push(u.to_string());
+            }
+        }
+    }
+    urls
+}
+
+/// Normalizes GitHub PR URLs across `html_url` (`/owner/repo/pull/N`) and API `url` (`/repos/owner/repo/pulls/N`).
+fn normalize_github_pr_url(url: &str) -> Vec<String> {
+    let clean = url
+        .trim()
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('/');
+    let mut candidates = Vec::new();
+    if !clean.is_empty() {
+        candidates.push(clean.to_string());
+    }
+    if let Some(rest) = clean
+        .strip_prefix("https://api.github.com/repos/")
+        .or_else(|| clean.strip_prefix("http://api.github.com/repos/"))
+    {
+        let parts: Vec<&str> = rest.split('/').collect();
+        if parts.len() == 4
+            && parts[2] == "pulls"
+            && !parts[3].is_empty()
+            && parts[3].chars().all(|c| c.is_ascii_digit())
+        {
+            let html = format!(
+                "https://github.com/{}/{}/pull/{}",
+                parts[0], parts[1], parts[3]
+            );
+            if !candidates.contains(&html) {
+                candidates.push(html);
+            }
+        }
+    } else if let Some(rest) = clean
+        .strip_prefix("https://github.com/")
+        .or_else(|| clean.strip_prefix("http://github.com/"))
+    {
+        let parts: Vec<&str> = rest.split('/').collect();
+        if parts.len() == 4
+            && parts[2] == "pull"
+            && !parts[3].is_empty()
+            && parts[3].chars().all(|c| c.is_ascii_digit())
+        {
+            let api = format!(
+                "https://api.github.com/repos/{}/{}/pulls/{}",
+                parts[0], parts[1], parts[3]
+            );
+            if !candidates.contains(&api) {
+                candidates.push(api);
+            }
+        }
+    }
+    candidates
+}
+
+fn find_issue_by_pr_urls(store: &Store, pr_urls: &[String]) -> Result<Option<Issue>, WorkError> {
+    for raw_url in pr_urls {
+        for candidate in normalize_github_pr_url(raw_url) {
+            if let Some(issue) = store.find_issue_by_attachment_url(&candidate)? {
+                return Ok(Some(issue));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn handle_pr_gate_signal(
+    store: &Store,
+    webhook: &Webhook,
+    signal: &PrGateSignal,
+    actor: &str,
+    now: i64,
+) -> Result<Option<WebhookOutcome>, WorkError> {
+    let pr_urls = match signal {
+        PrGateSignal::Review { pr_urls, .. } | PrGateSignal::Check { pr_urls, .. } => pr_urls,
+    };
+    let Some(issue) = find_issue_by_pr_urls(store, pr_urls)? else {
+        return Ok(None);
+    };
+
+    let waiting_runs: Vec<WorkflowRun> =
+        automation::list_workflow_runs(store, None, Some(&issue.id))?
+            .into_iter()
+            .filter(|wr| wr.status == WorkflowRunStatus::Waiting)
+            .collect();
+    let preferred_wf = clean_opt(webhook.workflow_id.as_deref());
+    let Some(wf_run) = preferred_wf
+        .and_then(|wf_id| waiting_runs.iter().find(|wr| wr.workflow_id == wf_id))
+        .or_else(|| waiting_runs.first())
+        .cloned()
+    else {
+        return Ok(None);
+    };
+
+    // Scope review/check readiness to the current wait cycle via the strictly increasing event id
+    // so approvals or green checks from an earlier iteration cannot leak across a loop-back.
+    let existing_events = store.events_for_issue(&issue.id)?;
+    let since_event_id = existing_events
+        .iter()
+        .filter(|e| {
+            e.kind == "workflow_waiting"
+                && e.detail.get("workflow_run_id").and_then(Value::as_str)
+                    == Some(wf_run.id.as_str())
+        })
+        .map(|e| e.id)
+        .max()
+        .unwrap_or(0);
+
+    match signal {
+        PrGateSignal::Review {
+            state: PrReviewState::ChangesRequested,
+            comment,
+            ..
+        } => {
+            let (updated_wf, next_run, _) = automation::signal_workflow_run(
+                store,
+                &wf_run.id,
+                RunOutcome::ChangesRequested,
+                Some(comment),
+                actor,
+                now,
+            )?;
+            Ok(Some(WebhookOutcome {
+                accepted: true,
+                ignored: false,
+                reason: None,
+                issue: Some(issue),
+                run: next_run,
+                workflow_run: Some(updated_wf),
+            }))
+        }
+        PrGateSignal::Check {
+            conclusion,
+            detail_url,
+            name,
+            ..
+        } if conclusion != "success" => {
+            let mut comment = format!("CI check `{name}` finished with `{conclusion}`.");
+            if let Some(url) = detail_url.as_deref() {
+                comment.push('\n');
+                comment.push_str(url);
+            }
+            let (updated_wf, next_run, _) = automation::signal_workflow_run(
+                store,
+                &wf_run.id,
+                RunOutcome::ChangesRequested,
+                Some(&comment),
+                actor,
+                now,
+            )?;
+            Ok(Some(WebhookOutcome {
+                accepted: true,
+                ignored: false,
+                reason: None,
+                issue: Some(issue),
+                run: next_run,
+                workflow_run: Some(updated_wf),
+            }))
+        }
+        PrGateSignal::Review {
+            state: PrReviewState::Approved,
+            comment,
+            ..
+        } => {
+            store.record_event(
+                issue.project.as_deref(),
+                Some(&issue.id),
+                actor,
+                "pr_gate_review",
+                &serde_json::json!({
+                    "workflow_run_id": wf_run.id,
+                    "state": "approved",
+                    "comment": comment,
+                }),
+                now,
+            )?;
+            let (has_approval, has_green_checks, approval_comment) =
+                pr_gate_readiness(store, &issue.id, &wf_run.id, since_event_id)?;
+            if has_approval && has_green_checks {
+                let msg = approval_comment.as_deref().unwrap_or(comment);
+                let (updated_wf, next_run, _) = automation::signal_workflow_run(
+                    store,
+                    &wf_run.id,
+                    RunOutcome::Approved,
+                    Some(msg),
+                    actor,
+                    now,
+                )?;
+                Ok(Some(WebhookOutcome {
+                    accepted: true,
+                    ignored: false,
+                    reason: None,
+                    issue: Some(issue),
+                    run: next_run,
+                    workflow_run: Some(updated_wf),
+                }))
+            } else {
+                Ok(Some(WebhookOutcome {
+                    accepted: true,
+                    ignored: false,
+                    reason: Some("waiting for checks/approval".to_string()),
+                    issue: Some(issue),
+                    run: None,
+                    workflow_run: Some(wf_run),
+                }))
+            }
+        }
+        PrGateSignal::Check {
+            conclusion,
+            detail_url,
+            name,
+            ..
+        } => {
+            store.record_event(
+                issue.project.as_deref(),
+                Some(&issue.id),
+                actor,
+                "pr_gate_check",
+                &serde_json::json!({
+                    "workflow_run_id": wf_run.id,
+                    "conclusion": conclusion,
+                    "name": name,
+                    "url": detail_url,
+                }),
+                now,
+            )?;
+            let (has_approval, has_green_checks, approval_comment) =
+                pr_gate_readiness(store, &issue.id, &wf_run.id, since_event_id)?;
+            if has_approval && has_green_checks {
+                let msg = approval_comment
+                    .as_deref()
+                    .unwrap_or("Checks green and PR approved.");
+                let (updated_wf, next_run, _) = automation::signal_workflow_run(
+                    store,
+                    &wf_run.id,
+                    RunOutcome::Approved,
+                    Some(msg),
+                    actor,
+                    now,
+                )?;
+                Ok(Some(WebhookOutcome {
+                    accepted: true,
+                    ignored: false,
+                    reason: None,
+                    issue: Some(issue),
+                    run: next_run,
+                    workflow_run: Some(updated_wf),
+                }))
+            } else {
+                Ok(Some(WebhookOutcome {
+                    accepted: true,
+                    ignored: false,
+                    reason: Some("waiting for checks/approval".to_string()),
+                    issue: Some(issue),
+                    run: None,
+                    workflow_run: Some(wf_run),
+                }))
+            }
+        }
+    }
+}
+
+fn pr_gate_readiness(
+    store: &Store,
+    issue_id: &str,
+    wf_run_id: &str,
+    since_event_id: i64,
+) -> Result<(bool, bool, Option<String>), WorkError> {
+    let events = store.events_for_issue(issue_id)?;
+    let mut has_approval = false;
+    let mut has_green_checks = false;
+    let mut approval_comment = None;
+    for event in events {
+        if event.id <= since_event_id {
+            continue;
+        }
+        if event.detail.get("workflow_run_id").and_then(Value::as_str) != Some(wf_run_id) {
+            continue;
+        }
+        if event.kind == "pr_gate_review"
+            && event.detail.get("state").and_then(Value::as_str) == Some("approved")
+        {
+            has_approval = true;
+            if let Some(comment) = event.detail.get("comment").and_then(Value::as_str) {
+                approval_comment = Some(comment.to_string());
+            }
+        } else if event.kind == "pr_gate_check"
+            && event.detail.get("conclusion").and_then(Value::as_str) == Some("success")
+        {
+            has_green_checks = true;
+        }
+    }
+    Ok((has_approval, has_green_checks, approval_comment))
 }
 
 fn parse_github_payload(
@@ -823,7 +1323,7 @@ where
 mod tests {
     use super::*;
     use crate::automation::{WorkflowEdgeInput, WorkflowInput, WorkflowStepInput, create_workflow};
-    use crate::state::{IssueState, RunOutcome};
+    use crate::state::{IssueState, RunOutcome, StepKind};
 
     fn sample_workflow(store: &Store) -> String {
         create_workflow(
@@ -840,6 +1340,7 @@ mod tests {
                     WorkflowStepInput {
                         step_key: "fix".to_string(),
                         name: "Fix".to_string(),
+                        step_kind: StepKind::Agent,
                         agent_name: "builder".to_string(),
                         prompt_template: "Fix {{issue.title}}".to_string(),
                         enter_state: Some(IssueState::InProgress),
@@ -850,6 +1351,7 @@ mod tests {
                     WorkflowStepInput {
                         step_key: "review".to_string(),
                         name: "Review".to_string(),
+                        step_kind: StepKind::Agent,
                         agent_name: "reviewer".to_string(),
                         prompt_template: "Review {{issue.title}}".to_string(),
                         enter_state: Some(IssueState::InReview),

@@ -73,6 +73,8 @@ client commands:
   workflow start <workflow-id> <issue-id>
   workflow runs [--workflow <id>] [--issue <id>]
   workflow resume <workflow-run-id>
+  workflow signal <workflow-run-id> --outcome <done|approved|changes_requested|failed>
+                  [--comment <text>]
   help | --help | -h";
 
 /// Global configuration extracted from CLI flags and environment variables.
@@ -223,6 +225,11 @@ enum Command {
     },
     WorkflowResume {
         id: String,
+    },
+    WorkflowSignal {
+        id: String,
+        outcome: String,
+        comment: Option<String>,
     },
 }
 
@@ -1208,7 +1215,37 @@ fn parse_workflow(args: &[String]) -> anyhow::Result<Command> {
             };
             Ok(Command::WorkflowResume { id: id.clone() })
         }
-        _ => bail!("unknown `workflow` subcommand '{sub}'; expected list, start, runs, or resume"),
+        "signal" => {
+            let Some(id) = tail.first() else {
+                bail!(
+                    "usage: monkeys workflow signal <workflow-run-id> --outcome <done|approved|changes_requested|failed> [--comment <text>]"
+                );
+            };
+            let mut outcome = None;
+            let mut comment = None;
+            let mut i = 1;
+            while i < tail.len() {
+                let arg = tail[i].as_str();
+                if arg == "--outcome" || arg.starts_with("--outcome=") {
+                    outcome = Some(take_value(tail, &mut i, "--outcome")?);
+                } else if arg == "--comment" || arg.starts_with("--comment=") {
+                    comment = Some(take_value(tail, &mut i, "--comment")?);
+                } else {
+                    bail!("unknown option '{arg}' for `workflow signal`");
+                }
+            }
+            let Some(outcome) = outcome else {
+                bail!("`workflow signal` requires --outcome");
+            };
+            Ok(Command::WorkflowSignal {
+                id: id.clone(),
+                outcome,
+                comment,
+            })
+        }
+        _ => bail!(
+            "unknown `workflow` subcommand '{sub}'; expected list, start, runs, resume, or signal"
+        ),
     }
 }
 
@@ -1555,6 +1592,21 @@ fn execute(client: &Client, command: &Command) -> anyhow::Result<Value> {
             &format!("/workflow-runs/{}/resume", encode_segment(id)),
             None,
         ),
+        Command::WorkflowSignal {
+            id,
+            outcome,
+            comment,
+        } => {
+            let mut payload = Map::new();
+            payload.insert("outcome".to_string(), json!(outcome));
+            if let Some(comment) = comment {
+                payload.insert("comment".to_string(), json!(comment));
+            }
+            client.post(
+                &format!("/workflow-runs/{}/signal", encode_segment(id)),
+                Some(Value::Object(payload)),
+            )
+        }
     }
 }
 
@@ -2020,6 +2072,20 @@ fn format_human(command: &Command, value: &Value) -> String {
                 s(run, "id"),
             )
         }
+        Command::WorkflowSignal { .. } => {
+            let wf_run = &value["workflow_run"];
+            let run_id = value
+                .get("run")
+                .filter(|v| !v.is_null())
+                .and_then(|v| v.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("-");
+            format!(
+                "workflow_run={} [{}]  run={run_id}\n",
+                s(wf_run, "id"),
+                s(wf_run, "status"),
+            )
+        }
         Command::WorkflowRuns { .. } => {
             let Some(items) = value.as_array() else {
                 return format!("{value}\n");
@@ -2378,6 +2444,30 @@ mod tests {
             Command::WorkflowRuns {
                 workflow_id: Some("WF-1".to_string()),
                 issue_id: Some("ISS-2".to_string()),
+            }
+        );
+
+        let wf_signal = parse_invocation(
+            &args(&[
+                "workflow",
+                "signal",
+                "WFR-9",
+                "--outcome",
+                "changes_requested",
+                "--comment",
+                "fix tests",
+            ]),
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            wf_signal.command,
+            Command::WorkflowSignal {
+                id: "WFR-9".to_string(),
+                outcome: "changes_requested".to_string(),
+                comment: Some("fix tests".to_string()),
             }
         );
     }

@@ -11,7 +11,7 @@ use crate::cost::{self, Usage};
 use crate::cron::CronExpr;
 use crate::db::{Db, DbError, DbRow, DbVal};
 use crate::state::{
-    IssueState, RunOutcome, RunStatus, ScheduleKind, TriggerEventKind, WorkflowRunStatus,
+    IssueState, RunOutcome, RunStatus, ScheduleKind, StepKind, TriggerEventKind, WorkflowRunStatus,
 };
 use crate::store::{Comment, Issue, IssuePatch, Store, WorkError, parse_col, parse_opt_col};
 
@@ -28,7 +28,7 @@ const SCHEDULE_COLUMNS: &str = "id, name, enabled, kind, cron_expr, from_state, 
 const WORKFLOW_COLUMNS: &str = "id, name, description, enabled, project_id, trigger_state, \
     max_loops, budget_usd, created_by, created_at, updated_at";
 
-const WORKFLOW_STEP_COLUMNS: &str = "id, workflow_id, step_key, name, agent_name, \
+const WORKFLOW_STEP_COLUMNS: &str = "id, workflow_id, step_key, name, step_kind, agent_name, \
     prompt_template, enter_state, is_entry, pos_x, pos_y";
 
 const WORKFLOW_EDGE_COLUMNS: &str =
@@ -1399,6 +1399,7 @@ pub struct WorkflowStep {
     pub workflow_id: String,
     pub step_key: String,
     pub name: String,
+    pub step_kind: StepKind,
     pub agent_name: String,
     pub prompt_template: String,
     pub enter_state: Option<IssueState>,
@@ -1454,6 +1455,9 @@ pub struct WorkflowRunDetail {
 pub struct WorkflowStepInput {
     pub step_key: String,
     pub name: String,
+    #[serde(default)]
+    pub step_kind: StepKind,
+    #[serde(default)]
     pub agent_name: String,
     #[serde(default)]
     pub prompt_template: String,
@@ -1628,6 +1632,12 @@ pub fn start_workflow(
         .find(|step| step.is_entry)
         .or_else(|| detail.steps.first())
         .ok_or_else(|| WorkError::Invalid(format!("workflow {workflow_id} has no steps")))?;
+    if entry.step_kind == StepKind::Wait {
+        return Err(WorkError::Invalid(format!(
+            "workflow {workflow_id} entry step “{}” cannot be a wait step",
+            entry.step_key
+        )));
+    }
 
     let wf_run_id = new_id("WFR");
     store.db().execute(
@@ -1870,7 +1880,64 @@ pub fn cancel_workflow_run(
     get_workflow_run_row(store, id)
 }
 
-/// Rolls up token/cost totals onto `workflow_runs`, enforces budget and loop caps, and enqueues the next step if matched.
+/// Signals a `waiting` Workflow run with an external outcome and optional comment,
+/// posting the comment onto the Issue and advancing along the matching edge.
+pub fn signal_workflow_run(
+    store: &Store,
+    id: &str,
+    outcome: RunOutcome,
+    comment: Option<&str>,
+    actor: &str,
+    now: i64,
+) -> Result<(WorkflowRun, Option<Run>, Option<Comment>), WorkError> {
+    let wf_run = get_workflow_run_row(store, id)?;
+    if wf_run.status != WorkflowRunStatus::Waiting {
+        return Err(WorkError::Conflict(format!(
+            "workflow run {id} is {} and cannot be signaled (expected waiting)",
+            wf_run.status
+        )));
+    }
+    let current_key = wf_run.current_step.as_deref().ok_or_else(|| {
+        WorkError::Conflict(format!("workflow run {id} has no current step to signal"))
+    })?;
+
+    let posted_comment = match comment {
+        Some(body) if !body.trim().is_empty() => {
+            Some(store.comment(&wf_run.issue_id, actor, body, now)?)
+        }
+        _ => None,
+    };
+
+    let project_id = store.issue(&wf_run.issue_id).ok().and_then(|i| i.project);
+    store.record_event(
+        project_id.as_deref(),
+        Some(&wf_run.issue_id),
+        actor,
+        "workflow_signaled",
+        &serde_json::json!({
+            "workflow_id": wf_run.workflow_id,
+            "workflow_run_id": id,
+            "step_key": current_key,
+            "outcome": outcome,
+            "comment_id": posted_comment.as_ref().map(|c| c.id),
+        }),
+        now,
+    )?;
+
+    let (updated_wf_run, next_run) = route_workflow_edge(
+        store,
+        id,
+        current_key,
+        outcome,
+        actor,
+        posted_comment.as_ref().map(|c| c.body.as_str()),
+        now,
+    )?;
+
+    Ok((updated_wf_run, next_run, posted_comment))
+}
+
+/// Rolls up token/cost totals onto `workflow_runs`, enforces budget cap, and delegates edge routing.
 fn advance_workflow(
     store: &Store,
     wf_run_id: &str,
@@ -1903,15 +1970,14 @@ fn advance_workflow(
         .or(wf_run.current_step.as_deref())
         .unwrap_or("");
 
-    let matching_edge = detail
-        .edges
-        .iter()
-        .find(|edge| edge.from_step == current_key && edge.on_outcome == outcome);
-
     // Budget guard runs right after rolling up usage so a step that pushes cost past the cap pauses the workflow.
     if let Some(cap) = detail.workflow.budget_usd
         && wf_run.total_cost_usd > cap
     {
+        let matching_edge = detail
+            .edges
+            .iter()
+            .find(|edge| edge.from_step == current_key && edge.on_outcome == outcome);
         let resume_step =
             matching_edge
                 .and_then(|edge| edge.to_step.as_deref())
@@ -1950,7 +2016,36 @@ fn advance_workflow(
         return Ok((get_workflow_run_row(store, wf_run_id)?, None));
     }
 
+    route_workflow_edge(
+        store,
+        wf_run_id,
+        current_key,
+        outcome,
+        &finished_run.agent_name,
+        feedback_comment,
+        now,
+    )
+}
+
+/// Routes a workflow run along the edge matching `(current_key, outcome)`, enforcing `max_traversals` and `max_loops`.
+fn route_workflow_edge(
+    store: &Store,
+    wf_run_id: &str,
+    current_key: &str,
+    outcome: RunOutcome,
+    feedback_author: &str,
+    feedback_comment: Option<&str>,
+    now: i64,
+) -> Result<(WorkflowRun, Option<Run>), WorkError> {
+    let wf_run = get_workflow_run_row(store, wf_run_id)?;
+    let detail = get_workflow(store, &wf_run.workflow_id)?;
+    let matching_edge = detail
+        .edges
+        .iter()
+        .find(|edge| edge.from_step == current_key && edge.on_outcome == outcome);
+
     let Some(edge) = matching_edge else {
+        let project_id = store.issue(&wf_run.issue_id).ok().and_then(|i| i.project);
         let target_status = if outcome == RunOutcome::Failed {
             WorkflowRunStatus::Failed
         } else {
@@ -1962,7 +2057,7 @@ fn advance_workflow(
             &[wf_run_id.into(), terminal_status.into(), now.into()],
         )?;
         store.record_event(
-            finished_run.project_id.as_deref(),
+            project_id.as_deref(),
             Some(&wf_run.issue_id),
             "workflow",
             if terminal_status == WorkflowRunStatus::Failed {
@@ -2121,15 +2216,6 @@ fn advance_workflow(
         }
     }
 
-    store.db().execute(
-        "UPDATE workflow_runs SET current_step = ?2, loop_count = ?3 WHERE id = ?1",
-        &[
-            wf_run_id.into(),
-            next_key.as_str().into(),
-            new_loop_count.into(),
-        ],
-    )?;
-
     let target_state = next_step.enter_state.or(edge.set_state);
     if let Some(state) = target_state
         && issue.state != state
@@ -2145,11 +2231,51 @@ fn advance_workflow(
         issue = updated;
     }
 
+    // Wait steps park the workflow at zero cost without enqueueing a Run until signaled externally.
+    if next_step.step_kind == StepKind::Wait {
+        let waiting_status = wf_run.status.transition(WorkflowRunStatus::Waiting)?;
+        store.db().execute(
+            "UPDATE workflow_runs SET status = ?2, current_step = ?3, loop_count = ?4, finished_at = NULL WHERE id = ?1",
+            &[
+                wf_run_id.into(),
+                waiting_status.into(),
+                next_key.as_str().into(),
+                new_loop_count.into(),
+            ],
+        )?;
+        store.record_event(
+            issue.project.as_deref(),
+            Some(&issue.id),
+            "workflow",
+            "workflow_waiting",
+            &serde_json::json!({
+                "workflow_id": wf_run.workflow_id,
+                "workflow_run_id": wf_run_id,
+                "step_key": next_key,
+                "from_step": current_key,
+                "via_edge_id": edge.id,
+                "outcome": outcome,
+            }),
+            now,
+        )?;
+        return Ok((get_workflow_run_row(store, wf_run_id)?, None));
+    }
+
+    let running_status = wf_run.status.transition(WorkflowRunStatus::Running)?;
+    store.db().execute(
+        "UPDATE workflow_runs SET status = ?4, current_step = ?2, loop_count = ?3, finished_at = NULL WHERE id = ?1",
+        &[
+            wf_run_id.into(),
+            next_key.as_str().into(),
+            new_loop_count.into(),
+            running_status.into(),
+        ],
+    )?;
+
     let mut prompt = render_prompt(&next_step.prompt_template, &issue, None);
     if let Some(feedback) = feedback_comment.filter(|text| !text.trim().is_empty()) {
         prompt.push_str(&format!(
-            "\n\nFeedback from previous step ({}):\n{}",
-            finished_run.agent_name, feedback
+            "\n\nFeedback from previous step ({feedback_author}):\n{feedback}"
         ));
     }
 
@@ -2258,7 +2384,7 @@ pub(crate) fn has_active_workflow_run(
         "SELECT COUNT(*) FROM workflow_runs
          WHERE workflow_id = ?1
            AND issue_id = ?2
-           AND status IN ('running', 'paused_max_loops', 'paused_budget')",
+           AND status IN ('running', 'waiting', 'paused_max_loops', 'paused_budget')",
         &[workflow_id.into(), issue_id.into()],
         |row| row.get_i64(0),
     )?;
@@ -2333,7 +2459,7 @@ fn validate_workflow_input(store: &Store, input: &WorkflowInput) -> Result<usize
                 step.step_key
             )));
         }
-        if step.agent_name.trim().is_empty() {
+        if step.step_kind == StepKind::Agent && step.agent_name.trim().is_empty() {
             return Err(WorkError::Invalid(format!(
                 "workflow step “{}” agent_name must not be empty",
                 step.step_key
@@ -2388,14 +2514,15 @@ fn insert_workflow_graph(
         let step_id = new_id("WFS");
         tx.execute(
             "INSERT INTO workflow_steps (
-                 id, workflow_id, step_key, name, agent_name, prompt_template,
+                 id, workflow_id, step_key, name, step_kind, agent_name, prompt_template,
                  enter_state, is_entry, pos_x, pos_y
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             &[
                 step_id.as_str().into(),
                 workflow_id.into(),
                 step.step_key.as_str().into(),
                 step.name.as_str().into(),
+                step.step_kind.into(),
                 step.agent_name.as_str().into(),
                 step.prompt_template.as_str().into(),
                 step.enter_state.into(),
@@ -2491,7 +2618,8 @@ fn is_loop_back(
         return Ok(false);
     };
     let Some(from_first) = first_seq_for_step(store, workflow_run_id, from_key)? else {
-        return Ok(false);
+        // Leaving a wait step (which enqueues no Run) back to a step that already ran is a loop-back.
+        return Ok(true);
     };
     Ok(to_first <= from_first)
 }
@@ -2601,12 +2729,13 @@ fn workflow_step_from_row(row: &DbRow) -> Result<WorkflowStep, DbError> {
         workflow_id: row.get_string(1)?,
         step_key: row.get_string(2)?,
         name: row.get_string(3)?,
-        agent_name: row.get_string(4)?,
-        prompt_template: row.get_string(5)?,
-        enter_state: parse_opt_col(row.get_opt_string(6)?, IssueState::parse)?,
-        is_entry: row.get_bool(7)?,
-        pos_x: row.get_f64(8)?,
-        pos_y: row.get_f64(9)?,
+        step_kind: parse_col(StepKind::parse(&row.get_string(4)?))?,
+        agent_name: row.get_string(5)?,
+        prompt_template: row.get_string(6)?,
+        enter_state: parse_opt_col(row.get_opt_string(7)?, IssueState::parse)?,
+        is_entry: row.get_bool(8)?,
+        pos_x: row.get_f64(9)?,
+        pos_y: row.get_f64(10)?,
     })
 }
 
@@ -2668,6 +2797,7 @@ mod tests {
                 WorkflowStepInput {
                     step_key: "implement".to_string(),
                     name: "Implement".to_string(),
+                    step_kind: StepKind::Agent,
                     agent_name: "builder".to_string(),
                     prompt_template: "Implement {{issue.id}}: {{issue.title}} ({{issue.state}})"
                         .to_string(),
@@ -2679,6 +2809,7 @@ mod tests {
                 WorkflowStepInput {
                     step_key: "review".to_string(),
                     name: "Review".to_string(),
+                    step_kind: StepKind::Agent,
                     agent_name: "reviewer".to_string(),
                     prompt_template: "Review {{issue.id}}: {{issue.title}}".to_string(),
                     enter_state: Some(IssueState::InReview),
@@ -3365,6 +3496,7 @@ mod tests {
             steps: vec![WorkflowStepInput {
                 step_key: "only".to_string(),
                 name: "Only".to_string(),
+                step_kind: StepKind::Agent,
                 agent_name: "builder".to_string(),
                 prompt_template: String::new(),
                 enter_state: None,
@@ -3973,5 +4105,282 @@ mod tests {
                 .contains(&format!("Respond to {}", issue.id))
         );
         assert_eq!(runs_for_schedule(&store, &cc_sched.id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn workflow_entering_wait_step_parks_without_enqueueing_run() {
+        let store = Store::in_memory().unwrap();
+        let issue = store
+            .create_issue("Wait gate issue", "Implement PR gate", 1_000)
+            .unwrap();
+
+        let wf = create_workflow(
+            &store,
+            &WorkflowInput {
+                name: "PR Gate".to_string(),
+                description: "Implement then wait for PR".to_string(),
+                enabled: true,
+                project_id: None,
+                trigger_state: None,
+                max_loops: 3,
+                budget_usd: None,
+                steps: vec![
+                    WorkflowStepInput {
+                        step_key: "implement".to_string(),
+                        name: "Implement".to_string(),
+                        step_kind: StepKind::Agent,
+                        agent_name: "builder".to_string(),
+                        prompt_template: "Open a PR".to_string(),
+                        enter_state: Some(IssueState::InProgress),
+                        is_entry: true,
+                        pos_x: 0.0,
+                        pos_y: 0.0,
+                    },
+                    WorkflowStepInput {
+                        step_key: "wait-pr".to_string(),
+                        name: "Wait for PR".to_string(),
+                        step_kind: StepKind::Wait,
+                        agent_name: String::new(),
+                        prompt_template: String::new(),
+                        enter_state: Some(IssueState::InReview),
+                        is_entry: false,
+                        pos_x: 200.0,
+                        pos_y: 0.0,
+                    },
+                ],
+                edges: vec![WorkflowEdgeInput {
+                    from_step: "implement".to_string(),
+                    to_step: Some("wait-pr".to_string()),
+                    on_outcome: RunOutcome::Done,
+                    set_state: None,
+                    label: "pr opened".to_string(),
+                    max_traversals: None,
+                }],
+            },
+            "sam",
+            1_000,
+        )
+        .unwrap();
+
+        assert_eq!(wf.steps[0].step_kind, StepKind::Agent);
+        assert_eq!(wf.steps[1].step_kind, StepKind::Wait);
+        assert_eq!(wf.steps[1].agent_name, "");
+
+        let (wf_run, first_run) =
+            start_workflow(&store, &wf.workflow.id, &issue.id, "sam", 1_010).unwrap();
+        assert_eq!(wf_run.status, WorkflowRunStatus::Running);
+        assert_eq!(first_run.step_key.as_deref(), Some("implement"));
+
+        let claimed = claim_next_run(&store, "builder", LEASE, 1_020)
+            .unwrap()
+            .unwrap();
+        let finished = finish_run(
+            &store,
+            &claimed.id,
+            "builder",
+            &FinishRunInput {
+                outcome: RunOutcome::Done,
+                comment: Some("Opened PR".to_string()),
+                error: None,
+                usage: Usage::default(),
+            },
+            1_030,
+        )
+        .unwrap();
+
+        assert!(finished.next_run.is_none());
+        let waiting = finished.workflow_run.unwrap();
+        assert_eq!(waiting.status, WorkflowRunStatus::Waiting);
+        assert_eq!(waiting.current_step.as_deref(), Some("wait-pr"));
+        assert!(waiting.finished_at.is_none());
+        assert_eq!(store.issue(&issue.id).unwrap().state, IssueState::InReview);
+        assert!(has_active_workflow_run(&store, &wf.workflow.id, &issue.id).unwrap());
+        assert!(
+            list_runs(&store, None, Some(RunStatus::Queued), 10)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn workflow_wait_gate_loops_back_on_changes_requested_and_completes_on_approved() {
+        let store = Store::in_memory().unwrap();
+        let issue = store
+            .create_issue("PR feedback loop", "Ship feature with PR", 1_000)
+            .unwrap();
+
+        let wf = create_workflow(
+            &store,
+            &WorkflowInput {
+                name: "PR Loop".to_string(),
+                description: "Implement -> wait-pr -> loop or done".to_string(),
+                enabled: true,
+                project_id: None,
+                trigger_state: None,
+                max_loops: 2,
+                budget_usd: None,
+                steps: vec![
+                    WorkflowStepInput {
+                        step_key: "implement".to_string(),
+                        name: "Implement".to_string(),
+                        step_kind: StepKind::Agent,
+                        agent_name: "builder".to_string(),
+                        prompt_template: "Implement {{issue.id}}".to_string(),
+                        enter_state: Some(IssueState::InProgress),
+                        is_entry: true,
+                        pos_x: 0.0,
+                        pos_y: 0.0,
+                    },
+                    WorkflowStepInput {
+                        step_key: "wait-pr".to_string(),
+                        name: "Wait for PR".to_string(),
+                        step_kind: StepKind::Wait,
+                        agent_name: String::new(),
+                        prompt_template: String::new(),
+                        enter_state: Some(IssueState::InReview),
+                        is_entry: false,
+                        pos_x: 200.0,
+                        pos_y: 0.0,
+                    },
+                ],
+                edges: vec![
+                    WorkflowEdgeInput {
+                        from_step: "implement".to_string(),
+                        to_step: Some("wait-pr".to_string()),
+                        on_outcome: RunOutcome::Done,
+                        set_state: None,
+                        label: "pr opened".to_string(),
+                        max_traversals: None,
+                    },
+                    WorkflowEdgeInput {
+                        from_step: "wait-pr".to_string(),
+                        to_step: Some("implement".to_string()),
+                        on_outcome: RunOutcome::ChangesRequested,
+                        set_state: None,
+                        label: "changes requested".to_string(),
+                        max_traversals: Some(2),
+                    },
+                    WorkflowEdgeInput {
+                        from_step: "wait-pr".to_string(),
+                        to_step: None,
+                        on_outcome: RunOutcome::Approved,
+                        set_state: Some(IssueState::Done),
+                        label: "approved".to_string(),
+                        max_traversals: None,
+                    },
+                ],
+            },
+            "sam",
+            1_000,
+        )
+        .unwrap();
+
+        let (wf_run, _) = start_workflow(&store, &wf.workflow.id, &issue.id, "sam", 1_010).unwrap();
+
+        // Signaling a running (non-waiting) workflow is rejected with Conflict.
+        let err = signal_workflow_run(
+            &store,
+            &wf_run.id,
+            RunOutcome::Approved,
+            None,
+            "reviewer",
+            1_015,
+        )
+        .unwrap_err();
+        assert!(matches!(err, WorkError::Conflict(_)));
+
+        // First implement pass finishes and parks at wait-pr.
+        let run1 = claim_next_run(&store, "builder", LEASE, 1_020)
+            .unwrap()
+            .unwrap();
+        let fin1 = finish_run(
+            &store,
+            &run1.id,
+            "builder",
+            &FinishRunInput {
+                outcome: RunOutcome::Done,
+                comment: Some("PR #1 opened".to_string()),
+                error: None,
+                usage: Usage::default(),
+            },
+            1_030,
+        )
+        .unwrap();
+        assert_eq!(
+            fin1.workflow_run.unwrap().status,
+            WorkflowRunStatus::Waiting
+        );
+        assert!(fin1.next_run.is_none());
+
+        // Signal changes_requested -> posts comment, records event, loops back to implement with feedback.
+        let (wf_after_reject, next_run, comment) = signal_workflow_run(
+            &store,
+            &wf_run.id,
+            RunOutcome::ChangesRequested,
+            Some("fix tests"),
+            "reviewer",
+            1_040,
+        )
+        .unwrap();
+        assert_eq!(wf_after_reject.status, WorkflowRunStatus::Running);
+        assert_eq!(wf_after_reject.current_step.as_deref(), Some("implement"));
+        assert_eq!(wf_after_reject.loop_count, 1);
+        assert_eq!(comment.unwrap().body, "fix tests");
+        let run2_queued = next_run.unwrap();
+        assert_eq!(run2_queued.step_key.as_deref(), Some("implement"));
+        assert_eq!(run2_queued.attempt, 2);
+        assert!(run2_queued.prompt.contains("fix tests"));
+        assert_eq!(
+            store.issue(&issue.id).unwrap().state,
+            IssueState::InProgress
+        );
+
+        // Second implement pass finishes and parks at wait-pr again.
+        let run2 = claim_next_run(&store, "builder", LEASE, 1_050)
+            .unwrap()
+            .unwrap();
+        let fin2 = finish_run(
+            &store,
+            &run2.id,
+            "builder",
+            &FinishRunInput {
+                outcome: RunOutcome::Done,
+                comment: Some("Fixed tests".to_string()),
+                error: None,
+                usage: Usage::default(),
+            },
+            1_060,
+        )
+        .unwrap();
+        assert_eq!(
+            fin2.workflow_run.unwrap().status,
+            WorkflowRunStatus::Waiting
+        );
+
+        // Signal approved -> completes workflow and moves Issue to done.
+        let (wf_done, no_next, approve_comment) = signal_workflow_run(
+            &store,
+            &wf_run.id,
+            RunOutcome::Approved,
+            Some("LGTM"),
+            "reviewer",
+            1_070,
+        )
+        .unwrap();
+        assert_eq!(wf_done.status, WorkflowRunStatus::Completed);
+        assert!(wf_done.current_step.is_none());
+        assert_eq!(wf_done.finished_at, Some(1_070));
+        assert!(no_next.is_none());
+        assert_eq!(approve_comment.unwrap().body, "LGTM");
+        assert_eq!(store.issue(&issue.id).unwrap().state, IssueState::Done);
+
+        let events = store.events_for_issue(&issue.id).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.kind == "workflow_signaled")
+                .count(),
+            2
+        );
     }
 }
