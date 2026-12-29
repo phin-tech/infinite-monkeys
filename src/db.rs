@@ -175,7 +175,8 @@ const POSTGRES_V2_SCHEMA: &str = "
         to_step TEXT,
         on_outcome TEXT NOT NULL,
         set_state TEXT,
-        label TEXT NOT NULL DEFAULT ''
+        label TEXT NOT NULL DEFAULT '',
+        max_traversals BIGINT
     );
     CREATE TABLE IF NOT EXISTS workflow_runs (
         id TEXT PRIMARY KEY,
@@ -200,6 +201,7 @@ const POSTGRES_V2_SCHEMA: &str = "
         step_key TEXT,
         attempt BIGINT NOT NULL DEFAULT 1,
         step_order BIGINT NOT NULL DEFAULT 0,
+        via_edge_id TEXT,
         project_id TEXT,
         issue_id TEXT,
         agent_name TEXT NOT NULL,
@@ -790,7 +792,7 @@ impl Db {
         }
     }
 
-    /// Creates all v2 tables and indexes in Postgres if version 2 has not yet been applied.
+    /// Creates all v2 tables and indexes in Postgres if version 2 has not yet been applied, then applies v4 columns.
     pub fn migrate_postgres(&self) -> Result<(), DbError> {
         self.execute_batch(POSTGRES_SCHEMA_MIGRATIONS)?;
         self.with_transaction(|tx| {
@@ -804,6 +806,21 @@ impl Db {
                 tx.execute(
                     "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
                     &[DbVal::Int(2)],
+                )?;
+            }
+            let v4_applied = tx.query_opt(
+                "SELECT version FROM schema_migrations WHERE version = ?1",
+                &[DbVal::Int(4)],
+                |row| row.get_i64(0),
+            )?;
+            if v4_applied.is_none() {
+                tx.execute_batch(
+                    "ALTER TABLE workflow_edges ADD COLUMN IF NOT EXISTS max_traversals BIGINT;
+                     ALTER TABLE runs ADD COLUMN IF NOT EXISTS via_edge_id TEXT;",
+                )?;
+                tx.execute(
+                    "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
+                    &[DbVal::Int(4)],
                 )?;
             }
             Ok::<(), DbError>(())

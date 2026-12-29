@@ -167,7 +167,8 @@ const V2_TABLES: &str = "
         to_step TEXT,
         on_outcome TEXT NOT NULL,
         set_state TEXT,
-        label TEXT NOT NULL DEFAULT ''
+        label TEXT NOT NULL DEFAULT '',
+        max_traversals INTEGER
     );
     CREATE TABLE IF NOT EXISTS workflow_runs (
         id TEXT PRIMARY KEY,
@@ -192,6 +193,7 @@ const V2_TABLES: &str = "
         step_key TEXT,
         attempt INTEGER NOT NULL DEFAULT 1,
         step_order INTEGER NOT NULL DEFAULT 0,
+        via_edge_id TEXT,
         project_id TEXT,
         issue_id TEXT,
         agent_name TEXT NOT NULL,
@@ -427,6 +429,9 @@ impl Store {
         }
         if version < 3 {
             migrate_v3(&mut connection)?;
+        }
+        if version < 4 {
+            migrate_v4(&mut connection)?;
         }
         Ok(Store {
             db: Db::Sqlite(connection),
@@ -1232,6 +1237,29 @@ fn migrate_v3(connection: &mut Connection) -> Result<(), WorkError> {
     Ok(())
 }
 
+fn migrate_v4(connection: &mut Connection) -> Result<(), WorkError> {
+    let tx = connection.transaction()?;
+    let edge_cols: HashSet<String> = {
+        let mut statement = tx.prepare("PRAGMA table_info(workflow_edges)")?;
+        let mapped = statement.query_map([], |row| row.get::<_, String>(1))?;
+        mapped.collect::<Result<HashSet<_>, _>>()?
+    };
+    if !edge_cols.contains("max_traversals") {
+        tx.execute_batch("ALTER TABLE workflow_edges ADD COLUMN max_traversals INTEGER;")?;
+    }
+    let run_cols: HashSet<String> = {
+        let mut statement = tx.prepare("PRAGMA table_info(runs)")?;
+        let mapped = statement.query_map([], |row| row.get::<_, String>(1))?;
+        mapped.collect::<Result<HashSet<_>, _>>()?
+    };
+    if !run_cols.contains("via_edge_id") {
+        tx.execute_batch("ALTER TABLE runs ADD COLUMN via_edge_id TEXT;")?;
+    }
+    tx.pragma_update(None, "user_version", 4)?;
+    tx.commit()?;
+    Ok(())
+}
+
 pub(crate) fn parse_col<T>(parsed: Result<T, WorkError>) -> Result<T, DbError> {
     parsed.map_err(|error| DbError::Message(error.to_string()))
 }
@@ -1541,8 +1569,8 @@ mod tests {
             .db()
             .query_row("PRAGMA user_version", &[], |row| row.get_i64(0))
             .unwrap();
-        // v3 adds runs.step_order on top of the v2 schema.
-        assert_eq!(v, 3);
+        // v3 adds runs.step_order and v4 adds workflow_edges.max_traversals and runs.via_edge_id.
+        assert_eq!(v, 4);
         store.health_check().unwrap();
 
         let issue = store.issue("WORK-old1").unwrap();
@@ -1606,11 +1634,20 @@ mod tests {
             assert_eq!(count, 1, "expected table {table} to exist");
         }
 
-        let step_order_cols = store
+        let run_cols = store
             .db()
             .query_all("PRAGMA table_info(runs)", &[], |row| row.get_string(1))
             .unwrap();
-        assert!(step_order_cols.iter().any(|name| name == "step_order"));
+        assert!(run_cols.iter().any(|name| name == "step_order"));
+        assert!(run_cols.iter().any(|name| name == "via_edge_id"));
+
+        let edge_cols = store
+            .db()
+            .query_all("PRAGMA table_info(workflow_edges)", &[], |row| {
+                row.get_string(1)
+            })
+            .unwrap();
+        assert!(edge_cols.iter().any(|name| name == "max_traversals"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

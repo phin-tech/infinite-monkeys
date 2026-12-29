@@ -2276,6 +2276,7 @@ function cloneWorkflowDraft(detail) {
       on_outcome: e.on_outcome,
       set_state: e.set_state || null,
       label: e.label || "",
+      max_traversals: e.max_traversals ?? null,
     })),
   };
 }
@@ -2295,9 +2296,9 @@ function newBlankWorkflowDraft() {
       { step_key: "review", name: "Review", agent_name: "reviewer", prompt_template: "Review changes for {{title}}.", enter_state: "in_review", is_entry: false, pos_x: 310, pos_y: 80 },
     ],
     edges: [
-      { from_step: "implement", to_step: "review", on_outcome: "done", set_state: "in_review", label: "" },
-      { from_step: "review", to_step: "implement", on_outcome: "changes_requested", set_state: "in_progress", label: "" },
-      { from_step: "review", to_step: null, on_outcome: "approved", set_state: "done", label: "" },
+      { from_step: "implement", to_step: "review", on_outcome: "done", set_state: "in_review", label: "", max_traversals: null },
+      { from_step: "review", to_step: "implement", on_outcome: "changes_requested", set_state: "in_progress", label: "", max_traversals: null },
+      { from_step: "review", to_step: null, on_outcome: "approved", set_state: "done", label: "", max_traversals: null },
     ],
   };
 }
@@ -2521,6 +2522,9 @@ async function saveWorkflow() {
       on_outcome: e.on_outcome,
       set_state: e.set_state || null,
       label: e.label || "",
+      max_traversals: e.max_traversals === null || e.max_traversals === undefined || e.max_traversals === ""
+        ? null
+        : Number(e.max_traversals),
     })),
   };
 
@@ -2625,7 +2629,8 @@ function buildWorkflowEdges(byKey, activeStepKey) {
     if (!src) return;
     const outcomeCls = OUTCOMES.includes(edge.on_outcome) ? edge.on_outcome : "default";
     const isFromActive = Boolean(activeStepKey && edge.from_step === activeStepKey);
-    const labelText = edge.on_outcome + (edge.set_state ? " → " + edge.set_state : "");
+    const maxSuffix = edge.max_traversals != null ? " · max " + edge.max_traversals : "";
+    const labelText = edge.on_outcome + (edge.set_state ? " → " + edge.set_state : "") + maxSuffix;
 
     if (!edge.to_step) {
       // Terminal "Finish" stub curving gently to the right of the step node.
@@ -2643,11 +2648,12 @@ function buildWorkflowEdges(byKey, activeStepKey) {
         class: "edge-path " + edgeCls,
         "marker-end": "url(#arrow-" + edgeCls + ")",
       }));
-      const pillW = Math.max(48, edge.on_outcome.length * 6.5 + 14);
+      const termLabel = edge.on_outcome + maxSuffix;
+      const pillW = Math.max(48, termLabel.length * 6.5 + 14);
       const lx = x1 + 32;
       const ly = y1 - 26;
       edgeNodes.push(svgEl("rect", { x: lx - pillW / 2, y: ly - 9, width: pillW, height: 18, rx: 9, class: "edge-label-bg" }));
-      edgeNodes.push(svgEl("text", { x: lx, y: ly, class: "edge-label-text" }, edge.on_outcome));
+      edgeNodes.push(svgEl("text", { x: lx, y: ly, class: "edge-label-text" }, termLabel));
       terminalNodes.push({
         key: "term-" + edgeIdx,
         x: x2 + 4,
@@ -2982,6 +2988,7 @@ function renderWorkflowEdgesEditor() {
         el("span", { class: "mono" }, edge.to_step || "Finish"),
         pill(edge.on_outcome, edge.on_outcome),
         edge.set_state ? el("span", { class: "meta" }, "set " + labelForState(edge.set_state)) : null,
+        edge.max_traversals != null ? el("span", { class: "meta mono" }, "· max " + edge.max_traversals) : null,
       ),
       el("button", {
         class: "ghost small",
@@ -3001,6 +3008,13 @@ function renderWorkflowEdgesEditor() {
   const toSelect = makeSelect({}, [{ value: "", label: "Finish" }, ...stepKeys.map((k) => ({ value: k, label: k }))], "");
   const outcomeSelect = makeSelect({}, OUTCOMES.map((o) => ({ value: o, label: o })), "done");
   const setStateSelect = makeSelect({}, stateOptions(true, "No state change"), "");
+  const maxInput = el("input", {
+    id: "edge-max",
+    type: "number",
+    min: "1",
+    step: "1",
+    placeholder: "∞",
+  });
 
   const addForm = el("form", {
     class: "stack",
@@ -3008,13 +3022,21 @@ function renderWorkflowEdgesEditor() {
     onsubmit: (event) => {
       event.preventDefault();
       if (!fromSelect.value) return;
+      const rawMax = maxInput.value.trim();
+      const maxTraversals = rawMax === "" ? null : Number.parseInt(rawMax, 10);
+      if (maxTraversals !== null && (!Number.isFinite(maxTraversals) || maxTraversals < 1)) {
+        showBanner("Edge max traversals must be at least 1.", "error");
+        return;
+      }
       wfDraft.edges.push({
         from_step: fromSelect.value,
         to_step: toSelect.value || null,
         on_outcome: outcomeSelect.value,
         set_state: setStateSelect.value || null,
         label: "",
+        max_traversals: maxTraversals,
       });
+      maxInput.value = "";
       markWfDirty(true);
       renderWorkflowCanvas();
       renderWorkflowEdgesEditor();
@@ -3028,7 +3050,10 @@ function renderWorkflowEdgesEditor() {
       el("label", { class: "field" }, "on_outcome", outcomeSelect),
       el("label", { class: "field" }, "set_state", setStateSelect),
     ),
-    el("button", { class: "small", type: "submit" }, "+ Add Edge"),
+    el("div", { class: "row", style: "gap:8px; align-items:flex-end" },
+      el("label", { class: "field", style: "width:96px" }, "Max", maxInput),
+      el("button", { class: "small", type: "submit", style: "flex:1" }, "+ Add Edge"),
+    ),
   );
 
   box.replaceChildren(

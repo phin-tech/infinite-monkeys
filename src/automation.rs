@@ -29,7 +29,7 @@ const WORKFLOW_STEP_COLUMNS: &str = "id, workflow_id, step_key, name, agent_name
     prompt_template, enter_state, is_entry, pos_x, pos_y";
 
 const WORKFLOW_EDGE_COLUMNS: &str =
-    "id, workflow_id, from_step, to_step, on_outcome, set_state, label";
+    "id, workflow_id, from_step, to_step, on_outcome, set_state, label, max_traversals";
 
 const WORKFLOW_RUN_COLUMNS: &str = "id, workflow_id, issue_id, status, current_step, loop_count, \
     total_input_tokens, total_output_tokens, total_cache_read_tokens, total_cost_usd, \
@@ -82,6 +82,7 @@ pub struct EnqueueRun<'a> {
     pub workflow_run_id: Option<&'a str>,
     pub step_key: Option<&'a str>,
     pub attempt: i64,
+    pub via_edge_id: Option<&'a str>,
     pub project_id: Option<&'a str>,
     pub issue_id: Option<&'a str>,
     pub agent_name: &'a str,
@@ -96,6 +97,7 @@ impl Default for EnqueueRun<'_> {
             workflow_run_id: None,
             step_key: None,
             attempt: 1,
+            via_edge_id: None,
             project_id: None,
             issue_id: None,
             agent_name: "",
@@ -146,8 +148,8 @@ pub fn enqueue_run(store: &Store, input: &EnqueueRun<'_>, now: i64) -> Result<Ru
     store.db().execute(
         "INSERT INTO runs (
              id, trigger_kind, trigger_id, workflow_run_id, step_key, attempt, step_order,
-             project_id, issue_id, agent_name, prompt, status, created_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'queued', ?12)",
+             via_edge_id, project_id, issue_id, agent_name, prompt, status, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'queued', ?13)",
         &[
             id.as_str().into(),
             input.trigger_kind.into(),
@@ -156,6 +158,7 @@ pub fn enqueue_run(store: &Store, input: &EnqueueRun<'_>, now: i64) -> Result<Ru
             input.step_key.into(),
             attempt.into(),
             step_order.into(),
+            input.via_edge_id.into(),
             input.project_id.into(),
             input.issue_id.into(),
             input.agent_name.into(),
@@ -932,6 +935,8 @@ pub struct WorkflowEdge {
     pub on_outcome: RunOutcome,
     pub set_state: Option<IssueState>,
     pub label: String,
+    #[serde(default)]
+    pub max_traversals: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -988,6 +993,8 @@ pub struct WorkflowEdgeInput {
     pub set_state: Option<IssueState>,
     #[serde(default)]
     pub label: String,
+    #[serde(default)]
+    pub max_traversals: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1180,6 +1187,7 @@ pub fn start_workflow(
             workflow_run_id: Some(&wf_run_id),
             step_key: Some(&entry.step_key),
             attempt: 1,
+            via_edge_id: None,
             project_id: issue.project.as_deref(),
             issue_id: Some(issue_id),
             agent_name: &entry.agent_name,
@@ -1307,6 +1315,7 @@ pub fn resume_workflow_run(
             workflow_run_id: Some(id),
             step_key: Some(&step.step_key),
             attempt,
+            via_edge_id: None,
             project_id: issue.project.as_deref(),
             issue_id: Some(&issue.id),
             agent_name: &step.agent_name,
@@ -1492,6 +1501,56 @@ fn advance_workflow(
 
     let mut issue = store.issue(&wf_run.issue_id)?;
 
+    if let Some(limit) = edge.max_traversals {
+        let used = store.db().query_row(
+            "SELECT COUNT(*) FROM runs WHERE workflow_run_id = ?1 AND via_edge_id = ?2",
+            &[wf_run_id.into(), edge.id.as_str().into()],
+            |row| row.get_i64(0),
+        )?;
+        if used >= limit {
+            let target = edge.to_step.as_deref().unwrap_or(current_key);
+            let resume_step = edge.to_step.clone().or(Some(current_key.to_string()));
+            let paused_status = wf_run
+                .status
+                .transition(WorkflowRunStatus::PausedMaxLoops)?;
+            store.db().execute(
+                "UPDATE workflow_runs
+                 SET status = ?3, current_step = ?2
+                 WHERE id = ?1",
+                &[
+                    wf_run_id.into(),
+                    resume_step.as_deref().into(),
+                    paused_status.into(),
+                ],
+            )?;
+            let message = format!(
+                "Workflow “{}” paused because edge {} --({})--> {} reached its traversal limit ({}/{}). \
+                 Please review and resume when ready.",
+                detail.workflow.name, current_key, outcome, target, used, limit
+            );
+            let _ = store.comment(&wf_run.issue_id, "workflow", &message, now);
+            store.record_event(
+                issue.project.as_deref(),
+                Some(&issue.id),
+                "workflow",
+                "workflow_paused",
+                &serde_json::json!({
+                    "workflow_id": wf_run.workflow_id,
+                    "workflow_run_id": wf_run_id,
+                    "reason": "edge_limit",
+                    "edge_id": edge.id,
+                    "from_step": current_key,
+                    "to_step": edge.to_step,
+                    "on_outcome": outcome,
+                    "traversals": used,
+                    "max_traversals": limit,
+                }),
+                now,
+            )?;
+            return Ok((get_workflow_run_row(store, wf_run_id)?, None));
+        }
+    }
+
     let Some(ref next_key) = edge.to_step else {
         if let Some(target_state) = edge.set_state
             && issue.state != target_state
@@ -1622,6 +1681,7 @@ fn advance_workflow(
             workflow_run_id: Some(wf_run_id),
             step_key: Some(next_key),
             attempt: next_attempt,
+            via_edge_id: Some(&edge.id),
             project_id: issue.project.as_deref(),
             issue_id: Some(&issue.id),
             agent_name: &next_step.agent_name,
@@ -1774,6 +1834,13 @@ fn validate_workflow_input(store: &Store, input: &WorkflowInput) -> Result<usize
                 to_step
             )));
         }
+        if let Some(limit) = edge.max_traversals
+            && limit < 1
+        {
+            return Err(WorkError::Invalid(
+                "edge max_traversals must be at least 1".into(),
+            ));
+        }
     }
 
     Ok(entry_index)
@@ -1810,8 +1877,8 @@ fn insert_workflow_graph(
         let edge_id = new_id("WFE");
         tx.execute(
             "INSERT INTO workflow_edges (
-                 id, workflow_id, from_step, to_step, on_outcome, set_state, label
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                 id, workflow_id, from_step, to_step, on_outcome, set_state, label, max_traversals
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             &[
                 edge_id.as_str().into(),
                 workflow_id.into(),
@@ -1820,6 +1887,7 @@ fn insert_workflow_graph(
                 edge.on_outcome.into(),
                 edge.set_state.into(),
                 edge.label.as_str().into(),
+                edge.max_traversals.into(),
             ],
         )?;
     }
@@ -2011,6 +2079,7 @@ fn workflow_edge_from_row(row: &DbRow) -> Result<WorkflowEdge, DbError> {
         on_outcome: parse_col(RunOutcome::parse(&row.get_string(4)?))?,
         set_state: parse_opt_col(row.get_opt_string(5)?, IssueState::parse)?,
         label: row.get_string(6)?,
+        max_traversals: row.get_opt_i64(7)?,
     })
 }
 
@@ -2085,6 +2154,7 @@ mod tests {
                     on_outcome: RunOutcome::Done,
                     set_state: None,
                     label: "ready for review".to_string(),
+                    max_traversals: None,
                 },
                 WorkflowEdgeInput {
                     from_step: "review".to_string(),
@@ -2092,6 +2162,7 @@ mod tests {
                     on_outcome: RunOutcome::ChangesRequested,
                     set_state: None,
                     label: "rework".to_string(),
+                    max_traversals: None,
                 },
                 WorkflowEdgeInput {
                     from_step: "review".to_string(),
@@ -2099,6 +2170,7 @@ mod tests {
                     on_outcome: RunOutcome::Approved,
                     set_state: Some(IssueState::Done),
                     label: "ship".to_string(),
+                    max_traversals: None,
                 },
             ],
         }
@@ -2760,6 +2832,7 @@ mod tests {
                 on_outcome: RunOutcome::Done,
                 set_state: None,
                 label: String::new(),
+                max_traversals: None,
             }],
         };
         assert!(matches!(
@@ -2814,5 +2887,174 @@ mod tests {
         assert_eq!(list_workflows(&store).unwrap().len(), 1);
         delete_workflow(&store, &wf.workflow.id).unwrap();
         assert!(list_workflows(&store).unwrap().is_empty());
+    }
+
+    #[test]
+    fn edge_max_traversals_pauses_when_limit_reached_and_allows_resume() {
+        let store = Store::in_memory().unwrap();
+        let mut input = impl_review_workflow(10, None);
+        input.edges[1].max_traversals = Some(2);
+        let wf = create_workflow(&store, &input, "sam", 1_000).unwrap();
+        let rework_edge = wf
+            .edges
+            .iter()
+            .find(|e| e.from_step == "review" && e.on_outcome == RunOutcome::ChangesRequested)
+            .unwrap();
+        assert_eq!(rework_edge.max_traversals, Some(2));
+
+        let issue = store.create_issue("Edge limit test", "", 1_000).unwrap();
+        let (wf_run, _) = start_workflow(&store, &wf.workflow.id, &issue.id, "sam", 1_010).unwrap();
+
+        // Bounce-back 1 and 2 are allowed.
+        for cycle in 1..=2 {
+            let base = 1_020 + cycle * 40;
+            let impl_run = claim_next_run(&store, "builder", LEASE, base)
+                .unwrap()
+                .unwrap();
+            finish_run(
+                &store,
+                &impl_run.id,
+                "builder",
+                &FinishRunInput {
+                    outcome: RunOutcome::Done,
+                    comment: None,
+                    error: None,
+                    usage: Usage::default(),
+                },
+                base + 10,
+            )
+            .unwrap();
+
+            let rev_run = claim_next_run(&store, "reviewer", LEASE, base + 20)
+                .unwrap()
+                .unwrap();
+            let finished = finish_run(
+                &store,
+                &rev_run.id,
+                "reviewer",
+                &FinishRunInput {
+                    outcome: RunOutcome::ChangesRequested,
+                    comment: Some(format!("Needs rework #{cycle}")),
+                    error: None,
+                    usage: Usage::default(),
+                },
+                base + 30,
+            )
+            .unwrap();
+            assert!(
+                finished.next_run.is_some(),
+                "bounce-back {cycle} should proceed"
+            );
+            assert_eq!(
+                finished.workflow_run.unwrap().status,
+                WorkflowRunStatus::Running
+            );
+        }
+
+        // Third changes_requested hits the edge limit (2/2) and pauses.
+        let impl_run3 = claim_next_run(&store, "builder", LEASE, 1_200)
+            .unwrap()
+            .unwrap();
+        finish_run(
+            &store,
+            &impl_run3.id,
+            "builder",
+            &FinishRunInput {
+                outcome: RunOutcome::Done,
+                comment: None,
+                error: None,
+                usage: Usage::default(),
+            },
+            1_210,
+        )
+        .unwrap();
+
+        let rev_run3 = claim_next_run(&store, "reviewer", LEASE, 1_220)
+            .unwrap()
+            .unwrap();
+        let paused = finish_run(
+            &store,
+            &rev_run3.id,
+            "reviewer",
+            &FinishRunInput {
+                outcome: RunOutcome::ChangesRequested,
+                comment: Some("Still needs rework".to_string()),
+                error: None,
+                usage: Usage::default(),
+            },
+            1_230,
+        )
+        .unwrap();
+        assert!(paused.next_run.is_none());
+        let paused_wf = paused.workflow_run.unwrap();
+        assert_eq!(paused_wf.status, WorkflowRunStatus::PausedMaxLoops);
+        assert_eq!(paused_wf.current_step.as_deref(), Some("implement"));
+        assert!(store.comments(&issue.id).unwrap().iter().any(|c| {
+            c.body.contains("review --(changes_requested)--> implement") && c.body.contains("2/2")
+        }));
+        assert!(store.events_for_issue(&issue.id).unwrap().iter().any(|e| {
+            e.kind == "workflow_paused"
+                && e.detail.get("reason").and_then(|v| v.as_str()) == Some("edge_limit")
+        }));
+
+        // Resuming continues cleanly and completes on approval.
+        let (resumed_wf, resumed_run) =
+            resume_workflow_run(&store, &wf_run.id, "sam", 1_240).unwrap();
+        assert_eq!(resumed_wf.status, WorkflowRunStatus::Running);
+        assert_eq!(resumed_run.step_key.as_deref(), Some("implement"));
+        assert_eq!(resumed_run.attempt, 4);
+
+        let impl_run4 = claim_next_run(&store, "builder", LEASE, 1_250)
+            .unwrap()
+            .unwrap();
+        finish_run(
+            &store,
+            &impl_run4.id,
+            "builder",
+            &FinishRunInput {
+                outcome: RunOutcome::Done,
+                comment: None,
+                error: None,
+                usage: Usage::default(),
+            },
+            1_260,
+        )
+        .unwrap();
+
+        let rev_run4 = claim_next_run(&store, "reviewer", LEASE, 1_270)
+            .unwrap()
+            .unwrap();
+        let done = finish_run(
+            &store,
+            &rev_run4.id,
+            "reviewer",
+            &FinishRunInput {
+                outcome: RunOutcome::Approved,
+                comment: Some("Looks good now".to_string()),
+                error: None,
+                usage: Usage::default(),
+            },
+            1_280,
+        )
+        .unwrap();
+        assert_eq!(
+            done.workflow_run.unwrap().status,
+            WorkflowRunStatus::Completed
+        );
+        assert_eq!(store.issue(&issue.id).unwrap().state, IssueState::Done);
+    }
+
+    #[test]
+    fn edge_max_traversals_rejects_zero_or_negative() {
+        let store = Store::in_memory().unwrap();
+        for bad_limit in [0, -1, -5] {
+            let mut input = impl_review_workflow(5, None);
+            input.edges[1].max_traversals = Some(bad_limit);
+            let err = create_workflow(&store, &input, "sam", 1_000).unwrap_err();
+            assert!(
+                matches!(err, WorkError::Invalid(ref msg) if msg == "edge max_traversals must be at least 1"),
+                "expected invalid error for {bad_limit}, got {err:?}"
+            );
+        }
     }
 }
