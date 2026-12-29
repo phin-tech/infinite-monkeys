@@ -16,8 +16,8 @@ use rusqlite::types::{ToSql as SqliteToSql, ToSqlOutput, Value as SqliteValue, V
 use rusqlite::{Connection, params_from_iter};
 
 use crate::state::{
-    ApprovalStatus, IssueState, LinkKind, ProjectStatus, RunOutcome, RunStatus, ScheduleKind,
-    StepKind, TriggerEventKind, WebhookSource, WorkflowRunStatus,
+    ApprovalStatus, BuiltinCheck, IssueState, LinkKind, ProjectStatus, RunOutcome, RunStatus,
+    ScheduleKind, StepKind, TriggerEventKind, WebhookSource, WorkflowRunStatus,
 };
 
 static NEXT_TX_ID: AtomicU64 = AtomicU64::new(1);
@@ -181,6 +181,7 @@ const POSTGRES_V2_SCHEMA: &str = "
         step_key TEXT NOT NULL,
         name TEXT NOT NULL,
         step_kind TEXT NOT NULL DEFAULT 'agent',
+        check_kind TEXT,
         agent_name TEXT NOT NULL,
         prompt_template TEXT NOT NULL DEFAULT '',
         enter_state TEXT,
@@ -387,6 +388,7 @@ impl_state_enum_into_dbval!(
     RunStatus,
     RunOutcome,
     StepKind,
+    BuiltinCheck,
     WorkflowRunStatus,
 );
 
@@ -816,7 +818,7 @@ impl Db {
         }
     }
 
-    /// Creates all v2 tables and indexes in Postgres if version 2 has not yet been applied, then applies v4 through v7 migrations.
+    /// Creates all v2 tables and indexes in Postgres if version 2 has not yet been applied, then applies v4 through v8 migrations.
     pub fn migrate_postgres(&self) -> Result<(), DbError> {
         self.execute_batch(POSTGRES_SCHEMA_MIGRATIONS)?;
         self.with_transaction(|tx| {
@@ -905,6 +907,20 @@ impl Db {
                 tx.execute(
                     "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
                     &[DbVal::Int(7)],
+                )?;
+            }
+            let v8_applied = tx.query_opt(
+                "SELECT version FROM schema_migrations WHERE version = ?1",
+                &[DbVal::Int(8)],
+                |row| row.get_i64(0),
+            )?;
+            if v8_applied.is_none() {
+                tx.execute_batch(
+                    "ALTER TABLE workflow_steps ADD COLUMN IF NOT EXISTS check_kind TEXT;",
+                )?;
+                tx.execute(
+                    "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
+                    &[DbVal::Int(8)],
                 )?;
             }
             Ok::<(), DbError>(())

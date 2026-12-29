@@ -2,6 +2,7 @@
   import { api, formatCost, formatTime, formatTokens } from "../lib/api";
   import { openContextMenu } from "../lib/contextMenu.svelte";
   import type {
+    BuiltinCheck,
     Comment,
     Issue,
     IssueState,
@@ -39,6 +40,20 @@
     "failed",
   ];
 
+  const CHECK_PRESETS: { value: BuiltinCheck; label: string }[] = [
+    { value: "has_pr", label: "Check PR attached by agent" },
+    { value: "criteria_complete", label: "Check acceptance criteria ticked" },
+    { value: "has_verification", label: "Check verification notes present" },
+    { value: "no_open_blockers", label: "Check no open blockers" },
+    { value: "pr_checks_green", label: "Check GitHub PR CI green" },
+    { value: "create_pr", label: "Open GitHub PR from branch" },
+  ];
+
+  function checkPresetLabel(kind: BuiltinCheck | null | undefined): string {
+    if (!kind) return CHECK_PRESETS[0].label;
+    return CHECK_PRESETS.find((p) => p.value === kind)?.label ?? kind;
+  }
+
   const NODE_WIDTH = 204;
   const NODE_HEIGHT = 104;
 
@@ -47,6 +62,7 @@
     step_key: string;
     name: string;
     step_kind: StepKind;
+    check_kind: BuiltinCheck | null;
     agent_name: string;
     prompt_template: string;
     enter_state: IssueState | "";
@@ -110,6 +126,7 @@
           step_key: "implement",
           name: "Implement",
           step_kind: "agent",
+          check_kind: null,
           agent_name: "builder",
           prompt_template:
             "Implement issue {{issue.id}}: {{issue.title}}\n\n{{issue.body}}",
@@ -122,6 +139,7 @@
           step_key: "review",
           name: "Review",
           step_kind: "agent",
+          check_kind: null,
           agent_name: "reviewer",
           prompt_template:
             "Review issue {{issue.id}}: {{issue.title}}. Report approved or changes_requested.",
@@ -179,6 +197,7 @@
         step_key: s.step_key,
         name: s.name,
         step_kind: s.step_kind,
+        check_kind: s.check_kind ?? null,
         agent_name: s.agent_name,
         prompt_template: s.prompt_template,
         enter_state: s.enter_state ?? "",
@@ -715,7 +734,7 @@
       }
       keys.add(k);
       if (s.step_kind === "agent" && !s.agent_name.trim()) {
-        error = `Agent step "${k}" requires an agent name (or switch it to Wait / Gate).`;
+        error = `Agent step "${k}" requires an agent name (or switch it to Built-in Check / Wait Gate).`;
         return;
       }
     }
@@ -740,6 +759,8 @@
         step_key: s.step_key.trim(),
         name: s.name.trim() || s.step_key.trim(),
         step_kind: s.step_kind,
+        check_kind:
+          s.step_kind === "check" ? (s.check_kind ?? "has_pr") : null,
         agent_name: s.agent_name.trim(),
         prompt_template: s.prompt_template,
         enter_state: s.enter_state || null,
@@ -911,8 +932,33 @@
       step_key: key,
       name: `Step ${n}`,
       step_kind: "agent",
+      check_kind: null,
       agent_name: "builder",
       prompt_template: "Process {{issue.id}}: {{issue.title}}",
+      enter_state: "",
+      is_entry: draft.steps.length === 0,
+      pos_x: maxX + 260,
+      pos_y: 120,
+    });
+    selectedStepKey = key;
+  }
+
+  function addCheckStep(): void {
+    let n = draft.steps.length + 1;
+    let key = `check_${n}`;
+    const existing = new Set(draft.steps.map((s) => s.step_key));
+    while (existing.has(key)) {
+      n += 1;
+      key = `check_${n}`;
+    }
+    const maxX = draft.steps.reduce((acc, s) => Math.max(acc, s.pos_x), 40);
+    draft.steps.push({
+      step_key: key,
+      name: "Check PR",
+      step_kind: "check",
+      check_kind: "has_pr",
+      agent_name: "",
+      prompt_template: "",
       enter_state: "",
       is_entry: draft.steps.length === 0,
       pos_x: maxX + 260,
@@ -940,10 +986,13 @@
     }
   }
 
-  function toggleStepKind(stepKey: string): void {
+  function setStepKind(stepKey: string, kind: StepKind): void {
     const step = stepByKey(stepKey);
     if (!step) return;
-    step.step_kind = step.step_kind === "wait" ? "agent" : "wait";
+    step.step_kind = kind;
+    if (kind === "check" && !step.check_kind) {
+      step.check_kind = "has_pr";
+    }
   }
 
   function renameStepKey(index: number, nextRaw: string): void {
@@ -1007,11 +1056,19 @@
         },
       },
       {
-        label:
-          step.step_kind === "wait"
-            ? "Switch to Agent step"
-            : "Switch to Wait / Gate ($0)",
-        action: () => toggleStepKind(step.step_key),
+        label: "Switch to Agent step",
+        disabled: step.step_kind === "agent",
+        action: () => setStepKind(step.step_key, "agent"),
+      },
+      {
+        label: "Switch to Built-in Check ($0)",
+        disabled: step.step_kind === "check",
+        action: () => setStepKind(step.step_key, "check"),
+      },
+      {
+        label: "Switch to Wait / Gate ($0)",
+        disabled: step.step_kind === "wait",
+        action: () => setStepKind(step.step_key, "wait"),
       },
       {
         label: "Set as Entry Step",
@@ -1347,6 +1404,7 @@
               class:selected={selectedStepKey === step.step_key}
               class:dragging={draggingKey === step.step_key}
               class:gate-step={step.step_kind === "wait"}
+              class:check-step={step.step_kind === "check"}
               role="group"
               aria-label={step.name || step.step_key}
               style="left: {step.pos_x}px; top: {step.pos_y}px;"
@@ -1364,6 +1422,8 @@
                   {/if}
                   {#if step.step_kind === "wait"}
                     <span class="pill warn">GATE</span>
+                  {:else if step.step_kind === "check"}
+                    <span class="pill ok">CHECK · $0</span>
                   {/if}
                   {#if runState}
                     <span class="pill {runState.badgeClass}">{runState.badge}</span>
@@ -1372,16 +1432,25 @@
               </div>
 
               <div class="wf-node-title">{step.name || step.step_key}</div>
-              <div class="meta mono">
-                {#if step.step_kind === "wait"}
-                  Wait / Gate · $0
-                {:else}
-                  {step.agent_name || "unassigned"}
-                {/if}
+              {#if step.step_kind === "check"}
+                <div class="meta" style="color: var(--ok-text); font-weight: 500;">
+                  {checkPresetLabel(step.check_kind)}
+                </div>
                 {#if step.enter_state}
-                  · → {step.enter_state}
+                  <div class="meta mono">→ {step.enter_state}</div>
                 {/if}
-              </div>
+              {:else}
+                <div class="meta mono">
+                  {#if step.step_kind === "wait"}
+                    Wait / Gate · $0
+                  {:else}
+                    {step.agent_name || "unassigned"}
+                  {/if}
+                  {#if step.enter_state}
+                    · → {step.enter_state}
+                  {/if}
+                </div>
+              {/if}
 
               {#if metrics.attempts > 0}
                 <div class="wf-node-metrics">
@@ -1403,6 +1472,7 @@
           <h2 style="margin-bottom: 0;">Step Editor</h2>
           <div class="row" style="gap: 6px;">
             <button class="small" onclick={addStep}>+ Add Step</button>
+            <button class="small ok" onclick={addCheckStep}>+ Add Check</button>
             {#if selectedStep}
               <button
                 class="small danger"
@@ -1427,6 +1497,8 @@
               {step.step_key}
               {#if step.step_kind === "wait"}
                 (gate)
+              {:else if step.step_kind === "check"}
+                (check)
               {/if}
             </button>
           {/each}
@@ -1458,17 +1530,43 @@
               </label>
               <label class="field">
                 <span>Step kind</span>
-                <select bind:value={selectedStep.step_kind}>
+                <select
+                  value={selectedStep.step_kind}
+                  onchange={(e) =>
+                    setStepKind(
+                      selectedStep.step_key,
+                      e.currentTarget.value as StepKind,
+                    )}
+                >
                   <option value="agent">Agent step</option>
+                  <option value="check">Built-in Check ($0)</option>
                   <option value="wait">Wait / Gate ($0)</option>
                 </select>
               </label>
             </div>
 
+            {#if selectedStep.step_kind === "check"}
+              <label class="field">
+                <span>Check preset</span>
+                <select
+                  value={selectedStep.check_kind ?? "has_pr"}
+                  onchange={(e) => {
+                    selectedStep.check_kind = e.currentTarget
+                      .value as BuiltinCheck;
+                  }}
+                >
+                  {#each CHECK_PRESETS as preset (preset.value)}
+                    <option value={preset.value}>{preset.label}</option>
+                  {/each}
+                </select>
+              </label>
+            {/if}
+
             <div class="grid-3">
               <label class="field">
                 <span>
-                  {selectedStep.step_kind === "wait"
+                  {selectedStep.step_kind === "wait" ||
+                  selectedStep.step_kind === "check"
                     ? "Agent name (optional)"
                     : "Agent name"}
                 </span>
@@ -1476,9 +1574,11 @@
                   type="text"
                   class="mono"
                   bind:value={selectedStep.agent_name}
-                  placeholder={selectedStep.step_kind === "wait"
-                    ? "optional (wait gate)"
-                    : "builder"}
+                  placeholder={selectedStep.step_kind === "check"
+                    ? "Built-in ($0)"
+                    : selectedStep.step_kind === "wait"
+                      ? "optional (wait gate)"
+                      : "builder"}
                 />
               </label>
               <label class="field">

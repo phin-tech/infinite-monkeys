@@ -37,7 +37,15 @@ export type RunStatus =
   | "failed"
   | "canceled";
 
-export type StepKind = "agent" | "wait";
+export type StepKind = "agent" | "wait" | "check";
+
+export type BuiltinCheck =
+  | "has_pr"
+  | "criteria_complete"
+  | "has_verification"
+  | "no_open_blockers"
+  | "pr_checks_green"
+  | "create_pr";
 
 export type WorkflowRunStatus =
   | "running"
@@ -264,6 +272,7 @@ export interface WorkflowStep {
   step_key: string;
   name: string;
   step_kind: StepKind;
+  check_kind?: BuiltinCheck | null;
   agent_name: string;
   prompt_template: string;
   enter_state: IssueState | null;

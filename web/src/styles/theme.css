@@ -858,6 +858,18 @@ details.fold > summary:hover { color: var(--text); }
   border-color: var(--warn-text);
   box-shadow: 0 0 0 2px var(--warn-bg), var(--shadow-md);
 }
+.wf-node.check-step {
+  border-style: solid;
+  border-width: 1.5px;
+  border-color: var(--ok-border);
+  border-left: 3.5px solid var(--ok-text);
+  background: var(--ok-bg);
+}
+.wf-node.check-step:hover { border-color: var(--ok-text); }
+.wf-node.check-step.selected {
+  border-color: var(--ok-text);
+  box-shadow: 0 0 0 2px var(--ok-bg), var(--shadow-md);
+}
 .wf-node.completed-run-step {
   background: var(--dag-card-ok-bg);
   border-color: var(--dag-card-ok-border);

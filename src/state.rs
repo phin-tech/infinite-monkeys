@@ -198,6 +198,19 @@ string_enum! {
         #[default]
         Agent => "agent",
         Wait => "wait",
+        Check => "check",
+    }
+}
+
+string_enum! {
+    /// Built-in deterministic check executed directly by the server for a `StepKind::Check` step.
+    pub enum BuiltinCheck, label = "builtin check" {
+        HasPr => "has_pr",
+        CriteriaComplete => "criteria_complete",
+        HasVerification => "has_verification",
+        NoOpenBlockers => "no_open_blockers",
+        PrChecksGreen => "pr_checks_green",
+        CreatePr => "create_pr",
     }
 }
 
@@ -272,6 +285,7 @@ mod tests {
         assert_round_trip(RunOutcome::ALL);
         assert_round_trip(RunStatus::ALL);
         assert_round_trip(StepKind::ALL);
+        assert_round_trip(BuiltinCheck::ALL);
         assert_round_trip(WorkflowRunStatus::ALL);
 
         for &s in IssueState::ALL {
@@ -304,6 +318,9 @@ mod tests {
         for &s in StepKind::ALL {
             assert_eq!(StepKind::parse(s.as_str()).unwrap(), s);
         }
+        for &s in BuiltinCheck::ALL {
+            assert_eq!(BuiltinCheck::parse(s.as_str()).unwrap(), s);
+        }
         for &s in WorkflowRunStatus::ALL {
             assert_eq!(WorkflowRunStatus::parse(s.as_str()).unwrap(), s);
         }
@@ -326,7 +343,14 @@ mod tests {
         assert_eq!(RunOutcome::ChangesRequested.as_str(), "changes_requested");
         assert_eq!(StepKind::Agent.as_str(), "agent");
         assert_eq!(StepKind::Wait.as_str(), "wait");
+        assert_eq!(StepKind::Check.as_str(), "check");
         assert_eq!(StepKind::default(), StepKind::Agent);
+        assert_eq!(BuiltinCheck::HasPr.as_str(), "has_pr");
+        assert_eq!(BuiltinCheck::CriteriaComplete.as_str(), "criteria_complete");
+        assert_eq!(BuiltinCheck::HasVerification.as_str(), "has_verification");
+        assert_eq!(BuiltinCheck::NoOpenBlockers.as_str(), "no_open_blockers");
+        assert_eq!(BuiltinCheck::PrChecksGreen.as_str(), "pr_checks_green");
+        assert_eq!(BuiltinCheck::CreatePr.as_str(), "create_pr");
         assert_eq!(WorkflowRunStatus::Waiting.as_str(), "waiting");
         assert_eq!(
             WorkflowRunStatus::PausedMaxLoops.as_str(),
@@ -373,6 +397,10 @@ mod tests {
         ));
         assert!(matches!(
             StepKind::parse("human"),
+            Err(WorkError::Invalid(_))
+        ));
+        assert!(matches!(
+            BuiltinCheck::parse("always_true"),
             Err(WorkError::Invalid(_))
         ));
         assert!(matches!(

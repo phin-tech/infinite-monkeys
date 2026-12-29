@@ -172,6 +172,7 @@ const V2_TABLES: &str = "
         step_key TEXT NOT NULL,
         name TEXT NOT NULL,
         step_kind TEXT NOT NULL DEFAULT 'agent',
+        check_kind TEXT,
         agent_name TEXT NOT NULL,
         prompt_template TEXT NOT NULL DEFAULT '',
         enter_state TEXT,
@@ -464,6 +465,9 @@ impl Store {
         }
         if version < 7 {
             migrate_v7(&mut connection)?;
+        }
+        if version < 8 {
+            migrate_v8(&mut connection)?;
         }
         Ok(Store {
             db: Db::Sqlite(connection),
@@ -1535,6 +1539,21 @@ fn migrate_v7(connection: &mut Connection) -> Result<(), WorkError> {
     Ok(())
 }
 
+fn migrate_v8(connection: &mut Connection) -> Result<(), WorkError> {
+    let tx = connection.transaction()?;
+    let step_cols: HashSet<String> = {
+        let mut statement = tx.prepare("PRAGMA table_info(workflow_steps)")?;
+        let mapped = statement.query_map([], |row| row.get::<_, String>(1))?;
+        mapped.collect::<Result<HashSet<_>, _>>()?
+    };
+    if !step_cols.contains("check_kind") {
+        tx.execute_batch("ALTER TABLE workflow_steps ADD COLUMN check_kind TEXT;")?;
+    }
+    tx.pragma_update(None, "user_version", 8)?;
+    tx.commit()?;
+    Ok(())
+}
+
 pub(crate) fn parse_col<T>(parsed: Result<T, WorkError>) -> Result<T, DbError> {
     parsed.map_err(|error| DbError::Message(error.to_string()))
 }
@@ -1848,8 +1867,9 @@ mod tests {
             .unwrap();
         // v3 adds runs.step_order, v4 adds workflow_edges.max_traversals and runs.via_edge_id,
         // v5 adds schedules.{workflow_id, event_kind, mention_filter} and webhooks,
-        // v6 adds workflow_steps.step_kind, and v7 adds archived_at to projects and issues.
-        assert_eq!(v, 7);
+        // v6 adds workflow_steps.step_kind, v7 adds archived_at to projects and issues,
+        // and v8 adds workflow_steps.check_kind.
+        assert_eq!(v, 8);
         store.health_check().unwrap();
 
         let issue = store.issue("WORK-old1").unwrap();
@@ -1944,6 +1964,7 @@ mod tests {
             })
             .unwrap();
         assert!(step_cols.iter().any(|name| name == "step_kind"));
+        assert!(step_cols.iter().any(|name| name == "check_kind"));
 
         let project_cols = store
             .db()

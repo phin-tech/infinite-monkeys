@@ -17,6 +17,7 @@
 
 mod automation;
 mod checklist;
+mod checks;
 mod cli;
 mod cost;
 mod cron;

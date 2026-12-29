@@ -7,11 +7,13 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::checks::{self, CheckResult};
 use crate::cost::{self, Usage};
 use crate::cron::CronExpr;
 use crate::db::{Db, DbError, DbRow, DbVal};
 use crate::state::{
-    IssueState, RunOutcome, RunStatus, ScheduleKind, StepKind, TriggerEventKind, WorkflowRunStatus,
+    BuiltinCheck, IssueState, RunOutcome, RunStatus, ScheduleKind, StepKind, TriggerEventKind,
+    WorkflowRunStatus,
 };
 use crate::store::{Comment, Issue, IssuePatch, Store, WorkError, parse_col, parse_opt_col};
 
@@ -28,7 +30,7 @@ const SCHEDULE_COLUMNS: &str = "id, name, enabled, kind, cron_expr, from_state, 
 const WORKFLOW_COLUMNS: &str = "id, name, description, enabled, project_id, trigger_state, \
     max_loops, budget_usd, created_by, created_at, updated_at";
 
-const WORKFLOW_STEP_COLUMNS: &str = "id, workflow_id, step_key, name, step_kind, agent_name, \
+const WORKFLOW_STEP_COLUMNS: &str = "id, workflow_id, step_key, name, step_kind, check_kind, agent_name, \
     prompt_template, enter_state, is_entry, pos_x, pos_y";
 
 const WORKFLOW_EDGE_COLUMNS: &str =
@@ -1400,6 +1402,8 @@ pub struct WorkflowStep {
     pub step_key: String,
     pub name: String,
     pub step_kind: StepKind,
+    #[serde(default)]
+    pub check_kind: Option<BuiltinCheck>,
     pub agent_name: String,
     pub prompt_template: String,
     pub enter_state: Option<IssueState>,
@@ -1457,6 +1461,8 @@ pub struct WorkflowStepInput {
     pub name: String,
     #[serde(default)]
     pub step_kind: StepKind,
+    #[serde(default)]
+    pub check_kind: Option<BuiltinCheck>,
     #[serde(default)]
     pub agent_name: String,
     #[serde(default)]
@@ -1669,6 +1675,24 @@ pub fn start_workflow(
         issue = updated;
     }
 
+    if entry.step_kind == StepKind::Check {
+        store.record_event(
+            issue.project.as_deref(),
+            Some(issue_id),
+            actor,
+            "workflow_started",
+            &serde_json::json!({
+                "workflow_id": workflow_id,
+                "workflow_run_id": wf_run_id,
+                "step_key": entry.step_key,
+            }),
+            now,
+        )?;
+        let (wf_run, next_run, check_run) =
+            execute_check_step(store, &wf_run_id, entry, None, 0, now)?;
+        return Ok((wf_run, next_run.unwrap_or(check_run)));
+    }
+
     let prompt = render_prompt(&entry.prompt_template, &issue, None);
     let run = enqueue_run(
         store,
@@ -1786,6 +1810,24 @@ pub fn resume_workflow_run(
             now,
         )?;
         issue = updated;
+    }
+
+    if step.step_kind == StepKind::Check {
+        store.record_event(
+            issue.project.as_deref(),
+            Some(&issue.id),
+            actor,
+            "workflow_resumed",
+            &serde_json::json!({
+                "workflow_id": wf_run.workflow_id,
+                "workflow_run_id": id,
+                "step_key": step.step_key,
+            }),
+            now,
+        )?;
+        let (updated_wf_run, next_run, check_run) =
+            execute_check_step(store, id, step, None, wf_run.loop_count, now)?;
+        return Ok((updated_wf_run, next_run.unwrap_or(check_run)));
     }
 
     let attempt = max_attempt_for_step(store, id, &step.step_key)? + 1;
@@ -2261,6 +2303,19 @@ fn route_workflow_edge(
         return Ok((get_workflow_run_row(store, wf_run_id)?, None));
     }
 
+    // Check steps run deterministically at zero cost and immediately route or park at Waiting.
+    if next_step.step_kind == StepKind::Check {
+        let (final_wf_run, next_run, _check_run) = execute_check_step(
+            store,
+            wf_run_id,
+            next_step,
+            Some(&edge.id),
+            new_loop_count,
+            now,
+        )?;
+        return Ok((final_wf_run, next_run));
+    }
+
     let running_status = wf_run.status.transition(WorkflowRunStatus::Running)?;
     store.db().execute(
         "UPDATE workflow_runs SET status = ?4, current_step = ?2, loop_count = ?3, finished_at = NULL WHERE id = ?1",
@@ -2465,6 +2520,12 @@ fn validate_workflow_input(store: &Store, input: &WorkflowInput) -> Result<usize
                 step.step_key
             )));
         }
+        if step.step_kind == StepKind::Check && step.check_kind.is_none() {
+            return Err(WorkError::Invalid(format!(
+                "workflow step “{}” check_kind is required for check steps",
+                step.step_key
+            )));
+        }
         if step.is_entry {
             entry_indices.push(idx);
         }
@@ -2514,15 +2575,16 @@ fn insert_workflow_graph(
         let step_id = new_id("WFS");
         tx.execute(
             "INSERT INTO workflow_steps (
-                 id, workflow_id, step_key, name, step_kind, agent_name, prompt_template,
+                 id, workflow_id, step_key, name, step_kind, check_kind, agent_name, prompt_template,
                  enter_state, is_entry, pos_x, pos_y
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             &[
                 step_id.as_str().into(),
                 workflow_id.into(),
                 step.step_key.as_str().into(),
                 step.name.as_str().into(),
                 step.step_kind.into(),
+                step.check_kind.into(),
                 step.agent_name.as_str().into(),
                 step.prompt_template.as_str().into(),
                 step.enter_state.into(),
@@ -2723,6 +2785,138 @@ fn workflow_from_row(row: &DbRow) -> Result<Workflow, DbError> {
     })
 }
 
+fn execute_check_step(
+    store: &Store,
+    wf_run_id: &str,
+    step: &WorkflowStep,
+    via_edge_id: Option<&str>,
+    new_loop_count: i64,
+    now: i64,
+) -> Result<(WorkflowRun, Option<Run>, Run), WorkError> {
+    let wf_run = get_workflow_run_row(store, wf_run_id)?;
+    let issue = store.issue(&wf_run.issue_id)?;
+    let check_kind = step.check_kind.ok_or_else(|| {
+        WorkError::Invalid(format!(
+            "workflow step “{}” is a check step without check_kind",
+            step.step_key
+        ))
+    })?;
+    let actor = "builtin-check";
+    let result = checks::run_builtin_check(store, check_kind, &issue, actor, now)?;
+    let (outcome, comment_body, is_pending) = match result {
+        CheckResult::Outcome { outcome, comment } => (Some(outcome), comment, false),
+        CheckResult::Pending { comment } => (None, comment, true),
+    };
+
+    let posted_comment = if !comment_body.trim().is_empty() {
+        Some(store.comment(&issue.id, actor, &comment_body, now)?)
+    } else {
+        None
+    };
+    let comment_id = posted_comment.as_ref().map(|c| c.id);
+
+    let attempt = max_attempt_for_step(store, wf_run_id, &step.step_key)? + 1;
+    let step_order = store.db().query_row(
+        "SELECT COALESCE(MAX(step_order), 0) + 1 FROM runs WHERE workflow_run_id = ?1",
+        &[wf_run_id.into()],
+        |row| row.get_i64(0),
+    )?;
+    let run_id = new_id("RUN");
+    store.db().execute(
+        "INSERT INTO runs (
+             id, trigger_kind, trigger_id, workflow_run_id, step_key, attempt, step_order,
+             via_edge_id, project_id, issue_id, agent_name, prompt, status, outcome,
+             cost_usd, comment_id, created_at, started_at, finished_at
+         ) VALUES (?1, 'builtin_check', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0.0, ?14, ?15, ?15, ?15)",
+        &[
+            run_id.as_str().into(),
+            wf_run.workflow_id.as_str().into(),
+            wf_run_id.into(),
+            step.step_key.as_str().into(),
+            attempt.into(),
+            step_order.into(),
+            via_edge_id.into(),
+            issue.project.as_deref().into(),
+            issue.id.as_str().into(),
+            actor.into(),
+            check_kind.as_str().into(),
+            RunStatus::Completed.into(),
+            outcome.into(),
+            comment_id.into(),
+            now.into(),
+        ],
+    )?;
+    let check_run = get_run(store, &run_id)?;
+
+    store.record_event(
+        issue.project.as_deref(),
+        Some(&issue.id),
+        actor,
+        "run_finished",
+        &serde_json::json!({
+            "run_id": check_run.id,
+            "trigger_kind": "builtin_check",
+            "check_kind": check_kind,
+            "status": check_run.status,
+            "outcome": check_run.outcome,
+            "workflow_run_id": check_run.workflow_run_id,
+            "step_key": check_run.step_key,
+            "cost_usd": 0.0,
+        }),
+        now,
+    )?;
+
+    if is_pending {
+        let waiting_status = wf_run.status.transition(WorkflowRunStatus::Waiting)?;
+        store.db().execute(
+            "UPDATE workflow_runs SET status = ?2, current_step = ?3, loop_count = ?4, finished_at = NULL WHERE id = ?1",
+            &[
+                wf_run_id.into(),
+                waiting_status.into(),
+                step.step_key.as_str().into(),
+                new_loop_count.into(),
+            ],
+        )?;
+        store.record_event(
+            issue.project.as_deref(),
+            Some(&issue.id),
+            "workflow",
+            "workflow_waiting",
+            &serde_json::json!({
+                "workflow_id": wf_run.workflow_id,
+                "workflow_run_id": wf_run_id,
+                "step_key": step.step_key,
+                "via_edge_id": via_edge_id,
+                "check_kind": check_kind,
+            }),
+            now,
+        )?;
+        return Ok((get_workflow_run_row(store, wf_run_id)?, None, check_run));
+    }
+
+    let running_status = wf_run.status.transition(WorkflowRunStatus::Running)?;
+    store.db().execute(
+        "UPDATE workflow_runs SET status = ?2, current_step = ?3, loop_count = ?4, finished_at = NULL WHERE id = ?1",
+        &[
+            wf_run_id.into(),
+            running_status.into(),
+            step.step_key.as_str().into(),
+            new_loop_count.into(),
+        ],
+    )?;
+
+    let (final_wf_run, next_run) = route_workflow_edge(
+        store,
+        wf_run_id,
+        &step.step_key,
+        outcome.expect("non-pending check has outcome"),
+        actor,
+        Some(&comment_body),
+        now,
+    )?;
+    Ok((final_wf_run, next_run, check_run))
+}
+
 fn workflow_step_from_row(row: &DbRow) -> Result<WorkflowStep, DbError> {
     Ok(WorkflowStep {
         id: row.get_string(0)?,
@@ -2730,12 +2924,13 @@ fn workflow_step_from_row(row: &DbRow) -> Result<WorkflowStep, DbError> {
         step_key: row.get_string(2)?,
         name: row.get_string(3)?,
         step_kind: parse_col(StepKind::parse(&row.get_string(4)?))?,
-        agent_name: row.get_string(5)?,
-        prompt_template: row.get_string(6)?,
-        enter_state: parse_opt_col(row.get_opt_string(7)?, IssueState::parse)?,
-        is_entry: row.get_bool(8)?,
-        pos_x: row.get_f64(9)?,
-        pos_y: row.get_f64(10)?,
+        check_kind: parse_opt_col(row.get_opt_string(5)?, BuiltinCheck::parse)?,
+        agent_name: row.get_string(6)?,
+        prompt_template: row.get_string(7)?,
+        enter_state: parse_opt_col(row.get_opt_string(8)?, IssueState::parse)?,
+        is_entry: row.get_bool(9)?,
+        pos_x: row.get_f64(10)?,
+        pos_y: row.get_f64(11)?,
     })
 }
 
@@ -2798,6 +2993,7 @@ mod tests {
                     step_key: "implement".to_string(),
                     name: "Implement".to_string(),
                     step_kind: StepKind::Agent,
+                    check_kind: None,
                     agent_name: "builder".to_string(),
                     prompt_template: "Implement {{issue.id}}: {{issue.title}} ({{issue.state}})"
                         .to_string(),
@@ -2810,6 +3006,7 @@ mod tests {
                     step_key: "review".to_string(),
                     name: "Review".to_string(),
                     step_kind: StepKind::Agent,
+                    check_kind: None,
                     agent_name: "reviewer".to_string(),
                     prompt_template: "Review {{issue.id}}: {{issue.title}}".to_string(),
                     enter_state: Some(IssueState::InReview),
@@ -3497,6 +3694,7 @@ mod tests {
                 step_key: "only".to_string(),
                 name: "Only".to_string(),
                 step_kind: StepKind::Agent,
+                check_kind: None,
                 agent_name: "builder".to_string(),
                 prompt_template: String::new(),
                 enter_state: None,
@@ -4129,6 +4327,7 @@ mod tests {
                         step_key: "implement".to_string(),
                         name: "Implement".to_string(),
                         step_kind: StepKind::Agent,
+                        check_kind: None,
                         agent_name: "builder".to_string(),
                         prompt_template: "Open a PR".to_string(),
                         enter_state: Some(IssueState::InProgress),
@@ -4140,6 +4339,7 @@ mod tests {
                         step_key: "wait-pr".to_string(),
                         name: "Wait for PR".to_string(),
                         step_kind: StepKind::Wait,
+                        check_kind: None,
                         agent_name: String::new(),
                         prompt_template: String::new(),
                         enter_state: Some(IssueState::InReview),
@@ -4224,6 +4424,7 @@ mod tests {
                         step_key: "implement".to_string(),
                         name: "Implement".to_string(),
                         step_kind: StepKind::Agent,
+                        check_kind: None,
                         agent_name: "builder".to_string(),
                         prompt_template: "Implement {{issue.id}}".to_string(),
                         enter_state: Some(IssueState::InProgress),
@@ -4235,6 +4436,7 @@ mod tests {
                         step_key: "wait-pr".to_string(),
                         name: "Wait for PR".to_string(),
                         step_kind: StepKind::Wait,
+                        check_kind: None,
                         agent_name: String::new(),
                         prompt_template: String::new(),
                         enter_state: Some(IssueState::InReview),
@@ -4382,5 +4584,210 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn workflow_builtin_checks_loop_back_with_feedback_then_complete_at_zero_cost() {
+        let store = Store::in_memory().unwrap();
+        let issue = store
+            .create_issue("Ship checks", "- [x] Write code\n- [x] Run tests\n", 1_000)
+            .unwrap();
+
+        // Check steps require check_kind.
+        let invalid = create_workflow(
+            &store,
+            &WorkflowInput {
+                name: "Missing check kind".to_string(),
+                description: String::new(),
+                enabled: true,
+                project_id: None,
+                trigger_state: None,
+                max_loops: 2,
+                budget_usd: None,
+                steps: vec![WorkflowStepInput {
+                    step_key: "check-pr".to_string(),
+                    name: "Has PR".to_string(),
+                    step_kind: StepKind::Check,
+                    check_kind: None,
+                    agent_name: String::new(),
+                    prompt_template: String::new(),
+                    enter_state: None,
+                    is_entry: true,
+                    pos_x: 0.0,
+                    pos_y: 0.0,
+                }],
+                edges: vec![],
+            },
+            "sam",
+            1_000,
+        );
+        assert!(matches!(invalid, Err(WorkError::Invalid(_))));
+
+        let wf = create_workflow(
+            &store,
+            &WorkflowInput {
+                name: "Implement & Check".to_string(),
+                description: "implement -> has_pr -> criteria_complete -> done".to_string(),
+                enabled: true,
+                project_id: None,
+                trigger_state: None,
+                max_loops: 3,
+                budget_usd: None,
+                steps: vec![
+                    WorkflowStepInput {
+                        step_key: "implement".to_string(),
+                        name: "Implement".to_string(),
+                        step_kind: StepKind::Agent,
+                        check_kind: None,
+                        agent_name: "builder".to_string(),
+                        prompt_template: "Implement {{issue.id}}".to_string(),
+                        enter_state: Some(IssueState::InProgress),
+                        is_entry: true,
+                        pos_x: 0.0,
+                        pos_y: 0.0,
+                    },
+                    WorkflowStepInput {
+                        step_key: "has-pr".to_string(),
+                        name: "Has PR".to_string(),
+                        step_kind: StepKind::Check,
+                        check_kind: Some(BuiltinCheck::HasPr),
+                        agent_name: String::new(),
+                        prompt_template: String::new(),
+                        enter_state: Some(IssueState::InReview),
+                        is_entry: false,
+                        pos_x: 200.0,
+                        pos_y: 0.0,
+                    },
+                    WorkflowStepInput {
+                        step_key: "criteria".to_string(),
+                        name: "Criteria complete".to_string(),
+                        step_kind: StepKind::Check,
+                        check_kind: Some(BuiltinCheck::CriteriaComplete),
+                        agent_name: String::new(),
+                        prompt_template: String::new(),
+                        enter_state: None,
+                        is_entry: false,
+                        pos_x: 400.0,
+                        pos_y: 0.0,
+                    },
+                ],
+                edges: vec![
+                    WorkflowEdgeInput {
+                        from_step: "implement".to_string(),
+                        to_step: Some("has-pr".to_string()),
+                        on_outcome: RunOutcome::Done,
+                        set_state: None,
+                        label: "check pr".to_string(),
+                        max_traversals: None,
+                    },
+                    WorkflowEdgeInput {
+                        from_step: "has-pr".to_string(),
+                        to_step: Some("implement".to_string()),
+                        on_outcome: RunOutcome::ChangesRequested,
+                        set_state: None,
+                        label: "missing pr".to_string(),
+                        max_traversals: None,
+                    },
+                    WorkflowEdgeInput {
+                        from_step: "has-pr".to_string(),
+                        to_step: Some("criteria".to_string()),
+                        on_outcome: RunOutcome::Done,
+                        set_state: None,
+                        label: "pr attached".to_string(),
+                        max_traversals: None,
+                    },
+                    WorkflowEdgeInput {
+                        from_step: "criteria".to_string(),
+                        to_step: None,
+                        on_outcome: RunOutcome::Done,
+                        set_state: Some(IssueState::Done),
+                        label: "done".to_string(),
+                        max_traversals: None,
+                    },
+                ],
+            },
+            "sam",
+            1_000,
+        )
+        .unwrap();
+
+        let (wf_run, _) = start_workflow(&store, &wf.workflow.id, &issue.id, "sam", 1_010).unwrap();
+
+        // First implement pass finishes without attaching a PR -> check fails at $0.00 and loops back.
+        let run1 = claim_next_run(&store, "builder", LEASE, 1_020)
+            .unwrap()
+            .unwrap();
+        let fin1 = finish_run(
+            &store,
+            &run1.id,
+            "builder",
+            &FinishRunInput {
+                outcome: RunOutcome::Done,
+                comment: Some("First try".to_string()),
+                error: None,
+                usage: Usage::default(),
+            },
+            1_030,
+        )
+        .unwrap();
+
+        let wf_looped = fin1.workflow_run.unwrap();
+        assert_eq!(wf_looped.status, WorkflowRunStatus::Running);
+        assert_eq!(wf_looped.current_step.as_deref(), Some("implement"));
+        assert_eq!(wf_looped.loop_count, 1);
+        let retry_run = fin1.next_run.unwrap();
+        assert_eq!(retry_run.step_key.as_deref(), Some("implement"));
+        assert_eq!(retry_run.attempt, 2);
+        assert!(retry_run.prompt.contains("No GitHub PR URL"));
+
+        // Second implement pass attaches the PR URL and finishes.
+        store
+            .attach_url(
+                &issue.id,
+                "https://github.com/phin-tech/infinite-monkeys/pull/99",
+                "PR #99",
+                "builder",
+                1_040,
+            )
+            .unwrap();
+        let run2 = claim_next_run(&store, "builder", LEASE, 1_050)
+            .unwrap()
+            .unwrap();
+        assert_eq!(run2.id, retry_run.id);
+        let fin2 = finish_run(
+            &store,
+            &run2.id,
+            "builder",
+            &FinishRunInput {
+                outcome: RunOutcome::Done,
+                comment: Some("Attached PR #99".to_string()),
+                error: None,
+                usage: Usage::default(),
+            },
+            1_060,
+        )
+        .unwrap();
+
+        let wf_done = fin2.workflow_run.unwrap();
+        assert_eq!(wf_done.status, WorkflowRunStatus::Completed);
+        assert!(fin2.next_run.is_none());
+        assert_eq!(store.issue(&issue.id).unwrap().state, IssueState::Done);
+
+        let detail = get_workflow_run(&store, &wf_run.id).unwrap();
+        let check_runs: Vec<_> = detail
+            .steps_runs
+            .iter()
+            .filter(|r| r.trigger_kind == "builtin_check")
+            .collect();
+        assert_eq!(check_runs.len(), 3);
+        assert!(check_runs.iter().all(|r| r.status == RunStatus::Completed));
+        assert!(check_runs.iter().all(|r| r.cost_usd == 0.0));
+        assert!(check_runs.iter().all(|r| r.comment_id.is_some()));
+        assert_eq!(check_runs[0].step_key.as_deref(), Some("has-pr"));
+        assert_eq!(check_runs[0].outcome, Some(RunOutcome::ChangesRequested));
+        assert_eq!(check_runs[1].step_key.as_deref(), Some("has-pr"));
+        assert_eq!(check_runs[1].outcome, Some(RunOutcome::Done));
+        assert_eq!(check_runs[2].step_key.as_deref(), Some("criteria"));
+        assert_eq!(check_runs[2].outcome, Some(RunOutcome::Done));
     }
 }
