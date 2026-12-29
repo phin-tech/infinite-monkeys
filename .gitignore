@@ -4,4 +4,5 @@
 *.sqlite-shm
 .DS_Store
 .env
+.oidc-secret
 

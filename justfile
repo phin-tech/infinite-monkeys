@@ -4,8 +4,8 @@ set dotenv-load
 db := env("MONKEYS_DB_PATH", "monkeys.sqlite")
 listen := env("MONKEYS_LISTEN", "127.0.0.1:8088")
 public_url := env("MONKEYS_PUBLIC_URL", "http://127.0.0.1:8088")
-oidc_issuer := env("MONKEYS_OIDC_ISSUER", "https://auth.house.48farragut.com")
-oidc_client_id := env("MONKEYS_OIDC_CLIENT_ID", "infinite-monkeys")
+oidc_issuer := env("MONKEYS_OIDC_ISSUER", "https://auth.lofwyr.net")
+oidc_client_id := env("MONKEYS_OIDC_CLIENT_ID", "monkeys")
 oidc_secret_file := env("MONKEYS_OIDC_CLIENT_SECRET_FILE", "")
 
 # List available recipes.
