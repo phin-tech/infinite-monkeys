@@ -1,0 +1,335 @@
+// Exact TypeScript types mirroring the Infinite Monkeys Rust JSON API.
+
+export type IssueState =
+  | "backlog"
+  | "todo"
+  | "in_progress"
+  | "in_review"
+  | "done"
+  | "canceled";
+
+export type ProjectStatusValue =
+  | "planned"
+  | "started"
+  | "paused"
+  | "completed"
+  | "canceled";
+
+export type ApprovalStatus = "draft" | "approved" | "changes_requested";
+
+export type LinkKind = "blocks" | "related" | "duplicate";
+
+export type ScheduleKind = "cron" | "state_transition" | "event";
+
+export type TriggerEventKind =
+  | "plan_approved"
+  | "issue_created"
+  | "comment_created";
+
+export type WebhookSource = "generic" | "github" | "linear";
+
+export type RunOutcome = "done" | "approved" | "changes_requested" | "failed";
+
+export type RunStatus =
+  | "queued"
+  | "running"
+  | "completed"
+  | "failed"
+  | "canceled";
+
+export type StepKind = "agent" | "wait";
+
+export type WorkflowRunStatus =
+  | "running"
+  | "waiting"
+  | "completed"
+  | "failed"
+  | "paused_max_loops"
+  | "paused_budget"
+  | "canceled";
+
+export interface Identity {
+  agent: string;
+  via: string;
+}
+
+export interface Project {
+  id: string;
+  name: string;
+  summary: string;
+  spec: string;
+  status: ProjectStatusValue;
+  approval_status: ApprovalStatus;
+  approved_by: string | null;
+  approved_at: number | null;
+  approval_note: string | null;
+  created_by: string;
+  created_at: number;
+  updated_at: number;
+  archived_at: number | null;
+}
+
+export interface PlanCounts {
+  total: number;
+  done: number;
+  in_progress: number;
+  in_review: number;
+  ready: number;
+  blocked: number;
+  canceled: number;
+  criteria_done: number;
+  criteria_total: number;
+}
+
+export interface ProjectSummary extends Project {
+  counts: PlanCounts;
+}
+
+export interface Milestone {
+  id: string;
+  project: string;
+  name: string;
+  description: string;
+  position: number;
+  target_date: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface Issue {
+  id: string;
+  title: string;
+  body: string;
+  project: string | null;
+  milestone: string | null;
+  parent: string | null;
+  state: IssueState;
+  priority: number;
+  position: number;
+  labels: string[];
+  verification: string;
+  claimed_by: string | null;
+  lease_until: number | null;
+  created_at: number;
+  updated_at: number;
+  archived_at: number | null;
+}
+
+export interface Link {
+  issue: string;
+  other: string;
+  kind: LinkKind;
+}
+
+export interface Attachment {
+  id: number;
+  issue: string;
+  url: string;
+  label: string;
+  added_by: string;
+  created_at: number;
+}
+
+export interface Comment {
+  id: number;
+  issue: string;
+  agent: string;
+  body: string;
+  created_at: number;
+}
+
+export interface MilestoneRollup {
+  milestone: Milestone | null;
+  total: number;
+  done: number;
+  ready: number;
+  blocked: number;
+}
+
+export interface BlockedIssue {
+  issue: Issue;
+  blocked_by: string[];
+}
+
+export interface Bottleneck {
+  issue: Issue;
+  unblocks_count: number;
+}
+
+export interface PlanStatus {
+  project: Project;
+  counts: PlanCounts;
+  milestones: MilestoneRollup[];
+  ready: Issue[];
+  in_progress: Issue[];
+  blocked: BlockedIssue[];
+  bottlenecks: Bottleneck[];
+}
+
+export interface ProjectDetail {
+  project: Project;
+  milestones: Milestone[];
+  issues: Issue[];
+  links: Link[];
+}
+
+export interface Schedule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  kind: ScheduleKind;
+  cron_expr: string | null;
+  from_state: IssueState | null;
+  to_state: IssueState | null;
+  label_filter: string | null;
+  project_id: string | null;
+  agent_name: string;
+  prompt_template: string;
+  webhook_url: string | null;
+  workflow_id: string | null;
+  event_kind: TriggerEventKind | null;
+  mention_filter: string | null;
+  last_run_at: number | null;
+  next_run_at: number | null;
+  created_by: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface Webhook {
+  id: string;
+  name: string;
+  enabled: boolean;
+  source: WebhookSource;
+  project_id: string | null;
+  label_filter: string | null;
+  workflow_id: string | null;
+  agent_name: string | null;
+  prompt_template: string;
+  created_by: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface WebhookCreated {
+  webhook: Webhook;
+  signing_secret: string;
+}
+
+export interface Run {
+  id: string;
+  trigger_kind: string;
+  trigger_id: string | null;
+  workflow_run_id: string | null;
+  step_key: string | null;
+  attempt: number;
+  via_edge_id: string | null;
+  project_id: string | null;
+  issue_id: string | null;
+  agent_name: string;
+  prompt: string;
+  status: RunStatus;
+  outcome: RunOutcome | null;
+  claimed_by: string | null;
+  lease_until: number | null;
+  model: string | null;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cost_usd: number;
+  comment_id: number | null;
+  error: string | null;
+  created_at: number;
+  started_at: number | null;
+  finished_at: number | null;
+}
+
+export interface Workflow {
+  id: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  project_id: string | null;
+  trigger_state: IssueState | null;
+  max_loops: number;
+  budget_usd: number | null;
+  created_by: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface WorkflowStep {
+  id: string;
+  workflow_id: string;
+  step_key: string;
+  name: string;
+  step_kind: StepKind;
+  agent_name: string;
+  prompt_template: string;
+  enter_state: IssueState | null;
+  is_entry: boolean;
+  pos_x: number;
+  pos_y: number;
+}
+
+export interface WorkflowEdge {
+  id: string;
+  workflow_id: string;
+  from_step: string;
+  to_step: string | null;
+  on_outcome: RunOutcome;
+  set_state: IssueState | null;
+  label: string;
+  max_traversals: number | null;
+}
+
+export interface WorkflowDetail {
+  workflow: Workflow;
+  steps: WorkflowStep[];
+  edges: WorkflowEdge[];
+}
+
+export interface WorkflowRun {
+  id: string;
+  workflow_id: string;
+  issue_id: string;
+  status: WorkflowRunStatus;
+  current_step: string | null;
+  loop_count: number;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  total_cache_read_tokens: number;
+  total_cost_usd: number;
+  started_by: string;
+  started_at: number;
+  finished_at: number | null;
+}
+
+export interface WorkflowRunDetail {
+  workflow_run: WorkflowRun;
+  steps_runs: Run[];
+}
+
+export interface CheckboxItem {
+  index: number;
+  ticked: boolean;
+  text: string;
+}
+
+export type ContextMenuItem =
+  | {
+      sep: true;
+      label?: never;
+      hint?: never;
+      danger?: never;
+      disabled?: never;
+      action?: never;
+    }
+  | {
+      sep?: false;
+      label: string;
+      hint?: string;
+      danger?: boolean;
+      disabled?: boolean;
+      action: () => void | Promise<void>;
+    };

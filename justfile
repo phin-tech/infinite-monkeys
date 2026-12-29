@@ -12,14 +12,23 @@ oidc_secret_file := env("MONKEYS_OIDC_CLIENT_SECRET_FILE", "")
 default:
     @just --list
 
-# Format check, clippy, and all unit + integration tests.
-check:
+# Type-check and build the Svelte 5 Control Room UI into `web/dist/index.html`.
+build-web:
+    npm --prefix web run check
+    npm --prefix web run build
+
+# Run Vite dev server with HMR proxying API calls to `127.0.0.1:8088`.
+dev-web:
+    npm --prefix web run dev
+
+# Format check, clippy, Svelte build, and all unit + integration tests.
+check: build-web
     cargo fmt -- --check
     cargo clippy --all-targets -- -D warnings
     cargo test
 
-# Build the standalone `monkeys` binary.
-build:
+# Build the standalone `monkeys` binary (with embedded Svelte UI).
+build: build-web
     cargo build
 
 # Run locally without OIDC (uses SQLite unless MONKEYS_DATABASE_URL is set).

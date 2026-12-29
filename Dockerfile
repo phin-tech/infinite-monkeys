@@ -1,8 +1,16 @@
-# Infinite Monkeys: one static-ish binary on a slim base, running as a non-root user, with its SQLite file on /data.
+# Infinite Monkeys: Svelte 5 Control Room built into a single HTML file, embedded in one Rust binary on a slim base.
+FROM node:22-slim AS web
+WORKDIR /web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci
+COPY web/ ./
+RUN npm run build
+
 FROM rust:1-bookworm AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
+COPY --from=web /web/dist/index.html ./web/dist/index.html
 RUN cargo build --release --locked
 
 FROM debian:bookworm-slim

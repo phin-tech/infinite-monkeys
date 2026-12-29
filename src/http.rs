@@ -10,8 +10,8 @@ use crate::state::{ApprovalStatus, IssueState, LinkKind, RunOutcome, RunStatus};
 use crate::store::{IssueDraft, IssuePatch, Project, ProjectPatch, Store, WorkError};
 use crate::webhooks::{self, WebhookHeaders, WebhookInput, WebhookPatch};
 
-/// The web page at `/`, which talks to this same API with the token its user pastes in or their session cookie.
-pub const PAGE: &str = include_str!("web/index.html");
+/// The Svelte 5 Control Room single-file build at `/`, embedded at compile time.
+pub const PAGE: &str = include_str!("../web/dist/index.html");
 
 /// A lease when an agent doesn't say how long it wants one: fifteen minutes.
 pub(crate) const DEFAULT_LEASE_SECS: i64 = 900;
