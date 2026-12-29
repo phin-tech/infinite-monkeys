@@ -804,6 +804,19 @@ details.fold > summary:hover { color: var(--text); }
   text-anchor: middle;
   dominant-baseline: central;
 }
+.edge-pill-group { cursor: pointer; pointer-events: all; }
+.edge-pill-group:hover .edge-label-bg { stroke: var(--running-border); }
+.edge-limit-bg { fill: var(--warn-bg); stroke: var(--warn-border); stroke-width: 1; }
+.edge-limit-text {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  fill: var(--warn-text);
+  font-weight: 700;
+  text-anchor: middle;
+  dominant-baseline: central;
+}
+.edge-limit-bg.exhausted { fill: var(--danger-bg); stroke: var(--danger-border); }
+.edge-limit-text.exhausted { fill: var(--danger-text); }
 
 .wf-node {
   position: absolute;
@@ -870,6 +883,27 @@ details.fold > summary:hover { color: var(--text); }
   background: var(--surface-muted);
   border: 1px solid var(--border);
   font-size: 12.5px;
+}
+.edge-row-max {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+.edge-row-max input {
+  width: 54px;
+  padding: 2px 6px;
+  font-size: 12px;
+  font-family: var(--font-mono);
+  border-radius: 6px;
+  text-align: center;
+}
+.edge-row-max input.exhausted {
+  color: var(--danger-text);
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
 }
 
 /* Auth empty state */
@@ -2271,6 +2305,7 @@ function cloneWorkflowDraft(detail) {
       pos_y: Number.isFinite(s.pos_y) && (s.pos_x !== 0 || s.pos_y !== 0) ? s.pos_y : 70,
     })),
     edges: (detail.edges || []).map((e) => ({
+      id: e.id || null,
       from_step: e.from_step,
       to_step: e.to_step || null,
       on_outcome: e.on_outcome,
@@ -2296,9 +2331,9 @@ function newBlankWorkflowDraft() {
       { step_key: "review", name: "Review", agent_name: "reviewer", prompt_template: "Review changes for {{title}}.", enter_state: "in_review", is_entry: false, pos_x: 310, pos_y: 80 },
     ],
     edges: [
-      { from_step: "implement", to_step: "review", on_outcome: "done", set_state: "in_review", label: "", max_traversals: null },
-      { from_step: "review", to_step: "implement", on_outcome: "changes_requested", set_state: "in_progress", label: "", max_traversals: null },
-      { from_step: "review", to_step: null, on_outcome: "approved", set_state: "done", label: "", max_traversals: null },
+      { id: null, from_step: "implement", to_step: "review", on_outcome: "done", set_state: "in_review", label: "", max_traversals: null },
+      { id: null, from_step: "review", to_step: "implement", on_outcome: "changes_requested", set_state: "in_progress", label: "", max_traversals: 3 },
+      { id: null, from_step: "review", to_step: null, on_outcome: "approved", set_state: "done", label: "", max_traversals: null },
     ],
   };
 }
@@ -2609,6 +2644,91 @@ function stepMetricsForRun() {
   return map;
 }
 
+function edgeTraversalCount(edge, stepsRuns) {
+  if (!Array.isArray(stepsRuns) || !stepsRuns.length) return 0;
+  if (edge.id) {
+    let count = 0;
+    for (const r of stepsRuns) {
+      if (r.via_edge_id === edge.id) count += 1;
+    }
+    return count;
+  }
+  // Fallback for unsaved drafts without edge ids: match consecutive step transitions.
+  if (!edge.to_step) return 0;
+  let count = 0;
+  for (let i = 1; i < stepsRuns.length; i += 1) {
+    const prev = stepsRuns[i - 1];
+    const curr = stepsRuns[i];
+    if (
+      prev.step_key === edge.from_step
+      && curr.step_key === edge.to_step
+      && prev.outcome === edge.on_outcome
+    ) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function focusEdgeMaxInput(edgeIdx) {
+  const input = $("edge-max-row-" + edgeIdx);
+  if (!input) return;
+  input.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  input.focus();
+  if (typeof input.select === "function") input.select();
+}
+
+function edgeLabelPill(edgeIdx, lx, ly, baseText, maxTraversals, used, hasRun) {
+  const groupAttrs = {
+    class: "edge-pill-group",
+    role: "button",
+    tabindex: "0",
+    onclick: (event) => {
+      event.stopPropagation();
+      focusEdgeMaxInput(edgeIdx);
+    },
+    onkeydown: (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        focusEdgeMaxInput(edgeIdx);
+      }
+    },
+  };
+  const titleNode = svgEl("title", {}, "Click to edit edge limit");
+
+  if (maxTraversals == null) {
+    const pillW = Math.max(56, baseText.length * 6.2 + 16);
+    return svgEl("g", groupAttrs,
+      titleNode,
+      svgEl("rect", { x: lx - pillW / 2, y: ly - 9, width: pillW, height: 18, rx: 9, class: "edge-label-bg" }),
+      svgEl("text", { x: lx, y: ly, class: "edge-label-text" }, baseText),
+    );
+  }
+
+  const chipText = hasRun ? (used + "/" + maxTraversals) : ("max " + maxTraversals);
+  const exhausted = Boolean(hasRun && used >= maxTraversals);
+  const baseW = Math.max(40, baseText.length * 6.1 + 10);
+  const chipW = Math.max(30, chipText.length * 6.0 + 12);
+  const chipH = 14;
+  const padL = 8;
+  const gap = 5;
+  const padR = 3;
+  const pillW = padL + baseW + gap + chipW + padR;
+  const pillH = 20;
+  const pillX = lx - pillW / 2;
+  const pillY = ly - pillH / 2;
+  const chipX = pillX + padL + baseW + gap;
+  const limitState = exhausted ? " exhausted" : "";
+
+  return svgEl("g", groupAttrs,
+    titleNode,
+    svgEl("rect", { x: pillX, y: pillY, width: pillW, height: pillH, rx: 10, class: "edge-label-bg" }),
+    svgEl("text", { x: pillX + padL + baseW / 2, y: ly, class: "edge-label-text" }, baseText),
+    svgEl("rect", { x: chipX, y: ly - chipH / 2, width: chipW, height: chipH, rx: 7, class: "edge-limit-bg" + limitState }),
+    svgEl("text", { x: chipX + chipW / 2, y: ly, class: "edge-limit-text" + limitState }, chipText),
+  );
+}
+
 function buildWorkflowEdges(byKey, activeStepKey) {
   const defs = svgEl("defs", {},
     markerDef("arrow-default", "var(--edge-default)"),
@@ -2620,6 +2740,9 @@ function buildWorkflowEdges(byKey, activeStepKey) {
     markerDef("arrow-failed", "var(--danger-text)"),
   );
 
+  const runMatchesWf = Boolean(wfRunDetail && wfRunDetail.workflow_run && wfDraft && wfDraft.id === wfRunDetail.workflow_run.workflow_id);
+  const stepsRuns = runMatchesWf && Array.isArray(wfRunDetail.steps_runs) ? wfRunDetail.steps_runs : null;
+
   const edgeNodes = [defs];
   const terminalNodes = [];
   const pairSeen = {};
@@ -2629,8 +2752,8 @@ function buildWorkflowEdges(byKey, activeStepKey) {
     if (!src) return;
     const outcomeCls = OUTCOMES.includes(edge.on_outcome) ? edge.on_outcome : "default";
     const isFromActive = Boolean(activeStepKey && edge.from_step === activeStepKey);
-    const maxSuffix = edge.max_traversals != null ? " · max " + edge.max_traversals : "";
-    const labelText = edge.on_outcome + (edge.set_state ? " → " + edge.set_state : "") + maxSuffix;
+    const labelText = edge.on_outcome + (edge.set_state ? " → " + edge.set_state : "");
+    const used = stepsRuns ? edgeTraversalCount(edge, stepsRuns) : 0;
 
     if (!edge.to_step) {
       // Terminal "Finish" stub curving gently to the right of the step node.
@@ -2648,12 +2771,9 @@ function buildWorkflowEdges(byKey, activeStepKey) {
         class: "edge-path " + edgeCls,
         "marker-end": "url(#arrow-" + edgeCls + ")",
       }));
-      const termLabel = edge.on_outcome + maxSuffix;
-      const pillW = Math.max(48, termLabel.length * 6.5 + 14);
       const lx = x1 + 32;
       const ly = y1 - 26;
-      edgeNodes.push(svgEl("rect", { x: lx - pillW / 2, y: ly - 9, width: pillW, height: 18, rx: 9, class: "edge-label-bg" }));
-      edgeNodes.push(svgEl("text", { x: lx, y: ly, class: "edge-label-text" }, termLabel));
+      edgeNodes.push(edgeLabelPill(edgeIdx, lx, ly, edge.on_outcome, edge.max_traversals, used, Boolean(stepsRuns)));
       terminalNodes.push({
         key: "term-" + edgeIdx,
         x: x2 + 4,
@@ -2717,9 +2837,7 @@ function buildWorkflowEdges(byKey, activeStepKey) {
       "marker-end": "url(#arrow-" + edgeCls + ")",
     }));
 
-    const pillW = Math.max(56, labelText.length * 6.2 + 16);
-    edgeNodes.push(svgEl("rect", { x: lx - pillW / 2, y: ly - 9, width: pillW, height: 18, rx: 9, class: "edge-label-bg" }));
-    edgeNodes.push(svgEl("text", { x: lx, y: ly, class: "edge-label-text" }, labelText));
+    edgeNodes.push(edgeLabelPill(edgeIdx, lx, ly, labelText, edge.max_traversals, used, Boolean(stepsRuns)));
   });
 
   return { edgeNodes, terminalNodes };
@@ -2979,30 +3097,74 @@ function renderWorkflowEdgesEditor() {
   const box = $("wf-edges-editor");
   if (!wfDraft) { box.replaceChildren(); return; }
 
+  const runMatchesWf = Boolean(wfRunDetail && wfRunDetail.workflow_run && wfDraft.id === wfRunDetail.workflow_run.workflow_id);
+  const stepsRuns = runMatchesWf && Array.isArray(wfRunDetail.steps_runs) ? wfRunDetail.steps_runs : null;
   const stepKeys = wfDraft.steps.map((s) => s.step_key);
-  const edgeRows = wfDraft.edges.map((edge, idx) =>
-    el("div", { class: "edge-row" },
-      el("div", { class: "row", style: "gap:5px" },
+  const edgeRows = wfDraft.edges.map((edge, idx) => {
+    const used = stepsRuns ? edgeTraversalCount(edge, stepsRuns) : 0;
+    const isExhausted = Boolean(stepsRuns && edge.max_traversals != null && used >= edge.max_traversals);
+    const rowMaxInput = el("input", {
+      id: "edge-max-row-" + idx,
+      type: "number",
+      min: "1",
+      step: "1",
+      placeholder: "∞",
+      value: edge.max_traversals != null ? String(edge.max_traversals) : "",
+      class: isExhausted ? "exhausted" : "",
+      "aria-label": "Max traversals for edge " + edge.from_step + " to " + (edge.to_step || "Finish"),
+    });
+    const applyRowMax = () => {
+      const raw = rowMaxInput.value.trim();
+      if (raw === "") {
+        edge.max_traversals = null;
+      } else {
+        const parsed = Number.parseInt(raw, 10);
+        if (!Number.isFinite(parsed) || parsed < 1) return;
+        edge.max_traversals = parsed;
+      }
+      const nowExhausted = Boolean(stepsRuns && edge.max_traversals != null && used >= edge.max_traversals);
+      rowMaxInput.classList.toggle("exhausted", nowExhausted);
+      markWfDirty(true);
+      renderWorkflowCanvas();
+    };
+    rowMaxInput.oninput = applyRowMax;
+    rowMaxInput.onchange = () => {
+      const raw = rowMaxInput.value.trim();
+      if (raw !== "") {
+        const parsed = Number.parseInt(raw, 10);
+        if (!Number.isFinite(parsed) || parsed < 1) {
+          showBanner("Edge max traversals must be at least 1.", "error");
+          rowMaxInput.value = edge.max_traversals != null ? String(edge.max_traversals) : "";
+          return;
+        }
+      }
+      applyRowMax();
+    };
+
+    return el("div", { class: "edge-row" },
+      el("div", { class: "row", style: "gap:5px; flex:1; min-width:0" },
         el("span", { class: "mono" }, edge.from_step),
         el("span", { class: "meta" }, "→"),
         el("span", { class: "mono" }, edge.to_step || "Finish"),
         pill(edge.on_outcome, edge.on_outcome),
         edge.set_state ? el("span", { class: "meta" }, "set " + labelForState(edge.set_state)) : null,
-        edge.max_traversals != null ? el("span", { class: "meta mono" }, "· max " + edge.max_traversals) : null,
       ),
-      el("button", {
-        class: "ghost small",
-        type: "button",
-        style: "color:var(--bad); padding:2px 6px",
-        onclick: () => {
-          wfDraft.edges.splice(idx, 1);
-          markWfDirty(true);
-          renderWorkflowCanvas();
-          renderWorkflowEdgesEditor();
-        },
-      }, "×"),
-    ),
-  );
+      el("div", { class: "row", style: "gap:6px; flex-shrink:0; flex-wrap:nowrap" },
+        el("label", { class: "edge-row-max", title: "Max traversals (blank = unlimited)" }, "Max", rowMaxInput),
+        el("button", {
+          class: "ghost small",
+          type: "button",
+          style: "color:var(--bad); padding:2px 6px",
+          onclick: () => {
+            wfDraft.edges.splice(idx, 1);
+            markWfDirty(true);
+            renderWorkflowCanvas();
+            renderWorkflowEdgesEditor();
+          },
+        }, "×"),
+      ),
+    );
+  });
 
   const fromSelect = makeSelect({}, stepKeys.map((k) => ({ value: k, label: k })), wfSelectedStepKey || stepKeys[0] || "");
   const toSelect = makeSelect({}, [{ value: "", label: "Finish" }, ...stepKeys.map((k) => ({ value: k, label: k }))], "");
@@ -3029,6 +3191,7 @@ function renderWorkflowEdgesEditor() {
         return;
       }
       wfDraft.edges.push({
+        id: null,
         from_step: fromSelect.value,
         to_step: toSelect.value || null,
         on_outcome: outcomeSelect.value,

@@ -13,7 +13,7 @@ use crate::db::{Db, DbError, DbRow, DbVal};
 use crate::state::{IssueState, RunOutcome, RunStatus, ScheduleKind, WorkflowRunStatus};
 use crate::store::{Comment, Issue, IssuePatch, Store, WorkError, parse_col, parse_opt_col};
 
-const RUN_COLUMNS: &str = "id, trigger_kind, trigger_id, workflow_run_id, step_key, attempt, \
+const RUN_COLUMNS: &str = "id, trigger_kind, trigger_id, workflow_run_id, step_key, attempt, via_edge_id, \
     project_id, issue_id, agent_name, prompt, status, outcome, claimed_by, lease_until, model, \
     input_tokens, output_tokens, cache_read_tokens, cost_usd, comment_id, error, \
     created_at, started_at, finished_at";
@@ -55,6 +55,7 @@ pub struct Run {
     pub workflow_run_id: Option<String>,
     pub step_key: Option<String>,
     pub attempt: i64,
+    pub via_edge_id: Option<String>,
     pub project_id: Option<String>,
     pub issue_id: Option<String>,
     pub agent_name: String,
@@ -1996,24 +1997,25 @@ fn run_from_row(row: &DbRow) -> Result<Run, DbError> {
         workflow_run_id: row.get_opt_string(3)?,
         step_key: row.get_opt_string(4)?,
         attempt: row.get_i64(5)?,
-        project_id: row.get_opt_string(6)?,
-        issue_id: row.get_opt_string(7)?,
-        agent_name: row.get_string(8)?,
-        prompt: row.get_string(9)?,
-        status: parse_col(RunStatus::parse(&row.get_string(10)?))?,
-        outcome: parse_opt_col(row.get_opt_string(11)?, RunOutcome::parse)?,
-        claimed_by: row.get_opt_string(12)?,
-        lease_until: row.get_opt_i64(13)?,
-        model: row.get_opt_string(14)?,
-        input_tokens: row.get_i64(15)?,
-        output_tokens: row.get_i64(16)?,
-        cache_read_tokens: row.get_i64(17)?,
-        cost_usd: row.get_f64(18)?,
-        comment_id: row.get_opt_i64(19)?,
-        error: row.get_opt_string(20)?,
-        created_at: row.get_i64(21)?,
-        started_at: row.get_opt_i64(22)?,
-        finished_at: row.get_opt_i64(23)?,
+        via_edge_id: row.get_opt_string(6)?,
+        project_id: row.get_opt_string(7)?,
+        issue_id: row.get_opt_string(8)?,
+        agent_name: row.get_string(9)?,
+        prompt: row.get_string(10)?,
+        status: parse_col(RunStatus::parse(&row.get_string(11)?))?,
+        outcome: parse_opt_col(row.get_opt_string(12)?, RunOutcome::parse)?,
+        claimed_by: row.get_opt_string(13)?,
+        lease_until: row.get_opt_i64(14)?,
+        model: row.get_opt_string(15)?,
+        input_tokens: row.get_i64(16)?,
+        output_tokens: row.get_i64(17)?,
+        cache_read_tokens: row.get_i64(18)?,
+        cost_usd: row.get_f64(19)?,
+        comment_id: row.get_opt_i64(20)?,
+        error: row.get_opt_string(21)?,
+        created_at: row.get_i64(22)?,
+        started_at: row.get_opt_i64(23)?,
+        finished_at: row.get_opt_i64(24)?,
     })
 }
 
@@ -2989,6 +2991,14 @@ mod tests {
         let paused_wf = paused.workflow_run.unwrap();
         assert_eq!(paused_wf.status, WorkflowRunStatus::PausedMaxLoops);
         assert_eq!(paused_wf.current_step.as_deref(), Some("implement"));
+        let run_detail = get_workflow_run(&store, &wf_run.id).unwrap();
+        assert_eq!(run_detail.steps_runs[0].via_edge_id, None);
+        let rework_traversals = run_detail
+            .steps_runs
+            .iter()
+            .filter(|r| r.via_edge_id.as_deref() == Some(rework_edge.id.as_str()))
+            .count();
+        assert_eq!(rework_traversals, 2);
         assert!(store.comments(&issue.id).unwrap().iter().any(|c| {
             c.body.contains("review --(changes_requested)--> implement") && c.body.contains("2/2")
         }));
