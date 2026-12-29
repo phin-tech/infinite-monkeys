@@ -21,6 +21,14 @@ build-web:
 dev-web:
     npm --prefix web run dev
 
+# Run the Tauri v2 desktop app in development mode.
+dev-desktop:
+    npm --prefix web run tauri -- dev
+
+# Build the Tauri v2 desktop app bundle.
+build-desktop:
+    npm --prefix web run tauri -- build
+
 # Format check, clippy, Svelte build, and all unit + integration tests.
 check: build-web
     cargo fmt -- --check

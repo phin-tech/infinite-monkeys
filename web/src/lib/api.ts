@@ -1,6 +1,37 @@
 import type { CheckboxItem, Issue } from "./types";
 
 const TOKEN_STORAGE_KEY = "imk-token";
+const SERVER_URL_STORAGE_KEY = "imk-server-url";
+const DEFAULT_TAURI_SERVER_URL = "http://127.0.0.1:8088";
+
+export function isTauri(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+export function getServerUrl(): string {
+  try {
+    const saved = localStorage.getItem(SERVER_URL_STORAGE_KEY);
+    if (saved && saved.trim()) {
+      return saved.trim().replace(/\/+$/, "");
+    }
+  } catch {
+    // Ignore storage errors (e.g. restricted browsing contexts).
+  }
+  return isTauri() ? DEFAULT_TAURI_SERVER_URL : "";
+}
+
+export function setServerUrl(url: string): void {
+  try {
+    const trimmed = url.trim().replace(/\/+$/, "");
+    if (trimmed) {
+      localStorage.setItem(SERVER_URL_STORAGE_KEY, trimmed);
+    } else {
+      localStorage.removeItem(SERVER_URL_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors (e.g. restricted browsing contexts).
+  }
+}
 
 export function getToken(): string {
   try {
@@ -36,9 +67,10 @@ export async function api<T = unknown>(
   if (token) {
     headers.Authorization = "Bearer " + token;
   }
-  const response = await fetch(path, {
+  const base = getServerUrl().replace(/\/+$/, "");
+  const response = await fetch(`${base}${path}`, {
     method,
-    credentials: "same-origin",
+    credentials: isTauri() ? "include" : "same-origin",
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),
   });

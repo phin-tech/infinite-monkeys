@@ -185,6 +185,23 @@ fn serve(store: Store, listen: &str, sign_in: SignIn) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Origins allowed to call the API from the Tauri desktop app or local Vite dev server.
+const ALLOWED_CORS_ORIGINS: &[&str] = &[
+    "tauri://localhost",
+    "http://tauri.localhost",
+    "https://tauri.localhost",
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+];
+
+fn allowed_cors_origin(origin: Option<&str>) -> Option<&'static str> {
+    let origin = origin?;
+    ALLOWED_CORS_ORIGINS
+        .iter()
+        .copied()
+        .find(|allowed| *allowed == origin)
+}
+
 fn handle_request(mut request: tiny_http::Request, shared: &SharedStore, sign_in: &SignIn) {
     let method = request.method().as_str().to_string();
     let url = request.url().to_string();
@@ -192,13 +209,23 @@ fn handle_request(mut request: tiny_http::Request, shared: &SharedStore, sign_in
         Some((path, query)) => (path.to_string(), query.to_string()),
         None => (url.clone(), String::new()),
     };
+    let origin = header_value(&request, "Origin");
+    let cors_origin = allowed_cors_origin(origin.as_deref());
     let authorization = header_value(&request, "Authorization");
     let cookie = header_value(&request, "Cookie");
+    if method == "OPTIONS"
+        && let Some(origin) = cors_origin
+    {
+        if let Err(error) = request.respond(cors_preflight(origin)) {
+            eprintln!("could not answer {method} {path}: {error}");
+        }
+        return;
+    }
     let mut body = String::new();
     if request.as_reader().read_to_string(&mut body).is_err() {
         body.clear();
     }
-    let response = if method == "GET" && path == "/" {
+    let mut response = if method == "GET" && path == "/" {
         // The page is served without a token: it holds no Issues, only the script that asks for them.
         html(http::PAGE)
     } else if method == "GET" && path == "/healthz" {
@@ -296,6 +323,11 @@ fn handle_request(mut request: tiny_http::Request, shared: &SharedStore, sign_in
             json(outcome.reply.status, &outcome.reply.body.to_string())
         }
     };
+    if let Some(origin) = cors_origin {
+        response.add_header(header("Access-Control-Allow-Origin", origin));
+        response.add_header(header("Access-Control-Allow-Credentials", "true"));
+        response.add_header(header("Vary", "Origin"));
+    }
     if let Err(error) = request.respond(response) {
         eprintln!("could not answer {method} {path}: {error}");
     }
@@ -485,6 +517,22 @@ fn plain(status: u16, body: &str) -> Response {
         .boxed()
 }
 
+fn cors_preflight(origin: &str) -> Response {
+    tiny_http::Response::empty(204)
+        .with_header(header("Access-Control-Allow-Origin", origin))
+        .with_header(header("Access-Control-Allow-Credentials", "true"))
+        .with_header(header(
+            "Access-Control-Allow-Methods",
+            "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+        ))
+        .with_header(header(
+            "Access-Control-Allow-Headers",
+            "Authorization, Content-Type",
+        ))
+        .with_header(header("Vary", "Origin"))
+        .boxed()
+}
+
 fn redirect(location: &str, set_cookie: Option<String>) -> Response {
     let mut response = tiny_http::Response::empty(302)
         .with_header(header("Location", location))
@@ -554,5 +602,21 @@ mod tests {
         assert!(!session_cookie("x", false, false).contains("; Secure"));
         assert!(session_cookie("x", false, false).contains("HttpOnly; SameSite=Lax"));
         assert!(session_cookie("", false, true).contains("Max-Age=0"));
+    }
+
+    #[test]
+    fn cors_allows_only_tauri_and_local_vite_origins() {
+        for origin in [
+            "tauri://localhost",
+            "http://tauri.localhost",
+            "https://tauri.localhost",
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+        ] {
+            assert_eq!(allowed_cors_origin(Some(origin)), Some(origin));
+        }
+        assert_eq!(allowed_cors_origin(Some("https://evil.example")), None);
+        assert_eq!(allowed_cors_origin(Some("http://localhost:3000")), None);
+        assert_eq!(allowed_cors_origin(None), None);
     }
 }

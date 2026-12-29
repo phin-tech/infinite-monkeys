@@ -1,6 +1,12 @@
 <script lang="ts">
   import type { Identity } from "../lib/types";
-  import { getToken, setToken } from "../lib/api";
+  import {
+    getServerUrl,
+    getToken,
+    isTauri,
+    setServerUrl,
+    setToken,
+  } from "../lib/api";
 
   type TabId = "plans" | "schedules" | "workflows";
   type Theme = "light" | "dark";
@@ -39,10 +45,12 @@
 
   let theme = $state<Theme>(initialTheme());
   let tokenDetails = $state<HTMLDetailsElement | null>(null);
+  let serverUrlInput = $state(getServerUrl());
   let tokenInput = $state(getToken());
   let tokenError = $state("");
   let connecting = $state(false);
   let loggingOut = $state(false);
+  const inTauri = isTauri();
 
   $effect(() => {
     document.documentElement.dataset.theme = theme;
@@ -62,6 +70,10 @@
     tokenError = "";
     connecting = true;
     try {
+      if (inTauri) {
+        setServerUrl(serverUrlInput);
+        serverUrlInput = getServerUrl();
+      }
       const err = await onConnectToken(tokenInput.trim());
       if (err) {
         tokenError = err;
@@ -186,6 +198,18 @@
       <summary>Token</summary>
       <div class="token-popover">
         <form class="stack" onsubmit={submitToken}>
+          {#if inTauri}
+            <label class="field">
+              Server URL
+              <input
+                type="url"
+                autocomplete="off"
+                placeholder="http://127.0.0.1:8088"
+                bind:value={serverUrlInput}
+                style="width: 240px;"
+              />
+            </label>
+          {/if}
           <label class="field">
             Agent token
             <input
