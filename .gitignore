@@ -5,6 +5,7 @@
 .DS_Store
 .env
 .oidc-secret
+.github-app.pem
 web/node_modules
 web/dist
 web/src-tauri/target

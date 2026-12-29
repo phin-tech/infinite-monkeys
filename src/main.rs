@@ -22,6 +22,7 @@ mod cli;
 mod cost;
 mod cron;
 mod db;
+mod github;
 mod http;
 mod mcp;
 mod oidc;

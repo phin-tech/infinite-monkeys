@@ -284,13 +284,6 @@ fn check_no_open_blockers(store: &Store, issue: &Issue) -> Result<CheckResult, W
     }
 }
 
-fn github_token() -> Option<String> {
-    std::env::var("MONKEYS_GITHUB_TOKEN")
-        .ok()
-        .map(|token| token.trim().to_string())
-        .filter(|token| !token.is_empty())
-}
-
 fn check_pr_checks_green(store: &Store, issue: &Issue) -> Result<CheckResult, WorkError> {
     let Some((url, pr)) = find_attached_pr(store, &issue.id)? else {
         return Ok(CheckResult::Outcome {
@@ -299,7 +292,18 @@ fn check_pr_checks_green(store: &Store, issue: &Issue) -> Result<CheckResult, Wo
         });
     };
 
-    let token = github_token();
+    let token = match crate::github::token_for_repo(&pr.owner, &pr.repo) {
+        Ok(token) => token,
+        Err(message) => {
+            return Ok(CheckResult::Outcome {
+                outcome: RunOutcome::Failed,
+                comment: format!(
+                    "Failed to obtain GitHub auth token for {}/{}: {message}",
+                    pr.owner, pr.repo
+                ),
+            });
+        }
+    };
     let pr_endpoint = format!(
         "{GITHUB_API_BASE}/repos/{}/{}/pulls/{}",
         pr.owner, pr.repo, pr.number
@@ -387,12 +391,23 @@ fn check_create_pr(
         });
     };
 
-    let Some(token) = github_token() else {
-        return Ok(CheckResult::Outcome {
-            outcome: RunOutcome::Failed,
-            comment: "MONKEYS_GITHUB_TOKEN is not set; cannot open a GitHub pull request."
-                .to_string(),
-        });
+    let token = match crate::github::token_for_repo(&branch.owner, &branch.repo) {
+        Ok(Some(token)) => token,
+        Ok(None) => {
+            return Ok(CheckResult::Outcome {
+                outcome: RunOutcome::Failed,
+                comment: "GitHub authentication is not configured; set either MONKEYS_GITHUB_APP_ID + MONKEYS_GITHUB_APP_PRIVATE_KEY_FILE or MONKEYS_GITHUB_TOKEN to open a GitHub pull request.".to_string(),
+            });
+        }
+        Err(message) => {
+            return Ok(CheckResult::Outcome {
+                outcome: RunOutcome::Failed,
+                comment: format!(
+                    "Failed to obtain GitHub auth token for {}/{}: {message}",
+                    branch.owner, branch.repo
+                ),
+            });
+        }
     };
 
     let body = if issue.verification.trim().is_empty() {
@@ -865,7 +880,7 @@ mod tests {
             }
         );
 
-        // create_pr resolves the branch from project.repo before checking MONKEYS_GITHUB_TOKEN.
+        // create_pr resolves the branch from project.repo before checking GitHub auth env vars.
         let check_res = run_builtin_check(
             &store,
             BuiltinCheck::CreatePr,
@@ -874,13 +889,26 @@ mod tests {
             1_020,
         )
         .unwrap();
-        if github_token().is_none() {
+        let has_github_auth_env = [
+            "MONKEYS_GITHUB_TOKEN",
+            "MONKEYS_GITHUB_APP_ID",
+            "MONKEYS_GITHUB_APP_PRIVATE_KEY_FILE",
+        ]
+        .iter()
+        .any(|var| {
+            std::env::var(var)
+                .ok()
+                .is_some_and(|value| !value.trim().is_empty())
+        });
+        if !has_github_auth_env {
             assert!(matches!(
                 check_res,
                 CheckResult::Outcome {
                     outcome: RunOutcome::Failed,
                     ref comment,
-                } if comment.contains("MONKEYS_GITHUB_TOKEN")
+                } if comment.contains("MONKEYS_GITHUB_APP_ID")
+                    && comment.contains("MONKEYS_GITHUB_APP_PRIVATE_KEY_FILE")
+                    && comment.contains("MONKEYS_GITHUB_TOKEN")
             ));
         }
 
