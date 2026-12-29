@@ -1,0 +1,611 @@
+//! Real-HTTP end-to-end integration tests that spawn the compiled `monkeys` binary on an ephemeral localhost
+//! port against a temporary SQLite database and talk to it over TCP with `ureq`.
+
+use std::fs::{self, File};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use ureq::Agent;
+use ureq::config::Config;
+use uuid::Uuid;
+
+const BIN: &str = env!("CARGO_BIN_EXE_monkeys");
+
+/// A running `monkeys serve` child process backed by a temporary SQLite database.
+struct TestServer {
+    base_url: String,
+    dir: PathBuf,
+    log_path: PathBuf,
+    child: Child,
+    builder_token: String,
+    reviewer_token: String,
+    admin_token: String,
+    client: Agent,
+}
+
+impl TestServer {
+    fn start() -> Self {
+        let dir =
+            std::env::temp_dir().join(format!("infinite-monkeys-it-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).expect("create temp dir for integration test");
+        let db_path = dir.join("work.sqlite");
+        let log_path = dir.join("server.log");
+
+        let builder_token = add_agent(&db_path, "builder");
+        let reviewer_token = add_agent(&db_path, "reviewer");
+        let admin_token = add_agent(&db_path, "admin");
+
+        let port = pick_free_port();
+        let listen = format!("127.0.0.1:{port}");
+        let base_url = format!("http://{listen}");
+
+        let stdout_log = File::create(&log_path).expect("create server log file");
+        let stderr_log = stdout_log.try_clone().expect("clone server log file");
+
+        let child = Command::new(BIN)
+            .args(["serve", "--db"])
+            .arg(&db_path)
+            .args(["--listen", &listen])
+            .stdout(Stdio::from(stdout_log))
+            .stderr(Stdio::from(stderr_log))
+            .spawn()
+            .expect("spawn monkeys serve");
+
+        let client = Agent::new_with_config(
+            Config::builder()
+                .http_status_as_error(false)
+                .timeout_global(Some(Duration::from_secs(15)))
+                .build(),
+        );
+
+        let mut server = Self {
+            base_url,
+            dir,
+            log_path,
+            child,
+            builder_token,
+            reviewer_token,
+            admin_token,
+            client,
+        };
+        server.wait_until_healthy(Duration::from_secs(5));
+        server
+    }
+
+    fn wait_until_healthy(&mut self, timeout: Duration) {
+        let url = format!("{}/healthz", self.base_url);
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = self.child.try_wait().expect("poll server child") {
+                let log = fs::read_to_string(&self.log_path).unwrap_or_default();
+                panic!("monkeys exited early with {status}\n--- server log ---\n{log}");
+            }
+            let reason = match self.client.get(&url).call() {
+                Ok(resp) if resp.status().as_u16() == 200 => return,
+                Ok(resp) => format!("HTTP {}", resp.status().as_u16()),
+                Err(err) => err.to_string(),
+            };
+            if Instant::now() >= deadline {
+                let log = fs::read_to_string(&self.log_path).unwrap_or_default();
+                panic!(
+                    "monkeys did not become healthy within {timeout:?} (last error: {reason})\n--- server log ---\n{log}"
+                );
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn get(&self, path: &str, token: Option<&str>) -> (u16, Value) {
+        let url = format!("{}{path}", self.base_url);
+        let mut req = self.client.get(&url);
+        if let Some(tok) = token {
+            req = req.header("Authorization", &format!("Bearer {tok}"));
+        }
+        let mut resp = req
+            .call()
+            .unwrap_or_else(|e| panic!("GET {url} failed: {e}"));
+        let status = resp.status().as_u16();
+        let body: Value = resp
+            .body_mut()
+            .read_json()
+            .unwrap_or_else(|e| panic!("GET {url} invalid JSON (status {status}): {e}"));
+        (status, body)
+    }
+
+    fn post(&self, path: &str, token: Option<&str>, payload: &Value) -> (u16, Value) {
+        post_json(&self.client, &self.base_url, path, token, payload)
+    }
+
+    fn mcp(&self, token: &str, id: u64, method: &str, params: Value) -> Value {
+        let (status, body) = self.post(
+            "/mcp",
+            Some(token),
+            &json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            }),
+        );
+        assert_eq!(status, 200, "MCP {method} HTTP status, body: {body}");
+        assert_eq!(body["jsonrpc"], "2.0");
+        assert_eq!(body["id"], id);
+        assert!(
+            body.get("error").is_none(),
+            "MCP {method} returned JSON-RPC error: {body}"
+        );
+        body["result"].clone()
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn post_json(
+    client: &Agent,
+    base_url: &str,
+    path: &str,
+    token: Option<&str>,
+    payload: &Value,
+) -> (u16, Value) {
+    let url = format!("{base_url}{path}");
+    let mut req = client.post(&url);
+    if let Some(tok) = token {
+        req = req.header("Authorization", &format!("Bearer {tok}"));
+    }
+    let mut resp = req
+        .send_json(payload)
+        .unwrap_or_else(|e| panic!("POST {url} failed: {e}"));
+    let status = resp.status().as_u16();
+    let body: Value = resp
+        .body_mut()
+        .read_json()
+        .unwrap_or_else(|e| panic!("POST {url} invalid JSON (status {status}): {e}"));
+    (status, body)
+}
+
+fn pick_free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral localhost port");
+    let port = listener.local_addr().expect("read local addr").port();
+    drop(listener);
+    port
+}
+
+fn add_agent(db_path: &PathBuf, name: &str) -> String {
+    let output = Command::new(BIN)
+        .args(["agent", "add", name, "--db"])
+        .arg(db_path)
+        .output()
+        .unwrap_or_else(|e| panic!("run monkeys agent add {name}: {e}"));
+    assert!(
+        output.status.success(),
+        "agent add {name} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .expect("agent token utf8")
+        .trim()
+        .to_string()
+}
+
+#[test]
+fn workers_long_poll_grab_runs_and_complete_a_multi_agent_workflow_loop() {
+    let server = TestServer::start();
+
+    // Unauthenticated health endpoint.
+    let (status, health) = server.get("/healthz", None);
+    assert_eq!(status, 200);
+    assert_eq!(health, json!({ "ok": true }));
+
+    // Create a Project/Plan + Issue via POST /projects.
+    let (status, plan) = server.post(
+        "/projects",
+        Some(&server.admin_token),
+        &json!({
+            "name": "Workflow Loop E2E",
+            "summary": "Verify live long-polling and loop-back over HTTP.",
+            "issues": [
+                {
+                    "ref": "target",
+                    "title": "Add nil guard in handler",
+                    "body": "Guard against nil input before dereferencing."
+                }
+            ]
+        }),
+    );
+    assert_eq!(status, 201, "create project: {plan}");
+    let project_id = plan["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+    let issue_id = plan["refs"]["target"]
+        .as_str()
+        .expect("issue id")
+        .to_string();
+
+    // Create a 2-step Workflow: implement (builder) -> review (reviewer), with loop-back on changes_requested.
+    let (status, workflow) = server.post(
+        "/workflows",
+        Some(&server.admin_token),
+        &json!({
+            "name": "Implement and Review",
+            "project_id": project_id,
+            "max_loops": 3,
+            "steps": [
+                {
+                    "step_key": "implement",
+                    "name": "Implement",
+                    "agent_name": "builder",
+                    "prompt_template": "Implement {{title}}",
+                    "enter_state": "in_progress",
+                    "is_entry": true
+                },
+                {
+                    "step_key": "review",
+                    "name": "Review",
+                    "agent_name": "reviewer",
+                    "prompt_template": "Review {{title}}",
+                    "enter_state": "in_review",
+                    "is_entry": false
+                }
+            ],
+            "edges": [
+                {
+                    "from_step": "implement",
+                    "to_step": "review",
+                    "on_outcome": "done"
+                },
+                {
+                    "from_step": "review",
+                    "to_step": "implement",
+                    "on_outcome": "changes_requested"
+                },
+                {
+                    "from_step": "review",
+                    "to_step": null,
+                    "on_outcome": "approved",
+                    "set_state": "done"
+                }
+            ]
+        }),
+    );
+    assert_eq!(status, 201, "create workflow: {workflow}");
+    let wf_id = workflow["workflow"]["id"]
+        .as_str()
+        .expect("workflow id")
+        .to_string();
+
+    // Spawn the builder worker to long-poll BEFORE the workflow starts.
+    let poll_client = server.client.clone();
+    let poll_base_url = server.base_url.clone();
+    let poll_token = server.builder_token.clone();
+    let poll_handle = thread::spawn(move || {
+        let started = Instant::now();
+        let reply = post_json(
+            &poll_client,
+            &poll_base_url,
+            "/runs/next",
+            Some(&poll_token),
+            &json!({ "lease_seconds": 900, "wait_seconds": 5 }),
+        );
+        (reply, started.elapsed())
+    });
+
+    // Give the long-poll request time to block on the server's Condvar.
+    thread::sleep(Duration::from_millis(150));
+
+    // Start the workflow via the native workflow start endpoint.
+    let (status, started_run) = server.post(
+        &format!("/workflows/{wf_id}/start"),
+        Some(&server.admin_token),
+        &json!({ "issue_id": issue_id }),
+    );
+    assert_eq!(status, 201, "start workflow: {started_run}");
+    let wf_run_id = started_run["workflow_run"]["id"]
+        .as_str()
+        .expect("workflow_run id")
+        .to_string();
+
+    // The long-polling builder worker should wake up promptly (well under the 5s timeout).
+    let ((status, build1), elapsed) = poll_handle.join().expect("builder poll thread");
+    assert_eq!(status, 200, "builder long-poll: {build1}");
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "long-poll took too long to wake up: {elapsed:?}"
+    );
+    let build1_id = build1["id"].as_str().expect("build1 id").to_string();
+    assert_eq!(build1["agent_name"], "builder");
+    assert_eq!(build1["step_key"], "implement");
+
+    // Builder renews its lease and finishes build #1 with usage.
+    let (status, renewed) = server.post(
+        &format!("/runs/{build1_id}/renew"),
+        Some(&server.builder_token),
+        &json!({ "lease_seconds": 300 }),
+    );
+    assert_eq!(status, 200, "renew build1: {renewed}");
+    assert_eq!(renewed["id"], build1_id);
+
+    let (status, build1_done) = server.post(
+        &format!("/runs/{build1_id}/finish"),
+        Some(&server.builder_token),
+        &json!({
+            "outcome": "done",
+            "comment": "Initial implementation pushed",
+            "usage": {
+                "model": "claude-sonnet-4",
+                "input_tokens": 10_000,
+                "output_tokens": 2_000,
+                "cache_read_tokens": 0
+            }
+        }),
+    );
+    assert_eq!(status, 200, "finish build1: {build1_done}");
+    assert_eq!(build1_done["next_run"]["step_key"], "review");
+
+    // Reviewer polls and requests changes with feedback.
+    let (status, rev1) = server.post(
+        "/runs/next",
+        Some(&server.reviewer_token),
+        &json!({ "lease_seconds": 900, "wait_seconds": 1 }),
+    );
+    assert_eq!(status, 200, "reviewer poll 1: {rev1}");
+    let rev1_id = rev1["id"].as_str().expect("rev1 id").to_string();
+
+    let (status, rev1_done) = server.post(
+        &format!("/runs/{rev1_id}/finish"),
+        Some(&server.reviewer_token),
+        &json!({
+            "outcome": "changes_requested",
+            "comment": "Please add a nil check",
+            "usage": {
+                "model": "claude-opus-4",
+                "input_tokens": 5_000,
+                "output_tokens": 1_000,
+                "cache_read_tokens": 0
+            }
+        }),
+    );
+    assert_eq!(status, 200, "finish rev1: {rev1_done}");
+    assert_eq!(rev1_done["next_run"]["step_key"], "implement");
+
+    // Builder polls again, sees the reviewer's feedback in prompt, and finishes.
+    let (status, build2) = server.post(
+        "/runs/next",
+        Some(&server.builder_token),
+        &json!({ "lease_seconds": 900, "wait_seconds": 1 }),
+    );
+    assert_eq!(status, 200, "builder poll 2: {build2}");
+    let build2_prompt = build2["prompt"].as_str().expect("build2 prompt");
+    assert!(
+        build2_prompt.contains("Please add a nil check"),
+        "expected reviewer feedback in prompt, got: {build2_prompt}"
+    );
+    let build2_id = build2["id"].as_str().expect("build2 id").to_string();
+
+    let (status, build2_done) = server.post(
+        &format!("/runs/{build2_id}/finish"),
+        Some(&server.builder_token),
+        &json!({
+            "outcome": "done",
+            "comment": "Added nil check",
+            "usage": {
+                "model": "claude-sonnet-4",
+                "input_tokens": 10_000,
+                "output_tokens": 2_000,
+                "cache_read_tokens": 0
+            }
+        }),
+    );
+    assert_eq!(status, 200, "finish build2: {build2_done}");
+    assert_eq!(build2_done["next_run"]["step_key"], "review");
+
+    // Reviewer polls again and approves.
+    let (status, rev2) = server.post(
+        "/runs/next",
+        Some(&server.reviewer_token),
+        &json!({ "lease_seconds": 900, "wait_seconds": 1 }),
+    );
+    assert_eq!(status, 200, "reviewer poll 2: {rev2}");
+    let rev2_id = rev2["id"].as_str().expect("rev2 id").to_string();
+
+    let (status, rev2_done) = server.post(
+        &format!("/runs/{rev2_id}/finish"),
+        Some(&server.reviewer_token),
+        &json!({
+            "outcome": "approved",
+            "comment": "Looks good",
+            "usage": {
+                "model": "claude-opus-4",
+                "input_tokens": 5_000,
+                "output_tokens": 1_000,
+                "cache_read_tokens": 0
+            }
+        }),
+    );
+    assert_eq!(status, 200, "finish rev2: {rev2_done}");
+    assert_eq!(rev2_done["workflow_run"]["status"], "completed");
+
+    // Verify final workflow run rollup and issue state over HTTP.
+    let (status, detail) = server.get(
+        &format!("/workflow-runs/{wf_run_id}"),
+        Some(&server.admin_token),
+    );
+    assert_eq!(status, 200, "get workflow run: {detail}");
+    assert_eq!(detail["workflow_run"]["status"], "completed");
+    assert_eq!(detail["workflow_run"]["loop_count"], 1);
+    let total_cost = detail["workflow_run"]["total_cost_usd"]
+        .as_f64()
+        .expect("total_cost_usd");
+    assert!(total_cost > 0.0, "expected positive cost, got {total_cost}");
+    let total_input_tokens = detail["workflow_run"]["total_input_tokens"]
+        .as_i64()
+        .expect("total_input_tokens");
+    assert!(
+        total_input_tokens > 0,
+        "expected positive input tokens, got {total_input_tokens}"
+    );
+    assert_eq!(
+        detail["steps_runs"].as_array().expect("steps_runs").len(),
+        4
+    );
+
+    let (status, issue) = server.get(&format!("/issues/{issue_id}"), Some(&server.admin_token));
+    assert_eq!(status, 200, "get issue: {issue}");
+    assert_eq!(issue["state"], "done");
+}
+
+#[test]
+fn mcp_and_plan_lifecycle_work_over_live_http() {
+    let server = TestServer::start();
+
+    // initialize
+    let init = server.mcp(
+        &server.builder_token,
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "integration-test", "version": "0.1.0" }
+        }),
+    );
+    assert_eq!(init["serverInfo"]["name"], "infinite-monkeys");
+    assert!(init["capabilities"]["tools"].is_object());
+    assert!(init["capabilities"]["resources"].is_object());
+
+    // create_plan with two dependent steps
+    let created = server.mcp(
+        &server.admin_token,
+        2,
+        "tools/call",
+        json!({
+            "name": "create_plan",
+            "arguments": {
+                "name": "MCP Live Plan",
+                "summary": "Verify plan lifecycle through live MCP HTTP endpoint.",
+                "milestones": [{ "name": "Phase 1" }],
+                "issues": [
+                    {
+                        "ref": "step_a",
+                        "title": "Design API contract",
+                        "body": "- [ ] Write schema\n- [ ] Confirm status codes",
+                        "milestone": "Phase 1",
+                        "priority": 1
+                    },
+                    {
+                        "ref": "step_b",
+                        "title": "Implement endpoints",
+                        "body": "- [ ] Add routes",
+                        "milestone": "Phase 1",
+                        "priority": 2,
+                        "blocked_by": ["step_a"]
+                    }
+                ]
+            }
+        }),
+    );
+    assert_eq!(created["isError"], false, "create_plan: {created}");
+    let project_id = created["structuredContent"]["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+    let step_a_id = created["structuredContent"]["refs"]["step_a"]
+        .as_str()
+        .expect("step_a id")
+        .to_string();
+    let step_b_id = created["structuredContent"]["refs"]["step_b"]
+        .as_str()
+        .expect("step_b id")
+        .to_string();
+
+    // approve_plan
+    let approved = server.mcp(
+        &server.reviewer_token,
+        3,
+        "tools/call",
+        json!({
+            "name": "approve_plan",
+            "arguments": {
+                "project": project_id,
+                "approval_status": "approved",
+                "note": "Ready to execute"
+            }
+        }),
+    );
+    assert_eq!(approved["isError"], false, "approve_plan: {approved}");
+    assert_eq!(approved["structuredContent"]["approval_status"], "approved");
+
+    // next_step claims step_a
+    let next = server.mcp(
+        &server.builder_token,
+        4,
+        "tools/call",
+        json!({
+            "name": "next_step",
+            "arguments": {
+                "project": project_id,
+                "lease_seconds": 300
+            }
+        }),
+    );
+    assert_eq!(next["isError"], false, "next_step: {next}");
+    assert_eq!(next["structuredContent"]["issue"]["id"], step_a_id);
+    assert_eq!(next["structuredContent"]["issue"]["state"], "in_progress");
+
+    // complete_step ticks criteria, closes step_a, and reports step_b as newly_ready
+    let completed = server.mcp(
+        &server.builder_token,
+        5,
+        "tools/call",
+        json!({
+            "name": "complete_step",
+            "arguments": {
+                "issue": step_a_id,
+                "check_all": true,
+                "verification": "Schema reviewed and status codes confirmed"
+            }
+        }),
+    );
+    assert_eq!(completed["isError"], false, "complete_step: {completed}");
+    assert_eq!(completed["structuredContent"]["issue"]["state"], "done");
+    let newly_ready = completed["structuredContent"]["newly_ready"]
+        .as_array()
+        .expect("newly_ready array");
+    assert_eq!(newly_ready.len(), 1);
+    assert_eq!(newly_ready[0]["id"], step_b_id);
+
+    // resources/read returns rendered Markdown for monkeys://plan/{id}
+    let resource = server.mcp(
+        &server.builder_token,
+        6,
+        "resources/read",
+        json!({ "uri": format!("monkeys://plan/{project_id}") }),
+    );
+    let contents = resource["contents"].as_array().expect("resource contents");
+    assert_eq!(contents.len(), 1);
+    assert_eq!(contents[0]["mimeType"], "text/markdown");
+    let markdown = contents[0]["text"].as_str().expect("markdown text");
+    assert!(
+        markdown.contains("MCP Live Plan"),
+        "got markdown:\n{markdown}"
+    );
+    assert!(
+        markdown.contains("Design API contract"),
+        "got markdown:\n{markdown}"
+    );
+    assert!(
+        markdown.contains("Implement endpoints"),
+        "got markdown:\n{markdown}"
+    );
+    assert!(markdown.contains("Phase 1"), "got markdown:\n{markdown}");
+}

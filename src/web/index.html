@@ -1,0 +1,3272 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Infinite Monkeys</title>
+<style>
+/* Editorial Pressroom & Dispatch Control Room — Infinite Monkeys */
+:root,
+[data-theme="light"] {
+  color-scheme: light;
+  --bg-rail: #f0eee8;
+  --bg: #f6f5f0;
+  --bg-dag: #ebeae4;
+  --surface: #ffffff;
+  --surface-muted: #f1efe9;
+  --surface-hover: #e9e6de;
+  --surface-pill: #e4e2dc;
+  --surface-pill-active: #ffffff;
+  --text: #17171a;
+  --text-secondary: #484951;
+  --text-muted: #6c6e78;
+  --border: rgba(23, 23, 26, 0.09);
+  --border-strong: rgba(23, 23, 26, 0.18);
+
+  --accent: #17171a;
+  --accent-fg: #ffffff;
+  --accent-soft: #eae7df;
+  --brand: #c53328;
+  --brand-soft: rgba(197, 51, 40, 0.10);
+  --brand-border: rgba(197, 51, 40, 0.28);
+
+  --ok-text: #157539;
+  --ok-bg: #ecf9f0;
+  --ok-border: rgba(21, 117, 57, 0.24);
+  --info-text: #1c50b8;
+  --info-bg: #eef4ff;
+  --info-border: rgba(28, 80, 184, 0.24);
+  --warn-text: #944808;
+  --warn-bg: #fef7ea;
+  --warn-border: rgba(180, 83, 9, 0.28);
+  --danger-text: #b8221e;
+  --danger-bg: #fdf1f0;
+  --danger-border: rgba(184, 34, 30, 0.26);
+  --purple-text: #5b32a8;
+  --purple-bg: #f4f1fc;
+  --purple-border: rgba(91, 50, 168, 0.24);
+
+  --running-border: #1c50b8;
+  --running-glow: rgba(28, 80, 184, 0.14);
+  --revising-border: #c46a0c;
+  --revising-bg: #fef7ea;
+  --revising-text: #944808;
+  --human-border: #c46a0c;
+  --human-bg: #fef7ea;
+
+  --edge-default: #979ba6;
+  --edge-active: #1c50b8;
+  --edge-handoff: #c46a0c;
+
+  --dag-card-ok-bg: #ecf9f0;
+  --dag-card-ok-border: #3b8c63;
+
+  --paper-dot: rgba(23, 23, 26, 0.11);
+  --shadow-xs: 0 1px 2px rgba(17, 19, 24, 0.04);
+  --shadow-sm: 0 1px 3px rgba(17, 19, 24, 0.06), 0 0 0 1px rgba(17, 19, 24, 0.04);
+  --shadow-md: 0 8px 24px rgba(17, 19, 24, 0.08), 0 2px 4px rgba(17, 19, 24, 0.04);
+  --shadow-lg: 0 20px 48px rgba(17, 19, 24, 0.16), 0 4px 12px rgba(17, 19, 24, 0.06);
+  --img-outline: oklch(0 0 0 / 0.1);
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Compatibility aliases */
+  --fg: var(--text);
+  --muted: var(--text-muted);
+  --line: var(--border-strong);
+  --card: var(--surface);
+  --ok: var(--ok-text);
+  --info: var(--info-text);
+  --warn: var(--warn-text);
+  --bad: var(--danger-text);
+  --bad-bg: var(--danger-bg);
+  --mono: var(--font-mono);
+  --shadow: var(--shadow-sm);
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-rail: #1c2029;
+  --bg: #1e2129;
+  --bg-dag: #171920;
+  --surface: #252934;
+  --surface-muted: #232732;
+  --surface-hover: #2d3240;
+  --surface-pill: #313644;
+  --surface-pill-active: #5e6370;
+  --text: #f1f3f7;
+  --text-secondary: #b4bac7;
+  --text-muted: #8a91a1;
+  --border: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.14);
+
+  --accent: #f1f3f7;
+  --accent-fg: #171920;
+  --accent-soft: #2a2f3c;
+  --brand: #e3564a;
+  --brand-soft: rgba(227, 86, 74, 0.14);
+  --brand-border: rgba(227, 86, 74, 0.34);
+
+  --ok-text: #22c55e;
+  --ok-bg: rgba(34, 197, 94, 0.12);
+  --ok-border: rgba(34, 197, 94, 0.38);
+  --dag-card-ok-bg: #202c28;
+  --dag-card-ok-border: #3d8e65;
+  --info-text: #3b82f6;
+  --info-bg: rgba(59, 130, 246, 0.15);
+  --info-border: rgba(59, 130, 246, 0.35);
+  --warn-text: #eab308;
+  --warn-bg: rgba(234, 179, 8, 0.13);
+  --warn-border: rgba(234, 179, 8, 0.32);
+  --danger-text: #f4716c;
+  --danger-bg: rgba(239, 68, 68, 0.14);
+  --danger-border: rgba(244, 113, 108, 0.30);
+  --purple-text: #c4b5fd;
+  --purple-bg: rgba(139, 92, 246, 0.14);
+  --purple-border: rgba(196, 181, 253, 0.30);
+
+  --running-border: #3b82f6;
+  --running-glow: rgba(59, 130, 246, 0.24);
+  --revising-border: #eab308;
+  --revising-bg: #2a2414;
+  --revising-text: #facc15;
+  --human-border: #eab308;
+  --human-bg: #262012;
+
+  --edge-default: #8a92a4;
+  --edge-active: #3b82f6;
+  --edge-handoff: #eab308;
+
+  --paper-dot: rgba(241, 243, 247, 0.085);
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.28);
+  --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.36), 0 0 0 1px rgba(255, 255, 255, 0.05);
+  --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.48), 0 2px 6px rgba(0, 0, 0, 0.3);
+  --shadow-lg: 0 24px 56px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.08);
+  --img-outline: oklch(1 0 0 / 0.1);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg-rail: #1c2029;
+    --bg: #1e2129;
+    --bg-dag: #171920;
+    --surface: #252934;
+    --surface-muted: #232732;
+    --surface-hover: #2d3240;
+    --surface-pill: #313644;
+    --surface-pill-active: #5e6370;
+    --text: #f1f3f7;
+    --text-secondary: #b4bac7;
+    --text-muted: #8a91a1;
+    --border: rgba(255, 255, 255, 0.08);
+    --border-strong: rgba(255, 255, 255, 0.14);
+    --accent: #f1f3f7;
+    --accent-fg: #171920;
+    --accent-soft: #2a2f3c;
+    --brand: #e3564a;
+    --brand-soft: rgba(227, 86, 74, 0.14);
+    --brand-border: rgba(227, 86, 74, 0.34);
+    --ok-text: #22c55e;
+    --ok-bg: rgba(34, 197, 94, 0.12);
+    --ok-border: rgba(34, 197, 94, 0.38);
+    --dag-card-ok-bg: #202c28;
+    --dag-card-ok-border: #3d8e65;
+    --info-text: #3b82f6;
+    --info-bg: rgba(59, 130, 246, 0.15);
+    --info-border: rgba(59, 130, 246, 0.35);
+    --warn-text: #eab308;
+    --warn-bg: rgba(234, 179, 8, 0.13);
+    --warn-border: rgba(234, 179, 8, 0.32);
+    --danger-text: #f4716c;
+    --danger-bg: rgba(239, 68, 68, 0.14);
+    --danger-border: rgba(244, 113, 108, 0.30);
+    --purple-text: #c4b5fd;
+    --purple-bg: rgba(139, 92, 246, 0.14);
+    --purple-border: rgba(196, 181, 253, 0.30);
+    --running-border: #3b82f6;
+    --running-glow: rgba(59, 130, 246, 0.24);
+    --revising-border: #eab308;
+    --revising-bg: #2a2414;
+    --revising-text: #facc15;
+    --human-border: #eab308;
+    --human-bg: #262012;
+    --edge-default: #8a92a4;
+    --edge-active: #3b82f6;
+    --edge-handoff: #eab308;
+    --paper-dot: rgba(241, 243, 247, 0.085);
+    --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.28);
+    --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.36), 0 0 0 1px rgba(255, 255, 255, 0.05);
+    --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.48), 0 2px 6px rgba(0, 0, 0, 0.3);
+    --shadow-lg: 0 24px 56px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.08);
+    --img-outline: oklch(1 0 0 / 0.1);
+  }
+}
+
+*,
+*::before,
+*::after { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body {
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+  background: var(--bg);
+  color: var(--text);
+  min-height: 100vh;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+:focus-visible { outline: 2px solid var(--running-border); outline-offset: 2px; }
+
+/* Header & control room chrome */
+header {
+  display: flex;
+  gap: 16px;
+  align-items: center;
+  min-height: 54px;
+  padding: 8px 18px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  flex-wrap: wrap;
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  box-shadow: var(--shadow-xs);
+}
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: none;
+}
+.brand-mark {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  background: var(--brand);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  box-shadow: 0 1px 2px rgba(197, 51, 40, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  outline: 1px solid var(--img-outline);
+  outline-offset: -1px;
+}
+.brand-copy { display: flex; flex-direction: column; min-width: 0; }
+header h1 {
+  font-size: 14px;
+  font-weight: 600;
+  margin: 0;
+  letter-spacing: -0.015em;
+  line-height: 1.2;
+  white-space: nowrap;
+  color: var(--text);
+}
+.brand-sub {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
+  line-height: 1.2;
+  letter-spacing: 0.01em;
+}
+.tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  background: var(--surface-pill);
+  padding: 3px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+}
+.tab {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  padding: 5px 12px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 140ms var(--ease-out), color 140ms var(--ease-out), border-color 140ms var(--ease-out), box-shadow 140ms var(--ease-out), transform 120ms var(--ease-out);
+}
+.tab:hover { color: var(--text); }
+.tab:active { transform: scale(0.97); }
+.tab.active {
+  background: var(--surface-pill-active);
+  color: var(--text);
+  border-color: var(--border);
+  box-shadow: var(--shadow-xs);
+  font-weight: 600;
+}
+.header-right { margin-left: auto; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.theme-toggle {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: 7px;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  flex: none;
+}
+.theme-toggle:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+#tokenbox { position: relative; }
+#tokenbox > summary {
+  list-style: none;
+  display: inline-flex;
+  align-items: center;
+  padding: 5px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface-muted);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 140ms var(--ease-out), color 140ms var(--ease-out), border-color 140ms var(--ease-out);
+}
+#tokenbox > summary::-webkit-details-marker { display: none; }
+#tokenbox > summary:hover { color: var(--text); background: var(--surface-hover); border-color: var(--border-strong); }
+#tokenbox[open] > .token-popover {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 60;
+  padding: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  box-shadow: var(--shadow-md);
+  white-space: nowrap;
+}
+
+/* Controls */
+input, textarea, select, button, a.button {
+  font-family: inherit;
+  font-variant-numeric: tabular-nums;
+  color: inherit;
+}
+input, textarea, select {
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  padding: 6px 9px;
+  min-width: 0;
+  color: var(--text);
+  font-size: 13px;
+  transition: border-color 140ms var(--ease-out), box-shadow 140ms var(--ease-out), background-color 140ms var(--ease-out);
+}
+input::placeholder, textarea::placeholder { color: var(--text-muted); }
+input:focus, textarea:focus, select:focus {
+  outline: none;
+  border-color: var(--running-border);
+  box-shadow: 0 0 0 3px var(--running-glow);
+}
+textarea { width: 100%; min-height: 70px; resize: vertical; }
+input[type="checkbox"], input[type="radio"] { width: auto; min-width: 0; accent-color: var(--accent); cursor: pointer; }
+button, a.button {
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  padding: 5px 11px;
+  cursor: pointer;
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text);
+  box-shadow: var(--shadow-xs);
+  transition: border-color 140ms var(--ease-out), background-color 140ms var(--ease-out), color 140ms var(--ease-out), transform 120ms var(--ease-out), box-shadow 140ms var(--ease-out);
+}
+button:hover:not(:disabled), a.button:hover {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+}
+button:active:not(:disabled), a.button:active { transform: scale(0.97); }
+button.primary, a.primary {
+  background: var(--accent);
+  color: var(--accent-fg);
+  border-color: transparent;
+  font-weight: 600;
+  box-shadow: var(--shadow-xs);
+}
+button.primary:hover:not(:disabled), a.primary:hover {
+  background: var(--accent);
+  filter: brightness(1.08);
+  opacity: 0.92;
+}
+button.danger {
+  color: var(--danger-text);
+  border-color: var(--danger-border);
+  background: var(--surface);
+}
+button.danger:hover:not(:disabled) {
+  background: var(--danger-bg);
+  border-color: var(--danger-text);
+}
+button.ok {
+  color: var(--ok-text);
+  border-color: var(--ok-border);
+  background: var(--surface);
+}
+button.ok:hover:not(:disabled) {
+  background: var(--ok-bg);
+  border-color: var(--ok-text);
+}
+button.ghost {
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-muted);
+  box-shadow: none;
+  padding: 4px 7px;
+}
+button.ghost:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--surface-hover);
+  border-color: transparent;
+}
+button.small { padding: 3.5px 9px; font-size: 12px; border-radius: 6px; }
+button:disabled { opacity: 0.45; cursor: default; box-shadow: none; }
+
+/* Typography & utilities */
+h2 {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+  margin: 0 0 8px;
+}
+h3 { font-size: 14px; font-weight: 600; margin: 0; color: var(--text); letter-spacing: -0.01em; }
+.meta { color: var(--text-muted); font-size: 12px; }
+.mono { font-family: var(--font-mono); font-size: 11.5px; letter-spacing: -0.01em; }
+.num { font-variant-numeric: tabular-nums; }
+.error {
+  color: var(--danger-text);
+  background: var(--danger-bg);
+  border: 1px solid var(--danger-border);
+  border-radius: 8px;
+  padding: 8px 12px;
+  margin: 8px 0;
+  font-size: 13px;
+  font-weight: 500;
+}
+.notice {
+  color: var(--ok-text);
+  background: var(--ok-bg);
+  border: 1px solid var(--ok-border);
+  border-radius: 8px;
+  padding: 8px 12px;
+  margin: 8px 0;
+  font-size: 13px;
+  font-weight: 500;
+}
+.row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.between { display: flex; gap: 8px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+.stack { display: flex; flex-direction: column; gap: 8px; }
+.spacer { flex: 1; }
+.body { white-space: pre-wrap; margin: 12px 0; word-break: break-word; color: var(--text-secondary); }
+.field { display: flex; flex-direction: column; gap: 4px; font-size: 11.5px; font-weight: 500; color: var(--text-secondary); }
+.field > input, .field > select, .field > textarea { font-size: 13px; font-weight: 400; color: var(--text); }
+.grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+[hidden] { display: none !important; }
+
+/* Banners */
+#banner { padding: 0 18px; }
+#banner > * { margin-top: 12px; margin-bottom: 0; }
+
+/* Semantic status pills */
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background: var(--surface-muted);
+  color: var(--text-secondary);
+  white-space: nowrap;
+  line-height: 1.35;
+}
+.pill.approved, .pill.done, .pill.completed, .pill.ok {
+  color: var(--ok-text);
+  background: var(--ok-bg);
+  border-color: var(--ok-border);
+}
+.pill.in_progress, .pill.running, .pill.cron, .pill.info {
+  color: var(--info-text);
+  background: var(--info-bg);
+  border-color: var(--info-border);
+}
+.pill.in_review, .pill.accent {
+  color: var(--purple-text);
+  background: var(--purple-bg);
+  border-color: var(--purple-border);
+}
+.pill.changes_requested, .pill.paused_max_loops, .pill.paused_budget, .pill.warn {
+  color: var(--warn-text);
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+}
+.pill.blocked, .pill.failed, .pill.bad {
+  color: var(--danger-text);
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+}
+.pill.draft, .pill.backlog, .pill.todo, .pill.queued {
+  color: var(--text-secondary);
+  background: var(--surface-muted);
+  border-color: var(--border-strong);
+}
+.pill.canceled {
+  color: var(--text-muted);
+  background: var(--surface-muted);
+  border-color: var(--border);
+}
+
+/* Progress bar */
+.progress {
+  height: 5px;
+  border-radius: 999px;
+  background: var(--surface-pill);
+  overflow: hidden;
+  border: 0;
+}
+.progress-fill {
+  height: 100%;
+  background: var(--ok-text);
+  border-radius: 999px;
+  transition: width 220ms var(--ease-out);
+}
+
+/* Cards & panels */
+.panel {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 15px;
+  box-shadow: var(--shadow-sm);
+}
+.card {
+  display: block;
+  width: 100%;
+  text-align: left;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 10px 12px;
+  margin-bottom: 8px;
+  cursor: pointer;
+  box-shadow: var(--shadow-xs);
+  transition: border-color 140ms var(--ease-out), background-color 140ms var(--ease-out), box-shadow 140ms var(--ease-out), transform 120ms var(--ease-out);
+}
+.card:hover {
+  border-color: var(--border-strong);
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+}
+.card:active { transform: scale(0.99); }
+.card.selected {
+  border-color: var(--running-border);
+  background: var(--info-bg);
+  box-shadow: 0 0 0 1px var(--running-border), var(--shadow-xs);
+}
+.plans-rail .card {
+  background: var(--surface);
+  border-color: var(--border);
+}
+.plans-rail .card:hover {
+  background: var(--surface);
+  border-color: var(--border-strong);
+}
+.plans-rail .card.selected {
+  background: var(--surface);
+  border-color: var(--brand-border);
+  box-shadow: inset 3px 0 0 var(--brand), var(--shadow-xs);
+}
+.card .title { font-weight: 600; color: var(--text); margin-bottom: 3px; word-break: break-word; }
+
+/* Layouts */
+.view { padding: 18px; }
+.plans-layout {
+  display: grid;
+  grid-template-columns: 264px minmax(300px, 1.15fr) minmax(320px, 1fr);
+  gap: 0;
+  padding: 0;
+  min-height: calc(100vh - 54px);
+  align-items: stretch;
+}
+.plans-rail {
+  background: var(--bg-rail);
+  border-right: 1px solid var(--border);
+  padding: 16px 12px 24px;
+}
+.plans-main-col { padding: 18px 20px 32px; min-width: 0; }
+.plans-detail-col { padding: 18px 20px 32px 0; min-width: 0; }
+.detail-sticky { position: sticky; top: 70px; max-height: calc(100vh - 88px); overflow-y: auto; }
+.schedules-layout { display: grid; grid-template-columns: minmax(340px, 1.3fr) minmax(300px, 1fr); gap: 18px; align-items: start; }
+.workflows-layout { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(310px, 0.9fr); gap: 18px; align-items: start; }
+
+/* Project & milestone styling */
+.stat-strip { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.stat-chip {
+  padding: 4px 9px;
+  border-radius: 7px;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-variant-numeric: tabular-nums;
+}
+.stat-chip strong { font-weight: 650; color: var(--text); font-family: var(--font-mono); font-size: 11.5px; }
+.milestone-block { margin-top: 18px; }
+.milestone-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 2px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 9px;
+}
+.milestone-head h3 { font-size: 13px; }
+details.fold > summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  user-select: none;
+  padding: 4px 0;
+}
+details.fold > summary:hover { color: var(--text); }
+.spec-box {
+  margin-top: 8px;
+  padding: 10px 12px;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  white-space: pre-wrap;
+  font-size: 13px;
+  color: var(--text-secondary);
+  max-height: 280px;
+  overflow-y: auto;
+}
+.filter-pills { display: flex; gap: 5px; flex-wrap: wrap; margin-bottom: 12px; }
+.filter-pill {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-secondary);
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  box-shadow: var(--shadow-xs);
+}
+.filter-pill:hover { color: var(--text); border-color: var(--border-strong); background: var(--surface-hover); }
+.filter-pill.active {
+  background: var(--accent);
+  color: var(--accent-fg);
+  border-color: transparent;
+  font-weight: 600;
+}
+
+/* Issue detail */
+.checklist { display: flex; flex-direction: column; gap: 5px; margin-top: 7px; }
+.check-item {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  padding: 6px 9px;
+  border-radius: 7px;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--text);
+  transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out);
+}
+.check-item:hover { background: var(--surface-hover); border-color: var(--border-strong); }
+.check-item.ticked span { text-decoration: line-through; color: var(--text-muted); }
+.attachment-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 7px;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+}
+.attachment-item a { color: var(--info-text); text-decoration: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attachment-item a:hover { text-decoration: underline; }
+.comment { border-top: 1px solid var(--border); padding: 9px 0; }
+.comment-body { white-space: pre-wrap; word-break: break-word; margin-top: 3px; color: var(--text); }
+.section-divider { border-top: 1px solid var(--border); margin-top: 14px; padding-top: 12px; }
+
+/* Toggle switch */
+.switch { position: relative; display: inline-flex; align-items: center; gap: 6px; cursor: pointer; font-size: 12px; color: var(--text-secondary); user-select: none; }
+.switch input { position: absolute; opacity: 0; width: 0; height: 0; }
+.switch-track {
+  width: 30px;
+  height: 17px;
+  border-radius: 999px;
+  background: var(--surface-pill);
+  border: 1px solid var(--border-strong);
+  position: relative;
+  transition: background-color 150ms var(--ease-out), border-color 150ms var(--ease-out);
+  flex-shrink: 0;
+}
+.switch-track::after {
+  content: "";
+  position: absolute;
+  top: 1.5px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--surface);
+  transition: transform 150ms var(--ease-out);
+  box-shadow: var(--shadow-xs);
+}
+.switch input:checked + .switch-track { background: var(--ok-text); border-color: var(--ok-text); }
+.switch input:checked + .switch-track::after { transform: translateX(12px); background: #ffffff; }
+
+/* Runs list */
+.run-item {
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 10px 12px;
+  background: var(--surface);
+  margin-bottom: 8px;
+  box-shadow: var(--shadow-xs);
+}
+.run-item.clickable {
+  cursor: pointer;
+  transition: border-color 140ms var(--ease-out), background-color 140ms var(--ease-out), box-shadow 140ms var(--ease-out);
+}
+.run-item.clickable:hover { border-color: var(--border-strong); box-shadow: var(--shadow-sm); }
+.run-item.selected {
+  border-color: var(--running-border);
+  background: var(--info-bg);
+  box-shadow: 0 0 0 1px var(--running-border), var(--shadow-xs);
+}
+
+/* Workflow DAG Canvas */
+.wf-toolbar { margin-bottom: 14px; }
+.canvas-shell {
+  position: relative;
+  background-color: var(--bg-dag);
+  background-image: radial-gradient(var(--paper-dot) 1.25px, transparent 1.25px);
+  background-size: 18px 18px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  overflow: auto;
+  min-height: 420px;
+  height: 440px;
+  box-shadow: inset 0 1px 3px rgba(17, 19, 24, 0.05);
+}
+.canvas-inner { position: relative; min-width: 820px; min-height: 390px; }
+.canvas-edges { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; }
+.edge-path { fill: none; stroke-width: 2; stroke-linecap: round; stroke: var(--edge-default); }
+.edge-path.default { stroke: var(--edge-default); }
+.edge-path.active, .edge-path.approved, .edge-path.done { stroke: var(--edge-active); stroke-width: 2.25; }
+.edge-path.changes_requested, .edge-path.handoff { stroke: var(--edge-handoff); stroke-dasharray: 6 4; stroke-width: 2; }
+.edge-path.failed { stroke: var(--danger-text); stroke-dasharray: 4 3; stroke-width: 2; }
+.edge-label-bg { fill: var(--surface); stroke: var(--border-strong); stroke-width: 1; }
+.edge-label-text {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  fill: var(--text-secondary);
+  font-weight: 600;
+  text-anchor: middle;
+  dominant-baseline: central;
+}
+
+.wf-node {
+  position: absolute;
+  width: 204px;
+  padding: 11px 12px;
+  background: var(--surface);
+  border: 1.5px solid var(--border-strong);
+  border-radius: 10px;
+  box-shadow: var(--shadow-sm);
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+  transition: border-color 140ms var(--ease-out), box-shadow 140ms var(--ease-out), background-color 140ms var(--ease-out);
+}
+.wf-node:hover { border-color: var(--running-border); box-shadow: var(--shadow-md); }
+.wf-node.dragging { cursor: grabbing; z-index: 20; box-shadow: var(--shadow-lg); opacity: 0.96; }
+.wf-node.selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft), var(--shadow-md);
+}
+.wf-node.completed-run-step {
+  background: var(--dag-card-ok-bg);
+  border-color: var(--dag-card-ok-border);
+}
+.wf-node.revising-run-step {
+  background: var(--revising-bg);
+  border-color: var(--revising-border);
+}
+.wf-node.active-run-step {
+  border-color: var(--running-border);
+  box-shadow: 0 0 0 4px var(--running-glow), var(--shadow-md);
+}
+.wf-node-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 4px; }
+.wf-node-title { font-weight: 650; font-size: 13.5px; color: var(--text); margin-bottom: 3px; word-break: break-word; letter-spacing: -0.01em; }
+.wf-node-metrics {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border-strong);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+}
+.wf-terminal {
+  position: absolute;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--dag-card-ok-bg);
+  color: var(--ok-text);
+  border: 1px solid var(--dag-card-ok-border);
+  font-size: 11px;
+  font-weight: 600;
+  pointer-events: none;
+  box-shadow: var(--shadow-xs);
+}
+
+.edge-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 7px;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+}
+
+/* Auth empty state */
+.signed-out-card { max-width: 480px; margin: 48px auto; text-align: center; padding: 28px 24px; }
+
+@media (max-width: 1120px) {
+  .plans-layout { grid-template-columns: 240px minmax(0, 1fr); }
+  .plans-detail-col { grid-column: 1 / -1; padding: 0 20px 28px; }
+  .detail-sticky { position: static; max-height: none; }
+  .workflows-layout { grid-template-columns: 1fr; }
+}
+@media (max-width: 760px) {
+  .plans-layout, .schedules-layout, .grid-2, .grid-3 { grid-template-columns: 1fr; }
+  .plans-rail { border-right: 0; border-bottom: 1px solid var(--border); padding: 14px 12px; }
+  .plans-main-col, .plans-detail-col { padding: 14px 12px; }
+  header { padding: 8px 12px; gap: 10px; }
+  .view { padding: 12px; }
+  .plans-layout { padding: 0; }
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span id="brand-mark" class="brand-mark" aria-hidden="true"></span>
+    <div class="brand-copy">
+      <h1>Infinite Monkeys</h1>
+      <span class="brand-sub">Control Room</span>
+    </div>
+  </div>
+  <nav class="tabs" role="tablist" aria-label="Workspace views">
+    <button id="tab-plans" class="tab active" role="tab" aria-selected="true" type="button">Plans</button>
+    <button id="tab-schedules" class="tab" role="tab" aria-selected="false" type="button">Schedules</button>
+    <button id="tab-workflows" class="tab" role="tab" aria-selected="false" type="button">Workflows</button>
+  </nav>
+  <div class="header-right">
+    <button id="theme-toggle" class="theme-toggle" type="button" aria-label="Toggle color theme" title="Toggle light/dark theme"></button>
+    <span id="who" class="meta"></span>
+    <a id="login" class="button primary" href="/login" hidden>Sign in</a>
+    <button id="logout" type="button" hidden>Sign out</button>
+    <details id="tokenbox">
+      <summary>Use an agent's token</summary>
+      <div class="token-popover row">
+        <input id="token" type="password" placeholder="Agent token" size="26" autocomplete="off">
+        <button id="connect" class="primary" type="button">Connect</button>
+      </div>
+    </details>
+  </div>
+</header>
+
+<div id="banner"></div>
+
+<div id="auth-empty" class="view" hidden>
+  <div class="panel signed-out-card">
+    <h2 style="font-size:15px; text-transform:none; letter-spacing:0; color:var(--fg)">Sign in to Infinite Monkeys</h2>
+    <p class="meta">Sign in with your account, or expand “Use an agent's token” above, to browse Plans, Issues, Schedules, and Workflows.</p>
+  </div>
+</div>
+
+<!-- TAB 1: PLANS & ISSUES -->
+<main id="view-plans" class="view plans-layout" hidden>
+  <section class="plans-rail">
+    <h2>Plans</h2>
+    <div id="projects-list"></div>
+    <details id="new-plan-details" class="panel fold" style="margin-top:10px; padding:10px 12px">
+      <summary>+ New Plan</summary>
+      <form id="new-plan-form" class="stack" style="margin-top:8px">
+        <input id="plan-name" placeholder="Plan name" required>
+        <input id="plan-summary" placeholder="Short summary">
+        <textarea id="plan-spec" placeholder="Spec (optional Markdown)"></textarea>
+        <button class="primary" type="submit">Create Plan</button>
+      </form>
+    </details>
+  </section>
+
+  <section class="plans-main-col">
+    <div id="plans-main"></div>
+  </section>
+
+  <section class="plans-detail-col">
+    <div class="detail-sticky">
+      <h2>Issue</h2>
+      <div id="detail" class="panel"><p class="meta" style="margin:0">Select an Issue to inspect it.</p></div>
+    </div>
+  </section>
+</main>
+
+<!-- TAB 2: SCHEDULES -->
+<main id="view-schedules" class="view schedules-layout" hidden>
+  <section class="stack" style="gap:14px">
+    <div class="panel">
+      <div class="between" style="margin-bottom:10px">
+        <h2 style="margin:0">New Schedule</h2>
+      </div>
+      <form id="schedule-form" class="stack">
+        <div class="grid-2">
+          <label class="field">Name
+            <input id="sch-name" placeholder="Nightly triage" required>
+          </label>
+          <label class="field">Agent name
+            <input id="sch-agent" placeholder="builder" required>
+          </label>
+        </div>
+        <div class="grid-2">
+          <label class="field">Trigger kind
+            <select id="sch-kind">
+              <option value="cron">Cron schedule</option>
+              <option value="state_transition">State transition</option>
+            </select>
+          </label>
+          <label class="field">Project (optional)
+            <select id="sch-project"></select>
+          </label>
+        </div>
+        <div id="sch-cron-fields">
+          <label class="field">Cron expression (UTC: min hour dom mon dow)
+            <input id="sch-cron" class="mono" placeholder="0 */2 * * *">
+          </label>
+        </div>
+        <div id="sch-state-fields" class="grid-3" hidden>
+          <label class="field">From state
+            <select id="sch-from"></select>
+          </label>
+          <label class="field">To state
+            <select id="sch-to"></select>
+          </label>
+          <label class="field">Label filter
+            <input id="sch-label" placeholder="optional">
+          </label>
+        </div>
+        <label class="field">Prompt template
+          <textarea id="sch-prompt" placeholder="Instructions for the agent. Supports {{issue_id}}, {{title}}, {{body}}, {{state}}."></textarea>
+        </label>
+        <div class="row">
+          <input id="sch-webhook" placeholder="Webhook URL (optional)" style="flex:1">
+          <button class="primary" type="submit">Create Schedule</button>
+        </div>
+      </form>
+    </div>
+
+    <div>
+      <div class="between" style="margin-bottom:8px">
+        <h2 style="margin:0">Schedules</h2>
+        <button id="refresh-schedules" class="small" type="button">Refresh</button>
+      </div>
+      <div id="schedules-list"></div>
+    </div>
+  </section>
+
+  <section>
+    <div class="between" style="margin-bottom:8px">
+      <h2 style="margin:0">Recent Runs</h2>
+      <div class="row" style="gap:6px">
+        <select id="runs-status-filter" style="padding:3px 6px; font-size:12px">
+          <option value="">All statuses</option>
+          <option value="queued">queued</option>
+          <option value="running">running</option>
+          <option value="completed">completed</option>
+          <option value="failed">failed</option>
+          <option value="canceled">canceled</option>
+        </select>
+        <button id="refresh-runs" class="small" type="button">Refresh</button>
+      </div>
+    </div>
+    <div id="runs-list"></div>
+  </section>
+</main>
+
+<!-- TAB 3: WORKFLOWS -->
+<main id="view-workflows" class="view" hidden>
+  <div id="wf-toolbar" class="panel wf-toolbar"></div>
+  <div class="workflows-layout">
+    <section class="stack" style="gap:14px">
+      <div id="wf-settings" class="panel"></div>
+      <div class="panel" style="padding:12px">
+        <div class="between" style="margin-bottom:8px">
+          <div class="row" style="gap:8px">
+            <h2 style="margin:0">Workflow Graph</h2>
+            <span id="wf-dirty" class="pill warn" hidden>Unsaved changes</span>
+          </div>
+          <div class="row" style="gap:6px">
+            <button id="wf-add-step" class="small" type="button">+ Add Step</button>
+            <button id="wf-auto-layout" class="small" type="button">Auto-layout</button>
+          </div>
+        </div>
+        <div id="wf-canvas-shell" class="canvas-shell">
+          <div id="wf-canvas-inner" class="canvas-inner">
+            <svg id="wf-edges-svg" class="canvas-edges"></svg>
+            <div id="wf-nodes-layer"></div>
+          </div>
+        </div>
+      </div>
+      <div class="grid-2" style="align-items:start; gap:14px">
+        <div id="wf-step-editor" class="panel"></div>
+        <div id="wf-edges-editor" class="panel"></div>
+      </div>
+    </section>
+
+    <section class="stack" style="gap:12px">
+      <div class="between">
+        <h2 style="margin:0">Live Workflow Runs</h2>
+        <div class="row" style="gap:6px">
+          <label class="meta row" style="gap:4px; cursor:pointer">
+            <input id="wf-runs-all" type="checkbox"> All workflows
+          </label>
+          <button id="wf-refresh-runs" class="small" type="button">Refresh</button>
+        </div>
+      </div>
+      <div id="wf-runs-list"></div>
+      <div id="wf-run-inspector"></div>
+    </section>
+  </div>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const DEFAULT_LEASE = 900;
+const ISSUE_STATES = ["backlog", "todo", "in_progress", "in_review", "done", "canceled"];
+const OUTCOMES = ["done", "approved", "changes_requested", "failed"];
+const NODE_W = 204;
+const NODE_H = 96;
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+// Session auth uses the HttpOnly cookie; agent token auth is kept per tab only.
+let token = sessionStorage.getItem("imk-token") || "";
+let me = null;
+let activeTab = "plans";
+let pollTimer = null;
+let leaseTimer = null;
+let bannerTimer = null;
+
+// Plans & Issues state
+let projects = [];
+let projectStatuses = {};       // projectId -> PlanStatus
+let selectedProjectId = null;   // null = All Issues
+let selectedProjectDetail = null;
+let issues = [];
+let issueStateFilter = "all";
+let selectedIssueId = null;
+let issueComments = [];
+let issueAttachments = [];
+let showRequestChangesBox = false;
+
+// Schedules & Runs state
+let schedules = [];
+let runs = [];
+let confirmDeleteScheduleId = null;
+
+// Workflows state
+let workflows = [];
+let selectedWorkflowId = null;
+let wfDraft = null;             // editable clone { id, name, description, enabled, project_id, trigger_state, max_loops, budget_usd, steps, edges }
+let wfDirty = false;
+let wfSelectedStepKey = null;
+let wfConfirmDelete = false;
+let wfRuns = [];
+let wfSelectedRunId = null;
+let wfRunDetail = null;         // { workflow_run, steps_runs }
+let wfRunIssueComments = {};    // comment_id -> Comment
+let wfDragging = false;
+
+// Safe DOM builder: text is always attached as Text nodes, never parsed as HTML.
+function el(tag, attrs, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs || {})) {
+    if (value === undefined || value === null || value === false) continue;
+    if (key.startsWith("on") && typeof value === "function") node[key] = value;
+    else if (key === "class") node.className = value;
+    else if (key === "disabled" || key === "checked" || key === "selected" || key === "hidden" || key === "required" || key === "open") node[key] = Boolean(value);
+    else if (key === "value") node.value = value;
+    else if (key === "style" && typeof value === "string") node.style.cssText = value;
+    else if (key === "dataset" && typeof value === "object") Object.assign(node.dataset, value);
+    else node.setAttribute(key, value === true ? "" : String(value));
+  }
+  for (const child of children) {
+    if (child === null || child === undefined || child === false) continue;
+    node.append(child instanceof Node ? child : document.createTextNode(String(child)));
+  }
+  return node;
+}
+
+function svgEl(tag, attrs, ...children) {
+  const node = document.createElementNS(SVG_NS, tag);
+  for (const [key, value] of Object.entries(attrs || {})) {
+    if (value === undefined || value === null) continue;
+    node.setAttribute(key, String(value));
+  }
+  for (const child of children) {
+    if (child === null || child === undefined) continue;
+    node.append(child instanceof Node ? child : document.createTextNode(String(child)));
+  }
+  return node;
+}
+
+function safeHref(raw) {
+  const value = String(raw || "").trim();
+  if (!value) return null;
+  if (value.startsWith("/") && !value.startsWith("//")) return value;
+  try {
+    const parsed = new URL(value, window.location.href);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:" || parsed.protocol === "mailto:") {
+      return parsed.href;
+    }
+  } catch (_) {
+    return null;
+  }
+  return null;
+}
+
+async function api(method, path, body) {
+  const headers = { "Content-Type": "application/json" };
+  // Send Authorization only when a token exists so cookie sessions aren't rejected first.
+  if (token) headers.Authorization = "Bearer " + token;
+  const response = await fetch(path, {
+    method,
+    credentials: "same-origin",
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (response.status === 204) return null;
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || response.status + " " + response.statusText);
+  return data;
+}
+
+function now() { return Math.floor(Date.now() / 1000); }
+
+function fmtTime(epoch) {
+  if (!epoch) return "—";
+  return new Date(epoch * 1000).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+
+function fmtUsd(amount) {
+  const num = Number(amount || 0);
+  if (!Number.isFinite(num) || num === 0) return "$0.00";
+  if (num < 0.01) return "$" + num.toFixed(4);
+  if (num < 1) return "$" + num.toFixed(3);
+  return "$" + num.toFixed(2);
+}
+
+function fmtTokens(count) {
+  const num = Math.max(0, Number(count || 0));
+  if (num >= 1_000_000) return (num / 1_000_000).toFixed(2) + "M";
+  if (num >= 1_000) return (num / 1_000).toFixed(1) + "k";
+  return String(num);
+}
+
+function leaseText(claimedBy, leaseUntil) {
+  if (!claimedBy) return "unclaimed";
+  const remaining = (leaseUntil || 0) - now();
+  if (!leaseUntil || remaining <= 0) return "claimed by " + claimedBy + " · lease expired";
+  if (remaining < 120) {
+    const mins = Math.floor(remaining / 60);
+    const secs = String(remaining % 60).padStart(2, "0");
+    return "claimed by " + claimedBy + " · " + mins + ":" + secs + " left";
+  }
+  const minutes = Math.ceil(remaining / 60);
+  return "claimed by " + claimedBy + " · " + minutes + " min left";
+}
+
+function updateLeaseCountdowns() {
+  document.querySelectorAll("[data-lease-by]").forEach((node) => {
+    const by = node.dataset.leaseBy || "";
+    const until = Number(node.dataset.leaseUntil || 0);
+    node.textContent = leaseText(by, until);
+  });
+}
+
+function leaseSpan(issue) {
+  return el("span", {
+    class: "meta num",
+    dataset: { leaseBy: issue.claimed_by || "", leaseUntil: String(issue.lease_until || 0) },
+  }, leaseText(issue.claimed_by, issue.lease_until));
+}
+
+// Mirrors crates/work/src/checklist.rs parsing rules.
+function parseCheckboxes(body) {
+  if (!body) return [];
+  const lines = body.split(/\r?\n/);
+  const boxes = [];
+  for (const line of lines) {
+    const trimmed = line.replace(/^[ \t]+/, "");
+    const rest = trimmed.startsWith("- ") ? trimmed.slice(2)
+      : trimmed.startsWith("* ") ? trimmed.slice(2)
+      : null;
+    if (!rest || rest[0] !== "[") continue;
+    const mark = rest[1];
+    if (rest[2] !== "]") continue;
+    if (mark !== " " && mark !== "x" && mark !== "X") continue;
+    const after = rest.slice(3);
+    if (after.length > 0 && after[0] !== " " && after[0] !== "\t") continue;
+    boxes.push({ index: boxes.length + 1, ticked: mark === "x" || mark === "X", text: after.trim() });
+  }
+  return boxes;
+}
+
+function criteriaCounts(body) {
+  const boxes = parseCheckboxes(body);
+  return { done: boxes.filter((b) => b.ticked).length, total: boxes.length, boxes };
+}
+
+function labelForState(state) {
+  return String(state || "todo").replace(/_/g, " ");
+}
+
+function pill(text, cls) {
+  return el("span", { class: "pill " + (cls || text) }, String(text).replace(/_/g, " "));
+}
+
+function showBanner(message, kind) {
+  clearTimeout(bannerTimer);
+  const box = $("banner");
+  if (!message) { box.replaceChildren(); return; }
+  box.replaceChildren(el("p", { class: kind === "ok" ? "notice" : "error" }, message));
+  if (kind === "ok") bannerTimer = setTimeout(() => box.replaceChildren(), 3500);
+}
+
+function makeSelect(attrs, options, selectedValue) {
+  const select = el("select", attrs, ...options.map((opt) =>
+    el("option", { value: opt.value, selected: String(opt.value) === String(selectedValue ?? "") }, opt.label)
+  ));
+  select.value = selectedValue ?? "";
+  return select;
+}
+
+function projectName(id) {
+  if (!id) return null;
+  const found = projects.find((p) => p.id === id);
+  return found ? found.name : id;
+}
+
+function stateOptions(includeEmpty, emptyLabel) {
+  const list = includeEmpty ? [{ value: "", label: emptyLabel || "Any" }] : [];
+  for (const st of ISSUE_STATES) list.push({ value: st, label: labelForState(st) });
+  return list;
+}
+
+// Theme management (light / dark pressroom palettes)
+function currentTheme() {
+  const saved = localStorage.getItem("imk-theme");
+  if (saved === "light" || saved === "dark") return saved;
+  return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+}
+
+function renderBrandMark() {
+  const mark = $("brand-mark");
+  if (!mark) return;
+  mark.replaceChildren(
+    svgEl("svg", { width: "16", height: "16", viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", "stroke-width": "2.2", "stroke-linecap": "round", "stroke-linejoin": "round" },
+      svgEl("path", { d: "M4 17l4-4-4-4" }),
+      svgEl("path", { d: "M12 17h8" }),
+      svgEl("circle", { cx: "16", cy: "8", r: "2.2", fill: "currentColor", stroke: "none" }),
+    ),
+  );
+}
+
+function applyTheme(theme) {
+  document.documentElement.dataset.theme = theme;
+  const btn = $("theme-toggle");
+  if (!btn) return;
+  const nextLabel = theme === "dark" ? "Switch to light theme" : "Switch to dark theme";
+  btn.setAttribute("aria-label", nextLabel);
+  btn.title = nextLabel;
+  if (theme === "dark") {
+    btn.replaceChildren(
+      svgEl("svg", { width: "15", height: "15", viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", "stroke-width": "2", "stroke-linecap": "round", "stroke-linejoin": "round" },
+        svgEl("circle", { cx: "12", cy: "12", r: "4" }),
+        svgEl("path", { d: "M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" }),
+      ),
+    );
+  } else {
+    btn.replaceChildren(
+      svgEl("svg", { width: "15", height: "15", viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", "stroke-width": "2", "stroke-linecap": "round", "stroke-linejoin": "round" },
+        svgEl("path", { d: "M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" }),
+      ),
+    );
+  }
+}
+
+function toggleTheme() {
+  const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+  localStorage.setItem("imk-theme", next);
+  applyTheme(next);
+}
+
+// ---------------------------------------------------------------------------
+// Authentication
+// ---------------------------------------------------------------------------
+
+async function identify() {
+  try {
+    me = await api("GET", "/me");
+  } catch (_) {
+    me = null;
+  }
+  showWho();
+  return me;
+}
+
+function showWho() {
+  const signedIn = me !== null;
+  $("who").textContent = signedIn ? (me.via === "session" ? "Signed in as " : "Acting as ") + me.agent : "Not signed in";
+  $("login").hidden = signedIn && me.via === "session";
+  $("logout").hidden = !(signedIn && me.via === "session");
+  $("tokenbox").hidden = signedIn && me.via === "session";
+  $("auth-empty").hidden = signedIn;
+  updateVisibleTab();
+}
+
+function updateVisibleTab() {
+  const signedIn = me !== null;
+  $("view-plans").hidden = !signedIn || activeTab !== "plans";
+  $("view-schedules").hidden = !signedIn || activeTab !== "schedules";
+  $("view-workflows").hidden = !signedIn || activeTab !== "workflows";
+  for (const name of ["plans", "schedules", "workflows"]) {
+    const btn = $("tab-" + name);
+    btn.classList.toggle("active", activeTab === name);
+    btn.setAttribute("aria-selected", activeTab === name ? "true" : "false");
+  }
+}
+
+async function connect() {
+  token = $("token").value.trim();
+  if (!token) return;
+  sessionStorage.setItem("imk-token", token);
+  $("token").value = "";
+  if (!(await identify())) {
+    token = "";
+    sessionStorage.removeItem("imk-token");
+    showBanner("That token is not one the server accepts.", "error");
+    return;
+  }
+  showBanner("", "ok");
+  await start();
+}
+
+async function switchTab(name) {
+  activeTab = name;
+  updateVisibleTab();
+  if (me === null) return;
+  try {
+    if (name === "plans") await refreshPlans();
+    else if (name === "schedules") await refreshSchedules();
+    else if (name === "workflows") await refreshWorkflows();
+  } catch (error) {
+    showBanner(error.message, "error");
+  }
+}
+
+async function start() {
+  try {
+    await refreshPlans();
+  } catch (error) {
+    showBanner(error.message, "error");
+  }
+  clearInterval(pollTimer);
+  pollTimer = setInterval(async () => {
+    if (me === null || wfDragging) return;
+    try {
+      if (activeTab === "plans") await refreshPlans();
+      else if (activeTab === "schedules") await refreshSchedules();
+      else if (activeTab === "workflows") {
+        // Keep unsaved graph edits intact while refreshing live run status.
+        await refreshWorkflowRunsOnly();
+      }
+    } catch (_) {}
+  }, 15000);
+  clearInterval(leaseTimer);
+  leaseTimer = setInterval(updateLeaseCountdowns, 1000);
+}
+
+// ---------------------------------------------------------------------------
+// Tab 1: Plans & Issues
+// ---------------------------------------------------------------------------
+
+async function refreshPlans() {
+  const [loadedProjects, loadedIssues] = await Promise.all([
+    api("GET", "/projects"),
+    api("GET", "/issues"),
+  ]);
+  projects = Array.isArray(loadedProjects) ? loadedProjects : [];
+  issues = Array.isArray(loadedIssues) ? loadedIssues : [];
+
+  if (selectedProjectId && !projects.some((p) => p.id === selectedProjectId)) {
+    selectedProjectId = null;
+    selectedProjectDetail = null;
+  }
+
+  if (selectedProjectId) {
+    const [detailRes, statusRes] = await Promise.allSettled([
+      api("GET", "/projects/" + encodeURIComponent(selectedProjectId)),
+      api("GET", "/projects/" + encodeURIComponent(selectedProjectId) + "/status"),
+    ]);
+    selectedProjectDetail = detailRes.status === "fulfilled" ? detailRes.value : null;
+    if (statusRes.status === "fulfilled") projectStatuses[selectedProjectId] = statusRes.value;
+  } else {
+    selectedProjectDetail = null;
+  }
+
+  syncScheduleProjectOptions();
+  renderProjectsSidebar();
+  renderPlansMain();
+
+  if (selectedIssueId) {
+    const current = findIssue(selectedIssueId);
+    if (current) await loadAndRenderIssueDetail(current);
+    else {
+      selectedIssueId = null;
+      renderIssueEmpty();
+    }
+  } else {
+    renderIssueEmpty();
+  }
+}
+
+function findIssue(id) {
+  const fromProject = selectedProjectDetail && Array.isArray(selectedProjectDetail.issues)
+    ? selectedProjectDetail.issues.find((i) => i.id === id)
+    : null;
+  return fromProject || issues.find((i) => i.id === id) || null;
+}
+
+function renderProjectsSidebar() {
+  const allCard = el("button", {
+    class: "card" + (selectedProjectId === null ? " selected" : ""),
+    type: "button",
+    onclick: () => selectProject(null),
+  },
+    el("div", { class: "between" },
+      el("span", { class: "title", style: "margin:0" }, "All Issues"),
+      el("span", { class: "pill num" }, String(issues.length)),
+    ),
+    el("div", { class: "meta" }, "Every Issue across all Plans"),
+  );
+
+  const cards = projects.map((project) => {
+    const counts = project.counts || (projectStatuses[project.id] && projectStatuses[project.id].counts);
+    const done = counts ? counts.done : 0;
+    const total = counts ? counts.total : 0;
+    const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+    return el("button", {
+      class: "card" + (selectedProjectId === project.id ? " selected" : ""),
+      type: "button",
+      onclick: () => selectProject(project.id),
+    },
+      el("div", { class: "between", style: "margin-bottom:4px" },
+        el("span", { class: "title", style: "margin:0" }, project.name),
+        pill(project.approval_status || "draft", project.approval_status || "draft"),
+      ),
+      el("div", { class: "between", style: "margin-bottom:5px" },
+        el("span", { class: "meta mono" }, project.id),
+        el("span", { class: "meta num" }, total > 0 ? done + "/" + total : "0/0"),
+      ),
+      el("div", { class: "progress" },
+        el("div", { class: "progress-fill", style: "width:" + pct + "%" }),
+      ),
+    );
+  });
+
+  $("projects-list").replaceChildren(allCard, ...cards);
+}
+
+async function selectProject(id) {
+  selectedProjectId = id;
+  showRequestChangesBox = false;
+  await refreshPlans();
+}
+
+function issueCard(issue, blockedByIds, showProjectTag) {
+  const crit = criteriaCounts(issue.body);
+  const blockers = blockedByIds || [];
+  return el("button", {
+    class: "card" + (issue.id === selectedIssueId ? " selected" : ""),
+    type: "button",
+    onclick: () => selectIssue(issue.id),
+  },
+    el("div", { class: "row", style: "gap:5px; margin-bottom:4px" },
+      pill(issue.state || "todo", issue.state || "todo"),
+      showProjectTag && issue.project ? pill(projectName(issue.project), "accent") : null,
+      crit.total > 0 ? el("span", { class: "pill num " + (crit.done === crit.total ? "ok" : "") }, crit.done + "/" + crit.total + " criteria") : null,
+      ...blockers.map((bid) => pill("blocked by " + bid, "bad")),
+    ),
+    el("div", { class: "title" }, issue.title),
+    el("div", { class: "between" },
+      el("span", { class: "meta mono" }, issue.id),
+      leaseSpan(issue),
+    ),
+  );
+}
+
+function renderPlansMain() {
+  const container = $("plans-main");
+  if (!selectedProjectId) {
+    renderAllIssues(container);
+    return;
+  }
+
+  const status = projectStatuses[selectedProjectId];
+  const project = (selectedProjectDetail && selectedProjectDetail.project)
+    || (status && status.project)
+    || projects.find((p) => p.id === selectedProjectId);
+
+  if (!project) {
+    renderAllIssues(container);
+    return;
+  }
+
+  const counts = status && status.counts ? status.counts : {
+    total: 0, done: 0, in_progress: 0, in_review: 0, ready: 0, blocked: 0, canceled: 0,
+    criteria_done: 0, criteria_total: 0,
+  };
+  const pct = counts.total > 0 ? Math.round((counts.done / counts.total) * 100) : 0;
+
+  // Build blocker lookup from status.blocked.
+  const blockedMap = {};
+  if (status && Array.isArray(status.blocked)) {
+    for (const entry of status.blocked) {
+      if (entry.issue && entry.issue.id) blockedMap[entry.issue.id] = entry.blocked_by || [];
+    }
+  }
+
+  // Merge project issues from detail endpoint or fallback to global issues filtered by project.
+  const projIssues = (selectedProjectDetail && Array.isArray(selectedProjectDetail.issues))
+    ? selectedProjectDetail.issues
+    : issues.filter((i) => i.project === project.id);
+
+  // Build milestone list in order.
+  const milestoneList = [];
+  if (selectedProjectDetail && Array.isArray(selectedProjectDetail.milestones)) {
+    for (const ms of selectedProjectDetail.milestones) milestoneList.push(ms);
+  } else if (status && Array.isArray(status.milestones)) {
+    for (const rollup of status.milestones) {
+      if (rollup.milestone) milestoneList.push(rollup.milestone);
+    }
+  }
+  const rollupByMs = {};
+  if (status && Array.isArray(status.milestones)) {
+    for (const r of status.milestones) rollupByMs[r.milestone ? r.milestone.id : "__none__"] = r;
+  }
+
+  // Header & approval controls
+  const noteInput = el("input", { placeholder: "Note explaining requested changes (optional)", style: "flex:1" });
+  const approvalButtons = el("div", { class: "row", style: "gap:6px" },
+    el("button", {
+      class: "ok small",
+      type: "button",
+      disabled: project.approval_status === "approved",
+      onclick: () => approveProject(project.id, "approved", ""),
+    }, project.approval_status === "approved" ? "Approved" : "Approve"),
+    el("button", {
+      class: "small" + (showRequestChangesBox ? " danger" : ""),
+      type: "button",
+      onclick: () => { showRequestChangesBox = !showRequestChangesBox; renderPlansMain(); },
+    }, "Request changes"),
+  );
+
+  const changesForm = showRequestChangesBox ? el("form", {
+    class: "row",
+    style: "margin-top:8px",
+    onsubmit: (event) => {
+      event.preventDefault();
+      approveProject(project.id, "changes_requested", noteInput.value.trim());
+    },
+  },
+    noteInput,
+    el("button", { class: "danger small", type: "submit" }, "Send feedback"),
+  ) : null;
+
+  const approvalMeta = [];
+  if (project.approved_by) approvalMeta.push("by " + project.approved_by);
+  if (project.approval_note) approvalMeta.push("“" + project.approval_note + "”");
+
+  const headerCard = el("div", { class: "panel" },
+    el("div", { class: "between", style: "align-items:flex-start" },
+      el("div", {},
+        el("div", { class: "row", style: "gap:8px; margin-bottom:4px" },
+          el("h3", { style: "font-size:18px" }, project.name),
+          pill(project.approval_status || "draft", project.approval_status || "draft"),
+          el("span", { class: "meta mono" }, project.id),
+        ),
+        approvalMeta.length ? el("div", { class: "meta", style: "margin-bottom:4px" }, approvalMeta.join(" · ")) : null,
+      ),
+      approvalButtons,
+    ),
+    project.summary ? el("p", { style: "margin:6px 0 0; color:var(--fg)" }, project.summary) : null,
+    changesForm,
+    el("div", { class: "stat-strip" },
+      el("span", { class: "stat-chip" }, "ready ", el("strong", {}, String(counts.ready))),
+      el("span", { class: "stat-chip" }, "in progress ", el("strong", {}, String(counts.in_progress))),
+      el("span", { class: "stat-chip" }, "blocked ", el("strong", {}, String(counts.blocked))),
+      el("span", { class: "stat-chip" }, "done ", el("strong", {}, String(counts.done))),
+      el("span", { class: "stat-chip" }, "criteria ", el("strong", {}, counts.criteria_done + "/" + counts.criteria_total)),
+    ),
+    el("div", { class: "progress", style: "margin-top:10px" },
+      el("div", { class: "progress-fill", style: "width:" + pct + "%" }),
+    ),
+    project.spec ? el("details", { class: "fold", style: "margin-top:10px" },
+      el("summary", {}, "Spec"),
+      el("div", { class: "spec-box" }, project.spec),
+    ) : null,
+  );
+
+  // Quick Add Issue form for this project
+  const newTitle = el("input", { placeholder: "Add Issue to " + project.name, required: true, style: "flex:1" });
+  const msSelect = milestoneList.length ? makeSelect(
+    { style: "max-width:170px" },
+    [{ value: "", label: "No milestone" }, ...milestoneList.map((m) => ({ value: m.id, label: m.name }))],
+    "",
+  ) : null;
+
+  const addIssueForm = el("form", {
+    class: "row",
+    style: "margin-top:12px",
+    onsubmit: async (event) => {
+      event.preventDefault();
+      const title = newTitle.value.trim();
+      if (!title) return;
+      try {
+        const payload = { title, project: project.id };
+        if (msSelect && msSelect.value) payload.milestone = msSelect.value;
+        const made = await api("POST", "/issues", payload);
+        newTitle.value = "";
+        selectedIssueId = made.id;
+        await refreshPlans();
+      } catch (error) {
+        showBanner(error.message, "error");
+      }
+    },
+  },
+    newTitle,
+    msSelect,
+    el("button", { class: "primary", type: "submit" }, "Add Issue"),
+  );
+
+  // Group issues by milestone
+  const groups = milestoneList.map((ms) => ({
+    key: ms.id,
+    title: ms.name,
+    subtitle: ms.target_date ? "target " + ms.target_date : (ms.description || ""),
+    rollup: rollupByMs[ms.id],
+    items: projIssues.filter((i) => i.milestone === ms.id),
+  }));
+  const unmilestoned = projIssues.filter((i) => !i.milestone);
+  if (unmilestoned.length > 0 || groups.length === 0) {
+    groups.push({
+      key: "__none__",
+      title: groups.length ? "No milestone" : "Issues",
+      subtitle: "",
+      rollup: rollupByMs.__none__,
+      items: unmilestoned,
+    });
+  }
+
+  const groupNodes = groups.map((group) => {
+    const done = group.rollup ? group.rollup.done : group.items.filter((i) => i.state === "done").length;
+    const total = group.rollup ? group.rollup.total : group.items.length;
+    return el("div", { class: "milestone-block" },
+      el("div", { class: "milestone-head" },
+        el("div", { class: "row", style: "gap:8px" },
+          el("h3", {}, group.title),
+          group.subtitle ? el("span", { class: "meta" }, group.subtitle) : null,
+        ),
+        el("span", { class: "meta num" }, done + "/" + total + " done"),
+      ),
+      ...(group.items.length
+        ? group.items.map((issue) => issueCard(issue, blockedMap[issue.id], false))
+        : [el("p", { class: "meta", style: "margin:4px 0" }, "No Issues in this milestone.")]),
+    );
+  });
+
+  container.replaceChildren(
+    el("h2", {}, "Plan"),
+    headerCard,
+    addIssueForm,
+    ...groupNodes,
+  );
+}
+
+function renderAllIssues(container) {
+  const newTitle = el("input", { placeholder: "New Issue", required: true, style: "flex:1" });
+  const addForm = el("form", {
+    class: "row",
+    style: "margin-bottom:10px",
+    onsubmit: async (event) => {
+      event.preventDefault();
+      const title = newTitle.value.trim();
+      if (!title) return;
+      try {
+        const made = await api("POST", "/issues", { title });
+        newTitle.value = "";
+        selectedIssueId = made.id;
+        await refreshPlans();
+      } catch (error) {
+        showBanner(error.message, "error");
+      }
+    },
+  },
+    newTitle,
+    el("button", { class: "primary", type: "submit" }, "Add"),
+  );
+
+  const filterRow = el("div", { class: "filter-pills" },
+    ...["all", ...ISSUE_STATES].map((st) =>
+      el("button", {
+        type: "button",
+        class: "filter-pill" + (issueStateFilter === st ? " active" : ""),
+        onclick: () => { issueStateFilter = st; renderAllIssues(container); },
+      }, labelForState(st)),
+    ),
+  );
+
+  const filtered = issues
+    .slice()
+    .reverse()
+    .filter((issue) => issueStateFilter === "all" || (issue.state || "todo") === issueStateFilter);
+
+  container.replaceChildren(
+    el("h2", {}, "All Issues"),
+    addForm,
+    filterRow,
+    ...(filtered.length
+      ? filtered.map((issue) => issueCard(issue, null, true))
+      : [el("p", { class: "meta" }, "No Issues match this filter.")]),
+  );
+}
+
+async function approveProject(projectId, approvalStatus, note) {
+  try {
+    await api("POST", "/projects/" + encodeURIComponent(projectId) + "/approve", {
+      status: approvalStatus,
+      note: note || undefined,
+    });
+    showRequestChangesBox = false;
+    showBanner(approvalStatus === "approved" ? "Plan approved." : "Requested changes on Plan.", "ok");
+    await refreshPlans();
+  } catch (error) {
+    showBanner(error.message, "error");
+  }
+}
+
+async function selectIssue(id) {
+  selectedIssueId = id;
+  renderPlansMain();
+  const issue = findIssue(id);
+  if (issue) await loadAndRenderIssueDetail(issue);
+}
+
+function renderIssueEmpty() {
+  $("detail").replaceChildren(el("p", { class: "meta", style: "margin:0" }, "Select an Issue to inspect it."));
+}
+
+async function loadAndRenderIssueDetail(issue) {
+  const [commentsRes, attachmentsRes] = await Promise.allSettled([
+    api("GET", "/issues/" + encodeURIComponent(issue.id) + "/comments"),
+    api("GET", "/issues/" + encodeURIComponent(issue.id) + "/attachments"),
+  ]);
+  issueComments = commentsRes.status === "fulfilled" && Array.isArray(commentsRes.value) ? commentsRes.value : [];
+  if (attachmentsRes.status === "fulfilled" && Array.isArray(attachmentsRes.value)) {
+    issueAttachments = attachmentsRes.value;
+  } else if (Array.isArray(issue.attachments)) {
+    issueAttachments = issue.attachments;
+  } else {
+    issueAttachments = [];
+  }
+  renderIssueDetail(issue);
+}
+
+function renderIssueDetail(issue) {
+  const mine = me !== null && issue.claimed_by === me.agent;
+  const held = issue.claimed_by && issue.lease_until > now();
+  const { done, total, boxes } = criteriaCounts(issue.body);
+
+  const stateSelect = makeSelect(
+    {
+      style: "font-size:12.5px; padding:4px 7px",
+      onchange: async (event) => {
+        try {
+          await api("PATCH", "/issues/" + encodeURIComponent(issue.id), { state: event.target.value });
+          await refreshPlans();
+        } catch (error) {
+          showBanner(error.message, "error");
+        }
+      },
+    },
+    stateOptions(false),
+    issue.state || "todo",
+  );
+
+  const actions = el("div", { class: "row", style: "margin-top:10px" },
+    el("button", {
+      class: "primary small",
+      type: "button",
+      onclick: () => issueLeaseAction("claim", issue),
+    }, held && !mine ? "Held by " + issue.claimed_by : "Claim"),
+    el("button", { class: "small", type: "button", onclick: () => issueLeaseAction("renew", issue), disabled: !mine }, "Renew"),
+    el("button", { class: "small", type: "button", onclick: () => issueLeaseAction("release", issue), disabled: !mine }, "Release"),
+  );
+
+  // Interactive acceptance criteria checkboxes
+  const criteriaSection = total > 0 ? el("div", { class: "section-divider" },
+    el("div", { class: "between" },
+      el("h2", { style: "margin:0" }, "Acceptance Criteria"),
+      el("span", { class: "pill num " + (done === total ? "ok" : "") }, done + "/" + total),
+    ),
+    el("div", { class: "checklist" },
+      ...boxes.map((box) => {
+        const input = el("input", {
+          type: "checkbox",
+          checked: box.ticked,
+          onchange: async (event) => {
+            input.disabled = true;
+            try {
+              await api("POST", "/issues/" + encodeURIComponent(issue.id) + "/check", {
+                item: String(box.index),
+                done: event.target.checked,
+              });
+              await refreshPlans();
+            } catch (error) {
+              input.disabled = false;
+              event.target.checked = box.ticked;
+              showBanner(error.message, "error");
+            }
+          },
+        });
+        return el("label", { class: "check-item" + (box.ticked ? " ticked" : "") },
+          input,
+          el("span", {}, box.text || "(empty item)"),
+        );
+      }),
+    ),
+  ) : null;
+
+  // Attachments
+  const attUrlInput = el("input", { type: "url", placeholder: "https://…", required: true, style: "flex:1.4" });
+  const attLabelInput = el("input", { placeholder: "Label (optional)", style: "flex:1" });
+  const attForm = el("form", {
+    class: "row",
+    style: "margin-top:8px",
+    onsubmit: async (event) => {
+      event.preventDefault();
+      const url = attUrlInput.value.trim();
+      if (!url) return;
+      try {
+        await api("POST", "/issues/" + encodeURIComponent(issue.id) + "/attachments", {
+          url,
+          label: attLabelInput.value.trim(),
+        });
+        attUrlInput.value = "";
+        attLabelInput.value = "";
+        await loadAndRenderIssueDetail(findIssue(issue.id) || issue);
+      } catch (error) {
+        showBanner(error.message, "error");
+      }
+    },
+  },
+    attUrlInput,
+    attLabelInput,
+    el("button", { class: "small", type: "submit" }, "Attach"),
+  );
+
+  const attachmentNodes = issueAttachments.map((att) => {
+    const href = safeHref(att.url);
+    const label = att.label || att.url;
+    const linkNode = href
+      ? el("a", { href, target: "_blank", rel: "noopener noreferrer" }, label)
+      : el("span", { class: "mono" }, label);
+    return el("div", { class: "attachment-item" },
+      linkNode,
+      el("span", { class: "meta", style: "flex-shrink:0" }, att.added_by || ""),
+    );
+  });
+
+  // Comments
+  const commentBox = el("textarea", { placeholder: "Write a comment" });
+  const commentForm = el("form", {
+    style: "margin-top:10px",
+    onsubmit: async (event) => {
+      event.preventDefault();
+      const text = commentBox.value.trim();
+      if (!text) return;
+      try {
+        await api("POST", "/issues/" + encodeURIComponent(issue.id) + "/comments", { body: text });
+        commentBox.value = "";
+        await loadAndRenderIssueDetail(findIssue(issue.id) || issue);
+      } catch (error) {
+        showBanner(error.message, "error");
+      }
+    },
+  },
+    commentBox,
+    el("div", { class: "row", style: "margin-top:6px" },
+      el("button", { class: "primary small", type: "submit" }, "Comment"),
+    ),
+  );
+
+  $("detail").replaceChildren(
+    el("div", { class: "between", style: "align-items:flex-start; gap:10px" },
+      el("div", { style: "min-width:0" },
+        el("h3", { style: "font-size:17px; margin-bottom:4px" }, issue.title),
+        el("div", { class: "row", style: "gap:6px" },
+          el("span", { class: "meta mono" }, issue.id),
+          issue.project ? pill(projectName(issue.project), "accent") : null,
+          leaseSpan(issue),
+        ),
+      ),
+      stateSelect,
+    ),
+    el("div", { class: "body" }, issue.body || "No description."),
+    actions,
+    criteriaSection,
+    el("div", { class: "section-divider" },
+      el("h2", {}, "Attachments"),
+      el("div", { class: "stack", style: "gap:5px" },
+        ...(attachmentNodes.length ? attachmentNodes : [el("p", { class: "meta", style: "margin:0" }, "No attachments.")]),
+      ),
+      attForm,
+    ),
+    el("div", { class: "section-divider" },
+      el("h2", {}, "Comments"),
+      ...(issueComments.length
+        ? issueComments.map((comment) => el("div", { class: "comment" },
+            el("div", { class: "meta" }, comment.agent + " · " + fmtTime(comment.created_at)),
+            el("div", { class: "comment-body" }, comment.body),
+          ))
+        : [el("p", { class: "meta", style: "margin:0" }, "No comments.")]),
+      commentForm,
+    ),
+  );
+}
+
+async function issueLeaseAction(action, issue) {
+  try {
+    const body = action === "claim" || action === "renew" ? { lease_seconds: DEFAULT_LEASE } : undefined;
+    await api("POST", "/issues/" + encodeURIComponent(issue.id) + "/" + action, body);
+    await refreshPlans();
+  } catch (error) {
+    showBanner(error.message, "error");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Tab 2: Schedules & Recent Runs
+// ---------------------------------------------------------------------------
+
+function syncScheduleProjectOptions() {
+  const select = $("sch-project");
+  const prev = select.value;
+  select.replaceChildren(
+    el("option", { value: "" }, "Any project"),
+    ...projects.map((p) => el("option", { value: p.id }, p.name)),
+  );
+  select.value = prev;
+}
+
+function initScheduleFormControls() {
+  $("sch-from").replaceChildren(...stateOptions(true, "Any state").map((o) => el("option", { value: o.value }, o.label)));
+  $("sch-to").replaceChildren(...stateOptions(false).map((o) => el("option", { value: o.value }, o.label)));
+  $("sch-to").value = "in_review";
+
+  const syncKind = () => {
+    const isCron = $("sch-kind").value === "cron";
+    $("sch-cron-fields").hidden = !isCron;
+    $("sch-state-fields").hidden = isCron;
+  };
+  $("sch-kind").onchange = syncKind;
+  syncKind();
+
+  $("schedule-form").onsubmit = async (event) => {
+    event.preventDefault();
+    const kind = $("sch-kind").value;
+    const payload = {
+      name: $("sch-name").value.trim(),
+      agent_name: $("sch-agent").value.trim(),
+      kind,
+      enabled: true,
+      project_id: $("sch-project").value || null,
+      prompt_template: $("sch-prompt").value,
+      webhook_url: $("sch-webhook").value.trim() || null,
+    };
+    if (kind === "cron") {
+      payload.cron_expr = $("sch-cron").value.trim();
+      if (!payload.cron_expr) { showBanner("Enter a cron expression.", "error"); return; }
+    } else {
+      payload.from_state = $("sch-from").value || null;
+      payload.to_state = $("sch-to").value;
+      payload.label_filter = $("sch-label").value.trim() || null;
+    }
+    try {
+      await api("POST", "/schedules", payload);
+      $("sch-name").value = "";
+      $("sch-cron").value = "";
+      $("sch-label").value = "";
+      $("sch-prompt").value = "";
+      $("sch-webhook").value = "";
+      showBanner("Schedule created.", "ok");
+      await refreshSchedules();
+    } catch (error) {
+      showBanner(error.message, "error");
+    }
+  };
+}
+
+async function refreshSchedules() {
+  const [loadedSchedules, loadedRuns] = await Promise.all([
+    api("GET", "/schedules"),
+    api("GET", "/runs"),
+  ]);
+  schedules = Array.isArray(loadedSchedules) ? loadedSchedules : [];
+  runs = Array.isArray(loadedRuns) ? loadedRuns : [];
+  if (!projects.length) {
+    try {
+      const loadedProjects = await api("GET", "/projects");
+      if (Array.isArray(loadedProjects)) { projects = loadedProjects; syncScheduleProjectOptions(); }
+    } catch (_) {}
+  }
+  renderSchedulesList();
+  renderRunsList();
+}
+
+function renderSchedulesList() {
+  const container = $("schedules-list");
+  if (!schedules.length) {
+    container.replaceChildren(el("div", { class: "panel" },
+      el("p", { class: "meta", style: "margin:0" }, "No schedules yet. Create a cron or state-transition trigger above."),
+    ));
+    return;
+  }
+
+  container.replaceChildren(...schedules.map((sch) => {
+    const isCron = sch.kind === "cron";
+    const kindBadge = isCron
+      ? pill("cron", "cron")
+      : pill("state: " + (sch.from_state ? labelForState(sch.from_state) : "any") + " → " + labelForState(sch.to_state), "accent");
+
+    const toggle = el("label", { class: "switch", title: sch.enabled ? "Disable schedule" : "Enable schedule" },
+      el("input", {
+        type: "checkbox",
+        checked: sch.enabled,
+        onchange: async (event) => {
+          try {
+            await api("PATCH", "/schedules/" + encodeURIComponent(sch.id), { enabled: event.target.checked });
+            await refreshSchedules();
+          } catch (error) {
+            event.target.checked = sch.enabled;
+            showBanner(error.message, "error");
+          }
+        },
+      }),
+      el("span", { class: "switch-track" }),
+      el("span", {}, sch.enabled ? "On" : "Off"),
+    );
+
+    const deleting = confirmDeleteScheduleId === sch.id;
+    const deleteBtn = deleting
+      ? el("span", { class: "row", style: "gap:4px" },
+          el("button", {
+            class: "danger small",
+            type: "button",
+            onclick: async () => {
+              try {
+                await api("DELETE", "/schedules/" + encodeURIComponent(sch.id));
+                confirmDeleteScheduleId = null;
+                showBanner("Schedule deleted.", "ok");
+                await refreshSchedules();
+              } catch (error) {
+                showBanner(error.message, "error");
+              }
+            },
+          }, "Confirm"),
+          el("button", { class: "ghost small", type: "button", onclick: () => { confirmDeleteScheduleId = null; renderSchedulesList(); } }, "Cancel"),
+        )
+      : el("button", {
+          class: "ghost small",
+          type: "button",
+          style: "color:var(--bad)",
+          onclick: () => { confirmDeleteScheduleId = sch.id; renderSchedulesList(); },
+        }, "Delete");
+
+    return el("div", { class: "panel", style: "margin-bottom:10px" },
+      el("div", { class: "between", style: "margin-bottom:6px" },
+        el("div", { class: "row", style: "gap:7px" },
+          el("h3", {}, sch.name),
+          kindBadge,
+          pill(sch.agent_name, "info"),
+          sch.label_filter ? pill("label: " + sch.label_filter, "draft") : null,
+          sch.project_id ? pill(projectName(sch.project_id), "draft") : null,
+        ),
+        toggle,
+      ),
+      el("div", { class: "row", style: "gap:12px; margin-bottom:8px" },
+        isCron
+          ? el("span", { class: "meta" }, "expr ", el("span", { class: "mono" }, sch.cron_expr || "—"))
+          : null,
+        isCron
+          ? el("span", { class: "meta num" }, "next: " + fmtTime(sch.next_run_at))
+          : null,
+        el("span", { class: "meta num" }, "last: " + fmtTime(sch.last_run_at)),
+      ),
+      sch.prompt_template
+        ? el("div", { class: "meta", style: "margin-bottom:8px; white-space:pre-wrap; max-height:60px; overflow:hidden" }, sch.prompt_template)
+        : null,
+      el("div", { class: "between" },
+        el("span", { class: "meta mono" }, sch.id),
+        el("div", { class: "row", style: "gap:6px" },
+          el("button", {
+            class: "primary small",
+            type: "button",
+            onclick: async () => {
+              try {
+                await api("POST", "/schedules/" + encodeURIComponent(sch.id) + "/trigger");
+                showBanner("Enqueued run for “" + sch.name + "”.", "ok");
+                await refreshSchedules();
+              } catch (error) {
+                showBanner(error.message, "error");
+              }
+            },
+          }, "Run now"),
+          deleteBtn,
+        ),
+      ),
+    );
+  }));
+}
+
+function renderRunsList() {
+  const filter = $("runs-status-filter").value;
+  const visible = runs.filter((r) => !filter || r.status === filter);
+  const container = $("runs-list");
+  if (!visible.length) {
+    container.replaceChildren(el("div", { class: "panel" },
+      el("p", { class: "meta", style: "margin:0" }, "No runs yet."),
+    ));
+    return;
+  }
+
+  container.replaceChildren(...visible.map((run) => {
+    const tokens = fmtTokens(run.input_tokens) + " in / " + fmtTokens(run.output_tokens) + " out";
+    const costText = fmtUsd(run.cost_usd);
+    return el("div", { class: "run-item" },
+      el("div", { class: "between", style: "margin-bottom:4px" },
+        el("div", { class: "row", style: "gap:5px" },
+          pill(run.status, run.status),
+          pill(run.trigger_kind, run.trigger_kind === "cron" ? "cron" : "draft"),
+          el("span", { style: "font-weight:600; font-size:13px" }, run.agent_name),
+        ),
+        el("span", { class: "meta num" }, fmtTime(run.finished_at || run.created_at)),
+      ),
+      el("div", { class: "row", style: "gap:8px; flex-wrap:wrap" },
+        run.outcome ? pill("outcome: " + run.outcome, run.outcome) : null,
+        run.issue_id ? el("button", {
+          class: "ghost small mono",
+          type: "button",
+          style: "padding:1px 4px; color:var(--info-text)",
+          onclick: () => jumpToIssue(run.issue_id),
+        }, run.issue_id) : null,
+        el("span", { class: "meta mono num" }, tokens + " · " + costText),
+        run.model ? el("span", { class: "meta mono" }, run.model) : null,
+      ),
+      run.error ? el("div", { class: "meta", style: "color:var(--danger-text); margin-top:4px" }, run.error) : null,
+    );
+  }));
+}
+
+async function jumpToIssue(issueId) {
+  selectedIssueId = issueId;
+  activeTab = "plans";
+  updateVisibleTab();
+  await refreshPlans();
+  const issue = issues.find((i) => i.id === issueId);
+  if (issue && issue.project) {
+    selectedProjectId = issue.project;
+    await refreshPlans();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Tab 3: Workflows (Visual Node-Graph + Live Token Cost Inspector)
+// ---------------------------------------------------------------------------
+
+function cloneWorkflowDraft(detail) {
+  const wf = detail.workflow;
+  return {
+    id: wf.id,
+    name: wf.name,
+    description: wf.description || "",
+    enabled: Boolean(wf.enabled),
+    project_id: wf.project_id || null,
+    trigger_state: wf.trigger_state || null,
+    max_loops: wf.max_loops ?? 3,
+    budget_usd: wf.budget_usd ?? null,
+    steps: (detail.steps || []).map((s, idx) => ({
+      step_key: s.step_key,
+      name: s.name,
+      agent_name: s.agent_name,
+      prompt_template: s.prompt_template || "",
+      enter_state: s.enter_state || null,
+      is_entry: Boolean(s.is_entry),
+      pos_x: Number.isFinite(s.pos_x) && (s.pos_x !== 0 || s.pos_y !== 0) ? s.pos_x : 40 + idx * 255,
+      pos_y: Number.isFinite(s.pos_y) && (s.pos_x !== 0 || s.pos_y !== 0) ? s.pos_y : 70,
+    })),
+    edges: (detail.edges || []).map((e) => ({
+      from_step: e.from_step,
+      to_step: e.to_step || null,
+      on_outcome: e.on_outcome,
+      set_state: e.set_state || null,
+      label: e.label || "",
+    })),
+  };
+}
+
+function newBlankWorkflowDraft() {
+  return {
+    id: null,
+    name: "New workflow",
+    description: "",
+    enabled: true,
+    project_id: selectedProjectId || null,
+    trigger_state: null,
+    max_loops: 3,
+    budget_usd: null,
+    steps: [
+      { step_key: "implement", name: "Implement", agent_name: "builder", prompt_template: "Implement {{title}}.", enter_state: "in_progress", is_entry: true, pos_x: 40, pos_y: 80 },
+      { step_key: "review", name: "Review", agent_name: "reviewer", prompt_template: "Review changes for {{title}}.", enter_state: "in_review", is_entry: false, pos_x: 310, pos_y: 80 },
+    ],
+    edges: [
+      { from_step: "implement", to_step: "review", on_outcome: "done", set_state: "in_review", label: "" },
+      { from_step: "review", to_step: "implement", on_outcome: "changes_requested", set_state: "in_progress", label: "" },
+      { from_step: "review", to_step: null, on_outcome: "approved", set_state: "done", label: "" },
+    ],
+  };
+}
+
+function markWfDirty(dirty = true) {
+  wfDirty = dirty;
+  $("wf-dirty").hidden = !wfDirty;
+}
+
+async function refreshWorkflows() {
+  const [loadedWorkflows, loadedIssues, loadedProjects] = await Promise.all([
+    api("GET", "/workflows"),
+    api("GET", "/issues"),
+    api("GET", "/projects"),
+  ]);
+  workflows = Array.isArray(loadedWorkflows) ? loadedWorkflows : [];
+  if (Array.isArray(loadedIssues)) issues = loadedIssues;
+  if (Array.isArray(loadedProjects)) { projects = loadedProjects; syncScheduleProjectOptions(); }
+
+  if (!wfDraft) {
+    if (selectedWorkflowId) {
+      const found = workflows.find((w) => w.workflow.id === selectedWorkflowId);
+      if (found) wfDraft = cloneWorkflowDraft(found);
+    } else if (workflows.length) {
+      selectedWorkflowId = workflows[0].workflow.id;
+      wfDraft = cloneWorkflowDraft(workflows[0]);
+    } else {
+      wfDraft = newBlankWorkflowDraft();
+      markWfDirty(true);
+    }
+  }
+  if (wfDraft && wfDraft.steps.length && !wfDraft.steps.some((s) => s.step_key === wfSelectedStepKey)) {
+    wfSelectedStepKey = wfDraft.steps[0].step_key;
+  }
+
+  await refreshWorkflowRunsOnly();
+  renderWorkflowToolbar();
+  renderWorkflowSettings();
+  renderWorkflowCanvas();
+  renderWorkflowStepEditor();
+  renderWorkflowEdgesEditor();
+}
+
+async function refreshWorkflowRunsOnly() {
+  const showAll = $("wf-runs-all").checked;
+  const query = !showAll && selectedWorkflowId ? "?workflow_id=" + encodeURIComponent(selectedWorkflowId) : "";
+  try {
+    const loaded = await api("GET", "/workflow-runs" + query);
+    wfRuns = Array.isArray(loaded) ? loaded : [];
+  } catch (_) {
+    wfRuns = [];
+  }
+
+  if (wfSelectedRunId) {
+    try {
+      wfRunDetail = await api("GET", "/workflow-runs/" + encodeURIComponent(wfSelectedRunId));
+      await loadWorkflowRunComments();
+    } catch (_) {
+      wfRunDetail = null;
+      wfSelectedRunId = null;
+    }
+  } else {
+    wfRunDetail = null;
+  }
+  renderWorkflowRunsList();
+  renderWorkflowRunInspector();
+  if (wfDraft) renderWorkflowCanvas();
+}
+
+async function loadWorkflowRunComments() {
+  wfRunIssueComments = {};
+  const issueId = wfRunDetail && wfRunDetail.workflow_run && wfRunDetail.workflow_run.issue_id;
+  if (!issueId) return;
+  try {
+    const comments = await api("GET", "/issues/" + encodeURIComponent(issueId) + "/comments");
+    if (Array.isArray(comments)) {
+      for (const c of comments) wfRunIssueComments[c.id] = c;
+    }
+  } catch (_) {}
+}
+
+function renderWorkflowToolbar() {
+  const selector = makeSelect(
+    {
+      style: "min-width:190px",
+      onchange: async (event) => {
+        const id = event.target.value;
+        selectedWorkflowId = id || null;
+        wfConfirmDelete = false;
+        const found = workflows.find((w) => w.workflow.id === id);
+        wfDraft = found ? cloneWorkflowDraft(found) : newBlankWorkflowDraft();
+        wfSelectedStepKey = wfDraft.steps[0] ? wfDraft.steps[0].step_key : null;
+        wfSelectedRunId = null;
+        wfRunDetail = null;
+        markWfDirty(!found);
+        await refreshWorkflowRunsOnly();
+        renderWorkflowToolbar();
+        renderWorkflowSettings();
+        renderWorkflowCanvas();
+        renderWorkflowStepEditor();
+        renderWorkflowEdgesEditor();
+      },
+    },
+    workflows.length
+      ? workflows.map((w) => ({ value: w.workflow.id, label: w.workflow.name }))
+      : [{ value: "", label: "(no saved workflows)" }],
+    selectedWorkflowId || "",
+  );
+
+  const issueSelect = makeSelect(
+    { style: "min-width:170px; max-width:250px" },
+    [{ value: "", label: "Pick Issue to start…" }, ...issues.map((i) => ({ value: i.id, label: i.id + " · " + i.title }))],
+    "",
+  );
+
+  const startBtn = el("button", {
+    class: "ok small",
+    type: "button",
+    disabled: !wfDraft || !wfDraft.id,
+    onclick: async () => {
+      if (!wfDraft || !wfDraft.id) return;
+      const issueId = issueSelect.value;
+      if (!issueId) { showBanner("Pick an Issue first.", "error"); return; }
+      try {
+        const started = await api("POST", "/workflows/" + encodeURIComponent(wfDraft.id) + "/start", { issue_id: issueId });
+        const wfRun = started && (started.workflow_run || started);
+        if (wfRun && wfRun.id) wfSelectedRunId = wfRun.id;
+        showBanner("Started workflow on " + issueId + ".", "ok");
+        await refreshWorkflowRunsOnly();
+      } catch (error) {
+        showBanner(error.message, "error");
+      }
+    },
+  }, "Start on Issue");
+
+  const deleteControl = wfDraft && wfDraft.id
+    ? (wfConfirmDelete
+      ? el("span", { class: "row", style: "gap:4px" },
+          el("button", {
+            class: "danger small",
+            type: "button",
+            onclick: async () => {
+              try {
+                await api("DELETE", "/workflows/" + encodeURIComponent(wfDraft.id));
+                wfConfirmDelete = false;
+                selectedWorkflowId = null;
+                wfDraft = null;
+                wfSelectedRunId = null;
+                wfRunDetail = null;
+                markWfDirty(false);
+                showBanner("Workflow deleted.", "ok");
+                await refreshWorkflows();
+              } catch (error) {
+                showBanner(error.message, "error");
+              }
+            },
+          }, "Confirm"),
+          el("button", { class: "ghost small", type: "button", onclick: () => { wfConfirmDelete = false; renderWorkflowToolbar(); } }, "Cancel"),
+        )
+      : el("button", { class: "ghost small", type: "button", style: "color:var(--bad)", onclick: () => { wfConfirmDelete = true; renderWorkflowToolbar(); } }, "Delete"))
+    : null;
+
+  $("wf-toolbar").replaceChildren(
+    el("div", { class: "between", style: "gap:10px" },
+      el("div", { class: "row", style: "gap:8px" },
+        selector,
+        el("button", {
+          class: "small",
+          type: "button",
+          onclick: () => {
+            selectedWorkflowId = null;
+            wfDraft = newBlankWorkflowDraft();
+            wfSelectedStepKey = wfDraft.steps[0].step_key;
+            wfConfirmDelete = false;
+            markWfDirty(true);
+            renderWorkflowToolbar();
+            renderWorkflowSettings();
+            renderWorkflowCanvas();
+            renderWorkflowStepEditor();
+            renderWorkflowEdgesEditor();
+          },
+        }, "+ New Workflow"),
+        el("button", {
+          class: "primary small",
+          type: "button",
+          onclick: saveWorkflow,
+        }, "Save Workflow"),
+        deleteControl,
+      ),
+      el("div", { class: "row", style: "gap:6px" },
+        issueSelect,
+        startBtn,
+      ),
+    ),
+  );
+}
+
+async function saveWorkflow() {
+  if (!wfDraft) return;
+  const payload = {
+    name: wfDraft.name.trim(),
+    description: wfDraft.description || "",
+    enabled: Boolean(wfDraft.enabled),
+    project_id: wfDraft.project_id || null,
+    trigger_state: wfDraft.trigger_state || null,
+    max_loops: Math.max(0, Number(wfDraft.max_loops || 0)),
+    budget_usd: wfDraft.budget_usd === null || wfDraft.budget_usd === "" ? null : Number(wfDraft.budget_usd),
+    steps: wfDraft.steps.map((s) => ({
+      step_key: s.step_key.trim(),
+      name: s.name.trim() || s.step_key.trim(),
+      agent_name: s.agent_name.trim(),
+      prompt_template: s.prompt_template || "",
+      enter_state: s.enter_state || null,
+      is_entry: Boolean(s.is_entry),
+      pos_x: Math.round(s.pos_x),
+      pos_y: Math.round(s.pos_y),
+    })),
+    edges: wfDraft.edges.map((e) => ({
+      from_step: e.from_step,
+      to_step: e.to_step || null,
+      on_outcome: e.on_outcome,
+      set_state: e.set_state || null,
+      label: e.label || "",
+    })),
+  };
+
+  try {
+    const saved = wfDraft.id
+      ? await api("PUT", "/workflows/" + encodeURIComponent(wfDraft.id), payload)
+      : await api("POST", "/workflows", payload);
+    selectedWorkflowId = saved.workflow.id;
+    wfDraft = cloneWorkflowDraft(saved);
+    markWfDirty(false);
+    showBanner("Workflow saved.", "ok");
+    await refreshWorkflows();
+  } catch (error) {
+    showBanner(error.message, "error");
+  }
+}
+
+function renderWorkflowSettings() {
+  if (!wfDraft) { $("wf-settings").replaceChildren(); return; }
+
+  const nameInput = el("input", {
+    value: wfDraft.name,
+    placeholder: "Workflow name",
+    oninput: (e) => { wfDraft.name = e.target.value; markWfDirty(true); },
+  });
+  const triggerSelect = makeSelect(
+    { onchange: (e) => { wfDraft.trigger_state = e.target.value || null; markWfDirty(true); } },
+    stateOptions(true, "Manual only"),
+    wfDraft.trigger_state || "",
+  );
+  const loopsInput = el("input", {
+    type: "number",
+    min: "0",
+    step: "1",
+    value: String(wfDraft.max_loops ?? 3),
+    oninput: (e) => { wfDraft.max_loops = Number(e.target.value || 0); markWfDirty(true); },
+  });
+  const budgetInput = el("input", {
+    type: "number",
+    min: "0",
+    step: "0.01",
+    placeholder: "No cap",
+    value: wfDraft.budget_usd !== null && wfDraft.budget_usd !== undefined ? String(wfDraft.budget_usd) : "",
+    oninput: (e) => { wfDraft.budget_usd = e.target.value === "" ? null : Number(e.target.value); markWfDirty(true); },
+  });
+  const enabledToggle = el("label", { class: "switch", style: "margin-top:16px" },
+    el("input", {
+      type: "checkbox",
+      checked: wfDraft.enabled,
+      onchange: (e) => { wfDraft.enabled = e.target.checked; markWfDirty(true); },
+    }),
+    el("span", { class: "switch-track" }),
+    el("span", {}, "Enabled"),
+  );
+
+  $("wf-settings").replaceChildren(
+    el("div", { class: "row", style: "gap:10px; align-items:flex-end" },
+      el("label", { class: "field", style: "flex:2; min-width:160px" }, "Name", nameInput),
+      el("label", { class: "field", style: "flex:1.1; min-width:120px" }, "trigger_state", triggerSelect),
+      el("label", { class: "field", style: "width:92px" }, "max_loops", loopsInput),
+      el("label", { class: "field", style: "width:105px" }, "budget_usd", budgetInput),
+      enabledToggle,
+    ),
+  );
+}
+
+// Compute per-step usage totals for the currently inspected WorkflowRun.
+function stepMetricsForRun() {
+  const map = {};
+  if (!wfRunDetail || !Array.isArray(wfRunDetail.steps_runs)) return map;
+  for (const r of wfRunDetail.steps_runs) {
+    const key = r.step_key || "";
+    if (!key) continue;
+    if (!map[key]) map[key] = { attempts: 0, input: 0, output: 0, cost: 0, lastOutcome: null, lastStatus: null };
+    map[key].attempts += 1;
+    map[key].input += Number(r.input_tokens || 0);
+    map[key].output += Number(r.output_tokens || 0);
+    map[key].cost += Number(r.cost_usd || 0);
+    map[key].lastOutcome = r.outcome || map[key].lastOutcome;
+    map[key].lastStatus = r.status;
+  }
+  return map;
+}
+
+function buildWorkflowEdges(byKey, activeStepKey) {
+  const defs = svgEl("defs", {},
+    markerDef("arrow-default", "var(--edge-default)"),
+    markerDef("arrow-active", "var(--edge-active)"),
+    markerDef("arrow-approved", "var(--edge-active)"),
+    markerDef("arrow-done", "var(--edge-active)"),
+    markerDef("arrow-changes_requested", "var(--edge-handoff)"),
+    markerDef("arrow-handoff", "var(--edge-handoff)"),
+    markerDef("arrow-failed", "var(--danger-text)"),
+  );
+
+  const edgeNodes = [defs];
+  const terminalNodes = [];
+  const pairSeen = {};
+
+  wfDraft.edges.forEach((edge, edgeIdx) => {
+    const src = byKey[edge.from_step];
+    if (!src) return;
+    const outcomeCls = OUTCOMES.includes(edge.on_outcome) ? edge.on_outcome : "default";
+    const isFromActive = Boolean(activeStepKey && edge.from_step === activeStepKey);
+    const labelText = edge.on_outcome + (edge.set_state ? " → " + edge.set_state : "");
+
+    if (!edge.to_step) {
+      // Terminal "Finish" stub curving gently to the right of the step node.
+      const x1 = src.pos_x + NODE_W;
+      const y1 = src.pos_y + NODE_H * 0.5;
+      const x2 = x1 + 66;
+      const y2 = y1 - 24;
+      const pathD = "M " + x1 + " " + y1 + " C " + (x1 + 32) + " " + y1 + ", " + (x2 - 24) + " " + y2 + ", " + x2 + " " + y2;
+      const edgeCls = outcomeCls === "changes_requested" ? "changes_requested"
+        : outcomeCls === "failed" ? "failed"
+        : (isFromActive || outcomeCls === "approved" || outcomeCls === "done") ? "active"
+        : "default";
+      edgeNodes.push(svgEl("path", {
+        d: pathD,
+        class: "edge-path " + edgeCls,
+        "marker-end": "url(#arrow-" + edgeCls + ")",
+      }));
+      const pillW = Math.max(48, edge.on_outcome.length * 6.5 + 14);
+      const lx = x1 + 32;
+      const ly = y1 - 26;
+      edgeNodes.push(svgEl("rect", { x: lx - pillW / 2, y: ly - 9, width: pillW, height: 18, rx: 9, class: "edge-label-bg" }));
+      edgeNodes.push(svgEl("text", { x: lx, y: ly, class: "edge-label-text" }, edge.on_outcome));
+      terminalNodes.push({
+        key: "term-" + edgeIdx,
+        x: x2 + 4,
+        y: y2 - 12,
+      });
+      return;
+    }
+
+    const dst = byKey[edge.to_step];
+    if (!dst) return;
+
+    const isSelf = src.step_key === dst.step_key;
+    const isLoopBack = dst.pos_x < src.pos_x || (dst.pos_x === src.pos_x && dst.pos_y < src.pos_y);
+    const pairKey = [src.step_key, dst.step_key].sort().join("::");
+    const pairIdx = pairSeen[pairKey] || 0;
+    pairSeen[pairKey] = pairIdx + 1;
+
+    const edgeCls = outcomeCls === "failed" ? "failed"
+      : (outcomeCls === "changes_requested" || isLoopBack || isSelf) ? "handoff"
+      : (isFromActive || outcomeCls === "approved" || outcomeCls === "done") ? "active"
+      : "default";
+
+    let pathD;
+    let lx;
+    let ly;
+    if (isSelf) {
+      const sx = src.pos_x + NODE_W * 0.72;
+      const sy = src.pos_y;
+      const ex = src.pos_x + NODE_W * 0.28;
+      const ey = src.pos_y;
+      const lift = 58 + pairIdx * 24;
+      pathD = "M " + sx + " " + sy + " C " + (sx + 30) + " " + (sy - lift) + ", " + (ex - 30) + " " + (ey - lift) + ", " + ex + " " + ey;
+      lx = src.pos_x + NODE_W * 0.5;
+      ly = src.pos_y - lift * 0.76;
+    } else if (isLoopBack) {
+      // Sweeping bottom loop-back arc so forward and backward edges never collide.
+      const x1 = src.pos_x + NODE_W * 0.48;
+      const y1 = src.pos_y + NODE_H;
+      const x2 = dst.pos_x + NODE_W * 0.52;
+      const y2 = dst.pos_y + NODE_H;
+      const drop = 76 + pairIdx * 32;
+      const cy = Math.max(y1, y2) + drop;
+      pathD = "M " + x1 + " " + y1 + " C " + x1 + " " + cy + ", " + x2 + " " + cy + ", " + x2 + " " + y2;
+      lx = (x1 + x2) / 2;
+      ly = 0.125 * y1 + 0.75 * cy + 0.125 * y2;
+    } else {
+      const x1 = src.pos_x + NODE_W;
+      const y1 = src.pos_y + NODE_H * 0.5 + pairIdx * 14 - (pairIdx ? 7 : 0);
+      const x2 = dst.pos_x;
+      const y2 = dst.pos_y + NODE_H * 0.5 + pairIdx * 14 - (pairIdx ? 7 : 0);
+      const dx = Math.max(50, Math.abs(x2 - x1) * 0.45);
+      const offset = pairIdx * 24 * (pairIdx % 2 === 0 ? -1 : 1);
+      pathD = "M " + x1 + " " + y1 + " C " + (x1 + dx) + " " + (y1 + offset) + ", " + (x2 - dx) + " " + (y2 + offset) + ", " + x2 + " " + y2;
+      lx = (x1 + x2) / 2;
+      ly = (y1 + y2) / 2 + offset * 0.75 - 12;
+    }
+
+    edgeNodes.push(svgEl("path", {
+      d: pathD,
+      class: "edge-path " + edgeCls,
+      "marker-end": "url(#arrow-" + edgeCls + ")",
+    }));
+
+    const pillW = Math.max(56, labelText.length * 6.2 + 16);
+    edgeNodes.push(svgEl("rect", { x: lx - pillW / 2, y: ly - 9, width: pillW, height: 18, rx: 9, class: "edge-label-bg" }));
+    edgeNodes.push(svgEl("text", { x: lx, y: ly, class: "edge-label-text" }, labelText));
+  });
+
+  return { edgeNodes, terminalNodes };
+}
+
+function sizeWorkflowCanvas() {
+  const inner = $("wf-canvas-inner");
+  const svg = $("wf-edges-svg");
+  let maxX = 760;
+  let maxY = 360;
+  for (const step of wfDraft.steps) {
+    const padX = wfDraft.edges.some((e) => e.from_step === step.step_key && !e.to_step) ? 180 : 120;
+    if (step.pos_x + NODE_W + padX > maxX) maxX = step.pos_x + NODE_W + padX;
+    if (step.pos_y + NODE_H + 140 > maxY) maxY = step.pos_y + NODE_H + 140;
+  }
+  inner.style.width = maxX + "px";
+  inner.style.height = maxY + "px";
+  svg.setAttribute("viewBox", "0 0 " + maxX + " " + maxY);
+  svg.setAttribute("width", String(maxX));
+  svg.setAttribute("height", String(maxY));
+}
+
+function renderWorkflowCanvas() {
+  const svg = $("wf-edges-svg");
+  const layer = $("wf-nodes-layer");
+  if (!wfDraft) {
+    svg.replaceChildren();
+    layer.replaceChildren();
+    return;
+  }
+
+  sizeWorkflowCanvas();
+  const runMatchesWf = wfRunDetail && wfRunDetail.workflow_run && wfDraft.id === wfRunDetail.workflow_run.workflow_id;
+  const activeStepKey = runMatchesWf ? wfRunDetail.workflow_run.current_step : null;
+  const metrics = runMatchesWf ? stepMetricsForRun() : {};
+
+  const byKey = {};
+  for (const s of wfDraft.steps) byKey[s.step_key] = s;
+
+  const { edgeNodes, terminalNodes } = buildWorkflowEdges(byKey, activeStepKey);
+  svg.replaceChildren(...edgeNodes);
+
+  const runStatus = runMatchesWf ? wfRunDetail.workflow_run.status : null;
+
+  // Draggable HTML step nodes
+  const nodes = wfDraft.steps.map((step) => {
+    const m = metrics[step.step_key];
+    const isSelected = wfSelectedStepKey === step.step_key;
+    const isActive = Boolean(activeStepKey && activeStepKey === step.step_key);
+    const isRevising = Boolean(!isActive && m && m.lastOutcome === "changes_requested" && runStatus === "running");
+    const isCompleted = Boolean(!isActive && !isRevising && m && m.lastStatus === "completed");
+
+    const cls = "wf-node"
+      + (isSelected ? " selected" : "")
+      + (isActive ? " active-run-step" : isRevising ? " revising-run-step" : isCompleted ? " completed-run-step" : "");
+
+    const node = el("div", {
+      class: cls,
+      style: "left:" + step.pos_x + "px; top:" + step.pos_y + "px",
+    },
+      el("div", { class: "wf-node-head" },
+        el("span", { class: "meta mono" }, step.step_key),
+        isActive ? pill("ACTIVE", "running")
+          : isRevising ? pill("REVISING", "warn")
+          : isCompleted ? pill("DONE", "ok")
+          : (step.is_entry ? pill("ENTRY", "accent") : null),
+      ),
+      el("div", { class: "wf-node-title" }, step.name),
+      el("div", { class: "row", style: "gap:5px" },
+        pill(step.agent_name, "info"),
+        step.enter_state ? pill(labelForState(step.enter_state), step.enter_state) : null,
+      ),
+      m ? el("div", { class: "wf-node-metrics" },
+        el("span", { class: "pill mono num" }, m.attempts + "x"),
+        el("span", { class: "pill mono num" }, fmtTokens(m.input + m.output) + " tok"),
+        el("span", { class: "pill ok mono num" }, fmtUsd(m.cost)),
+      ) : null,
+    );
+
+    attachNodeDrag(node, step);
+    return node;
+  });
+
+  const termEls = terminalNodes.map((t) =>
+    el("div", { class: "wf-terminal", dataset: { termKey: t.key }, style: "left:" + t.x + "px; top:" + t.y + "px" }, "Finish"),
+  );
+  layer.replaceChildren(...nodes, ...termEls);
+}
+
+function markerDef(id, color) {
+  return svgEl("marker", {
+    id, viewBox: "0 0 10 10", refX: 8, refY: 5, markerWidth: 6, markerHeight: 6, orient: "auto-start-reverse",
+  }, svgEl("path", { d: "M 0 1.5 L 8.5 5 L 0 8.5 z", fill: color }));
+}
+
+function attachNodeDrag(node, step) {
+  node.onpointerdown = (event) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    const startX = event.clientX;
+    const startY = event.clientY;
+    const origX = step.pos_x;
+    const origY = step.pos_y;
+    let moved = false;
+    wfDragging = true;
+    node.setPointerCapture(event.pointerId);
+    node.classList.add("dragging");
+
+    const onMove = (moveEvent) => {
+      const dx = moveEvent.clientX - startX;
+      const dy = moveEvent.clientY - startY;
+      if (!moved && Math.hypot(dx, dy) > 3) moved = true;
+      if (!moved) return;
+      step.pos_x = Math.max(12, origX + dx);
+      step.pos_y = Math.max(12, origY + dy);
+      node.style.left = step.pos_x + "px";
+      node.style.top = step.pos_y + "px";
+      markWfDirty(true);
+      // Redraw edges and terminal pills in place so the dragged node keeps pointer capture.
+      sizeWorkflowCanvas();
+      const byKey = {};
+      for (const s of wfDraft.steps) byKey[s.step_key] = s;
+      const dragRunMatches = wfRunDetail && wfRunDetail.workflow_run && wfDraft.id === wfRunDetail.workflow_run.workflow_id;
+      const dragActiveStep = dragRunMatches ? wfRunDetail.workflow_run.current_step : null;
+      const { edgeNodes, terminalNodes } = buildWorkflowEdges(byKey, dragActiveStep);
+      $("wf-edges-svg").replaceChildren(...edgeNodes);
+      for (const t of terminalNodes) {
+        const badge = $("wf-nodes-layer").querySelector('[data-term-key="' + t.key + '"]');
+        if (badge) {
+          badge.style.left = t.x + "px";
+          badge.style.top = t.y + "px";
+        }
+      }
+    };
+
+    const onUp = (upEvent) => {
+      wfDragging = false;
+      node.classList.remove("dragging");
+      node.removeEventListener("pointermove", onMove);
+      node.removeEventListener("pointerup", onUp);
+      node.removeEventListener("pointercancel", onUp);
+      try { node.releasePointerCapture(upEvent.pointerId); } catch (_) {}
+      wfSelectedStepKey = step.step_key;
+      renderWorkflowCanvas();
+      renderWorkflowStepEditor();
+    };
+
+    node.addEventListener("pointermove", onMove);
+    node.addEventListener("pointerup", onUp);
+    node.addEventListener("pointercancel", onUp);
+  };
+}
+
+function renderWorkflowStepEditor() {
+  const box = $("wf-step-editor");
+  if (!wfDraft || !wfDraft.steps.length) {
+    box.replaceChildren(el("h2", {}, "Step"), el("p", { class: "meta", style: "margin:0" }, "Add a step to begin editing."));
+    return;
+  }
+  const step = wfDraft.steps.find((s) => s.step_key === wfSelectedStepKey) || wfDraft.steps[0];
+  wfSelectedStepKey = step.step_key;
+
+  const keyInput = el("input", {
+    class: "mono",
+    value: step.step_key,
+    onchange: (e) => {
+      const nextKey = e.target.value.trim();
+      if (!nextKey || nextKey === step.step_key) { e.target.value = step.step_key; return; }
+      if (wfDraft.steps.some((s) => s !== step && s.step_key === nextKey)) {
+        showBanner("Step key “" + nextKey + "” is already used.", "error");
+        e.target.value = step.step_key;
+        return;
+      }
+      const oldKey = step.step_key;
+      step.step_key = nextKey;
+      for (const edge of wfDraft.edges) {
+        if (edge.from_step === oldKey) edge.from_step = nextKey;
+        if (edge.to_step === oldKey) edge.to_step = nextKey;
+      }
+      wfSelectedStepKey = nextKey;
+      markWfDirty(true);
+      renderWorkflowCanvas();
+      renderWorkflowEdgesEditor();
+    },
+  });
+  const nameInput = el("input", {
+    value: step.name,
+    oninput: (e) => { step.name = e.target.value; markWfDirty(true); renderWorkflowCanvas(); },
+  });
+  const agentInput = el("input", {
+    value: step.agent_name,
+    oninput: (e) => { step.agent_name = e.target.value; markWfDirty(true); renderWorkflowCanvas(); },
+  });
+  const enterSelect = makeSelect(
+    { onchange: (e) => { step.enter_state = e.target.value || null; markWfDirty(true); renderWorkflowCanvas(); } },
+    stateOptions(true, "No change"),
+    step.enter_state || "",
+  );
+  const promptInput = el("textarea", {
+    value: step.prompt_template || "",
+    placeholder: "Prompt template ({{issue_id}}, {{title}}, {{body}}, {{feedback}})",
+    oninput: (e) => { step.prompt_template = e.target.value; markWfDirty(true); },
+  });
+  promptInput.value = step.prompt_template || "";
+
+  const entryCheck = el("input", {
+    type: "checkbox",
+    checked: Boolean(step.is_entry),
+    onchange: (e) => {
+      if (e.target.checked) {
+        for (const s of wfDraft.steps) s.is_entry = (s === step);
+      } else {
+        step.is_entry = false;
+      }
+      markWfDirty(true);
+      renderWorkflowCanvas();
+    },
+  });
+
+  box.replaceChildren(
+    el("div", { class: "between", style: "margin-bottom:8px" },
+      el("h2", { style: "margin:0" }, "Edit Step"),
+      el("button", {
+        class: "ghost small",
+        type: "button",
+        style: "color:var(--bad)",
+        disabled: wfDraft.steps.length <= 1,
+        onclick: () => {
+          const removed = step.step_key;
+          wfDraft.steps = wfDraft.steps.filter((s) => s !== step);
+          wfDraft.edges = wfDraft.edges.filter((edge) => edge.from_step !== removed && edge.to_step !== removed);
+          if (step.is_entry && wfDraft.steps[0]) wfDraft.steps[0].is_entry = true;
+          wfSelectedStepKey = wfDraft.steps[0] ? wfDraft.steps[0].step_key : null;
+          markWfDirty(true);
+          renderWorkflowCanvas();
+          renderWorkflowStepEditor();
+          renderWorkflowEdgesEditor();
+        },
+      }, "Remove step"),
+    ),
+    el("div", { class: "stack" },
+      el("div", { class: "grid-2" },
+        el("label", { class: "field" }, "step_key", keyInput),
+        el("label", { class: "field" }, "name", nameInput),
+      ),
+      el("div", { class: "grid-2" },
+        el("label", { class: "field" }, "agent_name", agentInput),
+        el("label", { class: "field" }, "enter_state", enterSelect),
+      ),
+      el("label", { class: "row", style: "gap:6px; font-size:12.5px; cursor:pointer" }, entryCheck, "Entry step (is_entry)"),
+      el("label", { class: "field" }, "prompt_template", promptInput),
+    ),
+  );
+}
+
+function renderWorkflowEdgesEditor() {
+  const box = $("wf-edges-editor");
+  if (!wfDraft) { box.replaceChildren(); return; }
+
+  const stepKeys = wfDraft.steps.map((s) => s.step_key);
+  const edgeRows = wfDraft.edges.map((edge, idx) =>
+    el("div", { class: "edge-row" },
+      el("div", { class: "row", style: "gap:5px" },
+        el("span", { class: "mono" }, edge.from_step),
+        el("span", { class: "meta" }, "→"),
+        el("span", { class: "mono" }, edge.to_step || "Finish"),
+        pill(edge.on_outcome, edge.on_outcome),
+        edge.set_state ? el("span", { class: "meta" }, "set " + labelForState(edge.set_state)) : null,
+      ),
+      el("button", {
+        class: "ghost small",
+        type: "button",
+        style: "color:var(--bad); padding:2px 6px",
+        onclick: () => {
+          wfDraft.edges.splice(idx, 1);
+          markWfDirty(true);
+          renderWorkflowCanvas();
+          renderWorkflowEdgesEditor();
+        },
+      }, "×"),
+    ),
+  );
+
+  const fromSelect = makeSelect({}, stepKeys.map((k) => ({ value: k, label: k })), wfSelectedStepKey || stepKeys[0] || "");
+  const toSelect = makeSelect({}, [{ value: "", label: "Finish" }, ...stepKeys.map((k) => ({ value: k, label: k }))], "");
+  const outcomeSelect = makeSelect({}, OUTCOMES.map((o) => ({ value: o, label: o })), "done");
+  const setStateSelect = makeSelect({}, stateOptions(true, "No state change"), "");
+
+  const addForm = el("form", {
+    class: "stack",
+    style: "margin-top:10px; padding-top:10px; border-top:1px solid var(--line)",
+    onsubmit: (event) => {
+      event.preventDefault();
+      if (!fromSelect.value) return;
+      wfDraft.edges.push({
+        from_step: fromSelect.value,
+        to_step: toSelect.value || null,
+        on_outcome: outcomeSelect.value,
+        set_state: setStateSelect.value || null,
+        label: "",
+      });
+      markWfDirty(true);
+      renderWorkflowCanvas();
+      renderWorkflowEdgesEditor();
+    },
+  },
+    el("div", { class: "grid-2" },
+      el("label", { class: "field" }, "from_step", fromSelect),
+      el("label", { class: "field" }, "to_step", toSelect),
+    ),
+    el("div", { class: "grid-2" },
+      el("label", { class: "field" }, "on_outcome", outcomeSelect),
+      el("label", { class: "field" }, "set_state", setStateSelect),
+    ),
+    el("button", { class: "small", type: "submit" }, "+ Add Edge"),
+  );
+
+  box.replaceChildren(
+    el("h2", {}, "Edges"),
+    el("div", { class: "stack", style: "gap:5px" },
+      ...(edgeRows.length ? edgeRows : [el("p", { class: "meta", style: "margin:0" }, "No edges defined.")]),
+    ),
+    stepKeys.length ? addForm : null,
+  );
+}
+
+function renderWorkflowRunsList() {
+  const container = $("wf-runs-list");
+  if (!wfRuns.length) {
+    container.replaceChildren(el("div", { class: "panel" },
+      el("p", { class: "meta", style: "margin:0" }, "No workflow runs yet. Save a workflow and click “Start on Issue”."),
+    ));
+    return;
+  }
+
+  container.replaceChildren(...wfRuns.map((run) => {
+    const wfDetail = workflows.find((w) => w.workflow.id === run.workflow_id);
+    const maxLoops = wfDetail ? wfDetail.workflow.max_loops : "?";
+    const isSelected = wfSelectedRunId === run.id;
+    return el("div", {
+      class: "run-item clickable" + (isSelected ? " selected" : ""),
+      onclick: async () => {
+        wfSelectedRunId = run.id;
+        await refreshWorkflowRunsOnly();
+      },
+    },
+      el("div", { class: "between", style: "margin-bottom:4px" },
+        el("div", { class: "row", style: "gap:6px" },
+          pill(run.status, run.status),
+          el("span", { class: "mono" }, run.issue_id),
+        ),
+        el("span", { class: "pill num" }, "Loop " + run.loop_count + " / " + maxLoops),
+      ),
+      el("div", { class: "between" },
+        el("span", { class: "meta mono num" }, fmtTokens(run.total_input_tokens) + " in / " + fmtTokens(run.total_output_tokens) + " out · " + fmtUsd(run.total_cost_usd)),
+        el("span", { class: "meta num" }, fmtTime(run.started_at)),
+      ),
+    );
+  }));
+}
+
+function renderWorkflowRunInspector() {
+  const box = $("wf-run-inspector");
+  if (!wfRunDetail || !wfRunDetail.workflow_run) {
+    box.replaceChildren();
+    return;
+  }
+  const run = wfRunDetail.workflow_run;
+  const attempts = Array.isArray(wfRunDetail.steps_runs) ? wfRunDetail.steps_runs : [];
+  const canResume = run.status === "paused_max_loops" || run.status === "paused_budget";
+  const canCancel = run.status === "running" || canResume;
+
+  const actions = el("div", { class: "row", style: "gap:6px; margin-top:10px" },
+    canResume ? el("button", {
+      class: "ok small",
+      type: "button",
+      onclick: async () => {
+        try {
+          await api("POST", "/workflow-runs/" + encodeURIComponent(run.id) + "/resume");
+          showBanner("Workflow run resumed.", "ok");
+          await refreshWorkflowRunsOnly();
+        } catch (error) {
+          showBanner(error.message, "error");
+        }
+      },
+    }, "Resume") : null,
+    canCancel ? el("button", {
+      class: "danger small",
+      type: "button",
+      onclick: async () => {
+        try {
+          await api("POST", "/workflow-runs/" + encodeURIComponent(run.id) + "/cancel");
+          showBanner("Workflow run canceled.", "ok");
+          await refreshWorkflowRunsOnly();
+        } catch (error) {
+          showBanner(error.message, "error");
+        }
+      },
+    }, "Cancel") : null,
+    el("button", { class: "ghost small", type: "button", onclick: () => jumpToIssue(run.issue_id) }, "Open Issue"),
+  );
+
+  const attemptNodes = attempts.map((a) => {
+    const comment = a.comment_id ? wfRunIssueComments[a.comment_id] : null;
+    return el("div", { class: "comment" },
+      el("div", { class: "between", style: "gap:6px" },
+        el("div", { class: "row", style: "gap:5px" },
+          el("span", { class: "mono", style: "font-weight:600" }, (a.step_key || "step") + " #" + a.attempt),
+          pill(a.status, a.status),
+          a.outcome ? pill(a.outcome, a.outcome) : null,
+        ),
+        el("span", { class: "meta mono num" }, fmtUsd(a.cost_usd)),
+      ),
+      el("div", { class: "meta mono num", style: "margin-top:2px" },
+        a.agent_name + (a.model ? " · " + a.model : "") + " · " +
+        fmtTokens(a.input_tokens) + " in / " + fmtTokens(a.output_tokens) + " out" +
+        (a.cache_read_tokens ? " (" + fmtTokens(a.cache_read_tokens) + " cached)" : ""),
+      ),
+      a.error ? el("div", { class: "meta", style: "color:var(--danger-text); margin-top:4px" }, a.error) : null,
+      comment ? el("div", { class: "comment-body meta", style: "margin-top:4px; color:var(--fg)" }, comment.body) : null,
+    );
+  });
+
+  box.replaceChildren(
+    el("div", { class: "panel" },
+      el("div", { class: "between" },
+        el("h2", { style: "margin:0" }, "Run Inspector"),
+        pill(run.status, run.status),
+      ),
+      el("div", { class: "stat-strip" },
+        el("span", { class: "stat-chip" }, "in ", el("strong", {}, fmtTokens(run.total_input_tokens))),
+        el("span", { class: "stat-chip" }, "out ", el("strong", {}, fmtTokens(run.total_output_tokens))),
+        el("span", { class: "stat-chip" }, "cost ", el("strong", {}, fmtUsd(run.total_cost_usd))),
+        el("span", { class: "stat-chip" }, "loops ", el("strong", {}, String(run.loop_count))),
+      ),
+      run.current_step ? el("div", { class: "meta", style: "margin-top:8px" }, "Current step: ", el("span", { class: "mono" }, run.current_step)) : null,
+      actions,
+      el("div", { class: "section-divider" },
+        el("h2", {}, "Step Attempts"),
+        ...(attemptNodes.length ? attemptNodes : [el("p", { class: "meta", style: "margin:0" }, "No step attempts recorded yet.")]),
+      ),
+    ),
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Global event wiring & bootstrap
+// ---------------------------------------------------------------------------
+
+$("theme-toggle").onclick = toggleTheme;
+$("tab-plans").onclick = () => switchTab("plans");
+$("tab-schedules").onclick = () => switchTab("schedules");
+$("tab-workflows").onclick = () => switchTab("workflows");
+
+$("connect").onclick = connect;
+$("token").onkeydown = (event) => { if (event.key === "Enter") connect(); };
+$("logout").onclick = async () => {
+  await fetch("/logout", { method: "POST", credentials: "same-origin" });
+  me = null;
+  projects = [];
+  projectStatuses = {};
+  selectedProjectId = null;
+  selectedProjectDetail = null;
+  issues = [];
+  selectedIssueId = null;
+  schedules = [];
+  runs = [];
+  workflows = [];
+  wfDraft = null;
+  wfRuns = [];
+  wfSelectedRunId = null;
+  wfRunDetail = null;
+  clearInterval(pollTimer);
+  clearInterval(leaseTimer);
+  showBanner("Signed out.", "ok");
+  showWho();
+};
+
+$("new-plan-form").onsubmit = async (event) => {
+  event.preventDefault();
+  const name = $("plan-name").value.trim();
+  if (!name) return;
+  try {
+    const made = await api("POST", "/projects", {
+      name,
+      summary: $("plan-summary").value.trim(),
+      spec: $("plan-spec").value,
+    });
+    const project = made && (made.project || made);
+    $("plan-name").value = "";
+    $("plan-summary").value = "";
+    $("plan-spec").value = "";
+    $("new-plan-details").open = false;
+    if (project && project.id) selectedProjectId = project.id;
+    showBanner("Plan created.", "ok");
+    await refreshPlans();
+  } catch (error) {
+    showBanner(error.message, "error");
+  }
+};
+
+$("refresh-schedules").onclick = () => refreshSchedules().catch((e) => showBanner(e.message, "error"));
+$("refresh-runs").onclick = () => refreshSchedules().catch((e) => showBanner(e.message, "error"));
+$("runs-status-filter").onchange = renderRunsList;
+
+$("wf-runs-all").onchange = () => refreshWorkflowRunsOnly();
+$("wf-refresh-runs").onclick = () => refreshWorkflowRunsOnly();
+
+$("wf-add-step").onclick = () => {
+  if (!wfDraft) return;
+  let n = wfDraft.steps.length + 1;
+  let key = "step_" + n;
+  while (wfDraft.steps.some((s) => s.step_key === key)) { n += 1; key = "step_" + n; }
+  const maxX = wfDraft.steps.reduce((m, s) => Math.max(m, s.pos_x), 40);
+  wfDraft.steps.push({
+    step_key: key,
+    name: "Step " + n,
+    agent_name: "builder",
+    prompt_template: "",
+    enter_state: null,
+    is_entry: wfDraft.steps.length === 0,
+    pos_x: wfDraft.steps.length ? maxX + 260 : 40,
+    pos_y: 80,
+  });
+  wfSelectedStepKey = key;
+  markWfDirty(true);
+  renderWorkflowCanvas();
+  renderWorkflowStepEditor();
+  renderWorkflowEdgesEditor();
+};
+
+$("wf-auto-layout").onclick = () => {
+  if (!wfDraft) return;
+  wfDraft.steps.forEach((step, idx) => {
+    step.pos_x = 40 + idx * 265;
+    step.pos_y = 80;
+  });
+  markWfDirty(true);
+  renderWorkflowCanvas();
+};
+
+renderBrandMark();
+applyTheme(currentTheme());
+initScheduleFormControls();
+
+(async () => {
+  if (token) {
+    if (!(await identify())) { token = ""; sessionStorage.removeItem("imk-token"); }
+  } else {
+    await identify();
+  }
+  if (me !== null) await start();
+})();
+</script>
+</body>
+</html>

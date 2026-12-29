@@ -1,0 +1,38 @@
+[package]
+name = "infinite-monkeys"
+description = "Plan, schedule, and multi-agent workflow server with SQLite/Postgres storage, OIDC, long-poll run queue, and remote MCP."
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+dbg_macro = "warn"
+todo = "warn"
+
+[[bin]]
+name = "monkeys"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Its own store, compiled in, so the server needs nothing from the system's SQLite.
+rusqlite = { version = "0.41", features = ["bundled"] }
+# Optional Postgres backend (`--database-url postgres://...`), blocking to match tiny_http.
+postgres = "0.19"
+# A token is shown once; the server keeps only its SHA-256, so a stolen database holds no working token.
+sha2 = "0.10"
+# Tokens and Issue ids are random.
+uuid = { version = "1.29", features = ["v4"] }
+# The HTTP API, over a blocking server, which suits a few agents claiming work.
+tiny_http = "0.12"
+ureq = { version = "3", features = ["json"] }
+jsonwebtoken = "9"
+base64 = "0.22"
