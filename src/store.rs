@@ -21,10 +21,10 @@ const LOGIN_SECS: i64 = 600;
 const SESSION_SECS: i64 = 7 * 24 * 3600;
 
 const ISSUE_COLUMNS: &str = "id, title, body, project, milestone, parent, state, priority, \
-    position, labels, verification, claimed_by, lease_until, created_at, updated_at";
+    position, labels, verification, claimed_by, lease_until, created_at, updated_at, archived_at";
 
 const PROJECT_COLUMNS: &str = "id, name, summary, spec, status, approval_status, approved_by, \
-    approved_at, approval_note, created_by, created_at, updated_at";
+    approved_at, approval_note, created_by, created_at, updated_at, archived_at";
 
 const MILESTONE_COLUMNS: &str =
     "id, project, name, description, position, target_date, created_at, updated_at";
@@ -79,7 +79,8 @@ const V2_TABLES: &str = "
         approval_note TEXT,
         created_by TEXT NOT NULL DEFAULT '',
         created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
+        updated_at INTEGER NOT NULL,
+        archived_at INTEGER
     );
     CREATE TABLE IF NOT EXISTS milestones (
         id TEXT PRIMARY KEY,
@@ -246,6 +247,7 @@ const V2_ISSUE_COLUMNS: &[(&str, &str)] = &[
     ("position", "REAL NOT NULL DEFAULT 0"),
     ("labels", "TEXT NOT NULL DEFAULT '[]'"),
     ("verification", "TEXT NOT NULL DEFAULT ''"),
+    ("archived_at", "INTEGER"),
 ];
 
 const V2_INDEXES: &str = "
@@ -305,6 +307,7 @@ pub struct Project {
     pub created_by: String,
     pub created_at: i64,
     pub updated_at: i64,
+    pub archived_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -345,6 +348,7 @@ pub struct Issue {
     pub lease_until: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
+    pub archived_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -457,6 +461,9 @@ impl Store {
         }
         if version < 6 {
             migrate_v6(&mut connection)?;
+        }
+        if version < 7 {
+            migrate_v7(&mut connection)?;
         }
         Ok(Store {
             db: Db::Sqlite(connection),
@@ -575,8 +582,47 @@ impl Store {
     }
 
     pub fn projects(&self) -> Result<Vec<Project>, WorkError> {
-        let sql = format!("SELECT {PROJECT_COLUMNS} FROM projects ORDER BY created_at, id");
+        self.projects_filtered(false)
+    }
+
+    pub fn projects_filtered(&self, include_archived: bool) -> Result<Vec<Project>, WorkError> {
+        let sql = if include_archived {
+            format!("SELECT {PROJECT_COLUMNS} FROM projects ORDER BY created_at, id")
+        } else {
+            format!(
+                "SELECT {PROJECT_COLUMNS} FROM projects WHERE archived_at IS NULL ORDER BY created_at, id"
+            )
+        };
         Ok(self.db.query_all(&sql, &[], project_from_row)?)
+    }
+
+    pub fn set_project_archived(
+        &self,
+        id: &str,
+        archived: bool,
+        actor: &str,
+        now: i64,
+    ) -> Result<Project, WorkError> {
+        self.project(id)?;
+        let archived_at: Option<i64> = archived.then_some(now);
+        self.db.execute(
+            "UPDATE projects SET archived_at = ?2, updated_at = ?3 WHERE id = ?1",
+            &[id.into(), archived_at.into(), now.into()],
+        )?;
+        let kind = if archived {
+            "project_archived"
+        } else {
+            "project_unarchived"
+        };
+        self.record_event(
+            Some(id),
+            None,
+            actor,
+            kind,
+            &serde_json::json!({ "archived": archived }),
+            now,
+        )?;
+        self.project(id)
     }
 
     pub fn project(&self, id: &str) -> Result<Project, WorkError> {
@@ -813,16 +859,131 @@ impl Store {
     }
 
     pub fn issues(&self) -> Result<Vec<Issue>, WorkError> {
-        let sql = format!("SELECT {ISSUE_COLUMNS} FROM issues ORDER BY created_at, id");
+        self.issues_filtered(false)
+    }
+
+    pub fn issues_filtered(&self, include_archived: bool) -> Result<Vec<Issue>, WorkError> {
+        let sql = if include_archived {
+            format!("SELECT {ISSUE_COLUMNS} FROM issues ORDER BY created_at, id")
+        } else {
+            format!(
+                "SELECT {ISSUE_COLUMNS} FROM issues WHERE archived_at IS NULL ORDER BY created_at, id"
+            )
+        };
         Ok(self.db.query_all(&sql, &[], issue_from_row)?)
     }
 
     pub fn project_issues(&self, project: &str) -> Result<Vec<Issue>, WorkError> {
-        self.project(project)?;
-        let sql = format!(
-            "SELECT {ISSUE_COLUMNS} FROM issues WHERE project = ?1 ORDER BY position, created_at, id"
-        );
-        Ok(self.db.query_all(&sql, &[project.into()], issue_from_row)?)
+        self.project_issues_filtered(project, false)
+    }
+
+    pub fn project_issues_filtered(
+        &self,
+        project_id: &str,
+        include_archived: bool,
+    ) -> Result<Vec<Issue>, WorkError> {
+        self.project(project_id)?;
+        let sql = if include_archived {
+            format!(
+                "SELECT {ISSUE_COLUMNS} FROM issues WHERE project = ?1 ORDER BY position, created_at, id"
+            )
+        } else {
+            format!(
+                "SELECT {ISSUE_COLUMNS} FROM issues WHERE project = ?1 AND archived_at IS NULL ORDER BY position, created_at, id"
+            )
+        };
+        Ok(self
+            .db
+            .query_all(&sql, &[project_id.into()], issue_from_row)?)
+    }
+
+    pub fn set_issue_archived(
+        &self,
+        id: &str,
+        archived: bool,
+        actor: &str,
+        now: i64,
+    ) -> Result<Issue, WorkError> {
+        let current = self.issue(id)?;
+        let archived_at: Option<i64> = archived.then_some(now);
+        self.db.execute(
+            "UPDATE issues SET archived_at = ?2, updated_at = ?3 WHERE id = ?1",
+            &[id.into(), archived_at.into(), now.into()],
+        )?;
+        let kind = if archived {
+            "issue_archived"
+        } else {
+            "issue_unarchived"
+        };
+        self.record_event(
+            current.project.as_deref(),
+            Some(id),
+            actor,
+            kind,
+            &serde_json::json!({ "archived": archived }),
+            now,
+        )?;
+        self.issue(id)
+    }
+
+    /// Archives all non-archived Issues in `done` or `canceled` state, optionally scoped to one project.
+    pub fn archive_done_issues(
+        &self,
+        project_id: Option<&str>,
+        actor: &str,
+        now: i64,
+    ) -> Result<Vec<Issue>, WorkError> {
+        if let Some(pid) = project_id {
+            self.project(pid)?;
+        }
+        self.db.with_transaction(|tx| {
+            let mut candidates = match project_id {
+                Some(pid) => {
+                    let sql = format!(
+                        "SELECT {ISSUE_COLUMNS} FROM issues
+                         WHERE project = ?1 AND archived_at IS NULL AND state IN ('done', 'canceled')
+                         ORDER BY created_at, id"
+                    );
+                    tx.query_all(&sql, &[pid.into()], issue_from_row)?
+                }
+                None => {
+                    let sql = format!(
+                        "SELECT {ISSUE_COLUMNS} FROM issues
+                         WHERE archived_at IS NULL AND state IN ('done', 'canceled')
+                         ORDER BY created_at, id"
+                    );
+                    tx.query_all(&sql, &[], issue_from_row)?
+                }
+            };
+            for issue in &mut candidates {
+                tx.execute(
+                    "UPDATE issues SET archived_at = ?2, updated_at = ?2 WHERE id = ?1",
+                    &[issue.id.as_str().into(), now.into()],
+                )?;
+                let detail = serde_json::to_string(&serde_json::json!({
+                    "archived": true,
+                    "bulk": true,
+                }))
+                .map_err(|error| {
+                    WorkError::Invalid(format!("event detail could not be encoded: {error}"))
+                })?;
+                tx.execute(
+                    "INSERT INTO events (project, issue, actor, kind, detail, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    &[
+                        issue.project.as_deref().into(),
+                        issue.id.as_str().into(),
+                        actor.into(),
+                        "issue_archived".into(),
+                        detail.into(),
+                        now.into(),
+                    ],
+                )?;
+                issue.archived_at = Some(now);
+                issue.updated_at = now;
+            }
+            Ok(candidates)
+        })
     }
 
     pub fn issue(&self, id: &str) -> Result<Issue, WorkError> {
@@ -1351,6 +1512,29 @@ fn migrate_v6(connection: &mut Connection) -> Result<(), WorkError> {
     Ok(())
 }
 
+fn migrate_v7(connection: &mut Connection) -> Result<(), WorkError> {
+    let tx = connection.transaction()?;
+    let project_cols: HashSet<String> = {
+        let mut statement = tx.prepare("PRAGMA table_info(projects)")?;
+        let mapped = statement.query_map([], |row| row.get::<_, String>(1))?;
+        mapped.collect::<Result<HashSet<_>, _>>()?
+    };
+    if !project_cols.contains("archived_at") {
+        tx.execute_batch("ALTER TABLE projects ADD COLUMN archived_at INTEGER;")?;
+    }
+    let issue_cols: HashSet<String> = {
+        let mut statement = tx.prepare("PRAGMA table_info(issues)")?;
+        let mapped = statement.query_map([], |row| row.get::<_, String>(1))?;
+        mapped.collect::<Result<HashSet<_>, _>>()?
+    };
+    if !issue_cols.contains("archived_at") {
+        tx.execute_batch("ALTER TABLE issues ADD COLUMN archived_at INTEGER;")?;
+    }
+    tx.pragma_update(None, "user_version", 7)?;
+    tx.commit()?;
+    Ok(())
+}
+
 pub(crate) fn parse_col<T>(parsed: Result<T, WorkError>) -> Result<T, DbError> {
     parsed.map_err(|error| DbError::Message(error.to_string()))
 }
@@ -1390,6 +1574,7 @@ fn project_from_row(row: &DbRow) -> Result<Project, DbError> {
         created_by: row.get_string(9)?,
         created_at: row.get_i64(10)?,
         updated_at: row.get_i64(11)?,
+        archived_at: row.get_opt_i64(12)?,
     })
 }
 
@@ -1425,6 +1610,7 @@ fn issue_from_row(row: &DbRow) -> Result<Issue, DbError> {
         lease_until: row.get_opt_i64(12)?,
         created_at: row.get_i64(13)?,
         updated_at: row.get_i64(14)?,
+        archived_at: row.get_opt_i64(15)?,
     })
 }
 
@@ -1662,8 +1848,8 @@ mod tests {
             .unwrap();
         // v3 adds runs.step_order, v4 adds workflow_edges.max_traversals and runs.via_edge_id,
         // v5 adds schedules.{workflow_id, event_kind, mention_filter} and webhooks,
-        // and v6 adds workflow_steps.step_kind.
-        assert_eq!(v, 6);
+        // v6 adds workflow_steps.step_kind, and v7 adds archived_at to projects and issues.
+        assert_eq!(v, 7);
         store.health_check().unwrap();
 
         let issue = store.issue("WORK-old1").unwrap();
@@ -1758,6 +1944,18 @@ mod tests {
             })
             .unwrap();
         assert!(step_cols.iter().any(|name| name == "step_kind"));
+
+        let project_cols = store
+            .db()
+            .query_all("PRAGMA table_info(projects)", &[], |row| row.get_string(1))
+            .unwrap();
+        assert!(project_cols.iter().any(|name| name == "archived_at"));
+
+        let issue_cols = store
+            .db()
+            .query_all("PRAGMA table_info(issues)", &[], |row| row.get_string(1))
+            .unwrap();
+        assert!(issue_cols.iter().any(|name| name == "archived_at"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2021,5 +2219,203 @@ mod tests {
             vec![event.clone()]
         );
         assert_eq!(store.events_for_issue(&issue.id).unwrap(), vec![event]);
+    }
+
+    #[test]
+    fn projects_and_issues_archive_unarchive_and_filter_properly() {
+        let store = Store::in_memory().unwrap();
+        let p_active = store
+            .create_project("Active", "", "", "sam", 1_000)
+            .unwrap();
+        let p_arch = store.create_project("Old", "", "", "sam", 1_010).unwrap();
+
+        let i_active = store
+            .create_issue_in(
+                &IssueDraft {
+                    title: "Open",
+                    project: Some(&p_active.id),
+                    ..IssueDraft::default()
+                },
+                1_020,
+            )
+            .unwrap();
+        let i_arch = store
+            .create_issue_in(
+                &IssueDraft {
+                    title: "Hidden",
+                    project: Some(&p_active.id),
+                    ..IssueDraft::default()
+                },
+                1_030,
+            )
+            .unwrap();
+
+        // Archive and unarchive project.
+        let archived_p = store
+            .set_project_archived(&p_arch.id, true, "sam", 1_100)
+            .unwrap();
+        assert_eq!(archived_p.archived_at, Some(1_100));
+        assert_eq!(store.projects().unwrap().len(), 1);
+        assert_eq!(store.projects().unwrap()[0].id, p_active.id);
+        assert_eq!(store.projects_filtered(true).unwrap().len(), 2);
+        assert_eq!(
+            store
+                .events_for_project(&p_arch.id)
+                .unwrap()
+                .last()
+                .unwrap()
+                .kind,
+            "project_archived"
+        );
+
+        let restored_p = store
+            .set_project_archived(&p_arch.id, false, "sam", 1_150)
+            .unwrap();
+        assert_eq!(restored_p.archived_at, None);
+        assert_eq!(store.projects().unwrap().len(), 2);
+        assert_eq!(
+            store
+                .events_for_project(&p_arch.id)
+                .unwrap()
+                .last()
+                .unwrap()
+                .kind,
+            "project_unarchived"
+        );
+
+        // Archive and unarchive issue.
+        let archived_i = store
+            .set_issue_archived(&i_arch.id, true, "sam", 1_200)
+            .unwrap();
+        assert_eq!(archived_i.archived_at, Some(1_200));
+        assert_eq!(store.issues().unwrap().len(), 1);
+        assert_eq!(store.issues().unwrap()[0].id, i_active.id);
+        assert_eq!(store.issues_filtered(true).unwrap().len(), 2);
+        assert_eq!(store.project_issues(&p_active.id).unwrap().len(), 1);
+        assert_eq!(
+            store
+                .project_issues_filtered(&p_active.id, true)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            store
+                .events_for_issue(&i_arch.id)
+                .unwrap()
+                .last()
+                .unwrap()
+                .kind,
+            "issue_archived"
+        );
+
+        let restored_i = store
+            .set_issue_archived(&i_arch.id, false, "sam", 1_250)
+            .unwrap();
+        assert_eq!(restored_i.archived_at, None);
+        assert_eq!(store.issues().unwrap().len(), 2);
+        assert_eq!(
+            store
+                .events_for_issue(&i_arch.id)
+                .unwrap()
+                .last()
+                .unwrap()
+                .kind,
+            "issue_unarchived"
+        );
+    }
+
+    #[test]
+    fn archive_done_issues_handles_project_scope_and_global_scope() {
+        let store = Store::in_memory().unwrap();
+        let p1 = store.create_project("P1", "", "", "sam", 1_000).unwrap();
+        let p2 = store.create_project("P2", "", "", "sam", 1_000).unwrap();
+
+        let p1_todo = store
+            .create_issue_in(
+                &IssueDraft {
+                    title: "P1 todo",
+                    project: Some(&p1.id),
+                    state: Some(IssueState::Todo),
+                    ..IssueDraft::default()
+                },
+                1_000,
+            )
+            .unwrap();
+        let p1_done = store
+            .create_issue_in(
+                &IssueDraft {
+                    title: "P1 done",
+                    project: Some(&p1.id),
+                    state: Some(IssueState::Done),
+                    ..IssueDraft::default()
+                },
+                1_010,
+            )
+            .unwrap();
+        let p1_canceled = store
+            .create_issue_in(
+                &IssueDraft {
+                    title: "P1 canceled",
+                    project: Some(&p1.id),
+                    state: Some(IssueState::Canceled),
+                    ..IssueDraft::default()
+                },
+                1_020,
+            )
+            .unwrap();
+        let p2_done = store
+            .create_issue_in(
+                &IssueDraft {
+                    title: "P2 done",
+                    project: Some(&p2.id),
+                    state: Some(IssueState::Done),
+                    ..IssueDraft::default()
+                },
+                1_030,
+            )
+            .unwrap();
+        let global_canceled = store
+            .create_issue_in(
+                &IssueDraft {
+                    title: "Global canceled",
+                    state: Some(IssueState::Canceled),
+                    ..IssueDraft::default()
+                },
+                1_040,
+            )
+            .unwrap();
+
+        // Scoped to p1: archives p1_done and p1_canceled only.
+        let archived_p1 = store
+            .archive_done_issues(Some(&p1.id), "sam", 1_100)
+            .unwrap();
+        let p1_ids: Vec<_> = archived_p1.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(p1_ids, vec![p1_done.id.as_str(), p1_canceled.id.as_str()]);
+        assert!(archived_p1.iter().all(|i| i.archived_at == Some(1_100)));
+        assert_eq!(store.project_issues(&p1.id).unwrap().len(), 1);
+        assert_eq!(store.project_issues(&p1.id).unwrap()[0].id, p1_todo.id);
+        assert_eq!(store.project_issues(&p2.id).unwrap().len(), 1);
+
+        // Global: archives p2_done and global_canceled, skipping already-archived p1 issues and p1_todo.
+        let archived_all = store.archive_done_issues(None, "sam", 1_200).unwrap();
+        let all_ids: Vec<_> = archived_all.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(
+            all_ids,
+            vec![p2_done.id.as_str(), global_canceled.id.as_str()]
+        );
+        assert_eq!(store.issues().unwrap().len(), 1);
+        assert_eq!(store.issues().unwrap()[0].id, p1_todo.id);
+        assert_eq!(store.issues_filtered(true).unwrap().len(), 5);
+
+        assert_eq!(
+            store
+                .events_for_issue(&p2_done.id)
+                .unwrap()
+                .last()
+                .unwrap()
+                .kind,
+            "issue_archived"
+        );
     }
 }

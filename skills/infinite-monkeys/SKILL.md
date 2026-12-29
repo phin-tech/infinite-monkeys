@@ -37,6 +37,7 @@ monkeys plan create --file <path|->         # pass `-` to read plan JSON from st
 monkeys plan approve <id> [--status approved|changes_requested] [--note <text>]
 monkeys plan next <id> [--lease <secs>] [--force]
 monkeys plan export <id>                    # raw Markdown unless --json
+monkeys plan archive <id> [--unarchive]
 ```
 
 ### Issues
@@ -56,6 +57,8 @@ monkeys issue complete <id> [--check-all] [--verification <text>] \
 monkeys issue comment <id> <body...>
 monkeys issue attach <id> <url> [--label <l>]
 monkeys issue link <id> <blocks|related|duplicate> <other-id>
+monkeys issue archive <id> [--unarchive]
+monkeys issue archive-done [--project <id>]
 ```
 
 ### Runs

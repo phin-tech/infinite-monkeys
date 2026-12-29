@@ -722,6 +722,43 @@ fn handle_tools_list() -> Value {
             }),
         ),
         tool_def(
+            "archive_project",
+            "Archive or unarchive a project.",
+            false,
+            json!({
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "Project id (e.g. PRJ-...)." },
+                    "archived": { "type": "boolean", "description": "True to archive (default), false to unarchive." },
+                },
+                "required": ["project"],
+            }),
+        ),
+        tool_def(
+            "archive_issue",
+            "Archive or unarchive an issue.",
+            false,
+            json!({
+                "type": "object",
+                "properties": {
+                    "issue": { "type": "string", "description": "Issue id (e.g. WORK-...)." },
+                    "archived": { "type": "boolean", "description": "True to archive (default), false to unarchive." },
+                },
+                "required": ["issue"],
+            }),
+        ),
+        tool_def(
+            "archive_done",
+            "Archive all non-archived done and canceled issues, optionally scoped to one project.",
+            false,
+            json!({
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "Optional project id to scope archiving to." },
+                },
+            }),
+        ),
+        tool_def(
             "finish_run",
             "Finish an active run held by the calling agent, reporting outcome, optional comment/error, and token usage/cost.",
             false,
@@ -1149,6 +1186,32 @@ fn dispatch_tool(
                 Some(run) => serde_json::to_value(run).map_err(err_text),
                 None => Ok(json!({ "run": null })),
             }
+        }
+        "archive_project" => {
+            let project_id = req_str(args, "project")?;
+            let archived = opt_bool(args, "archived")?.unwrap_or(true);
+            let project = store
+                .set_project_archived(project_id, archived, agent, now)
+                .map_err(err_text)?;
+            serde_json::to_value(project).map_err(err_text)
+        }
+        "archive_issue" => {
+            let issue_id = req_str(args, "issue")?;
+            let archived = opt_bool(args, "archived")?.unwrap_or(true);
+            let issue = store
+                .set_issue_archived(issue_id, archived, agent, now)
+                .map_err(err_text)?;
+            serde_json::to_value(issue).map_err(err_text)
+        }
+        "archive_done" => {
+            let project_id = opt_str(args, "project")?;
+            let issues = store
+                .archive_done_issues(project_id, agent, now)
+                .map_err(err_text)?;
+            Ok(json!({
+                "archived": issues.len(),
+                "issues": issues,
+            }))
         }
         "finish_run" => {
             let run_id = req_str(args, "run_id")?;
@@ -1978,10 +2041,13 @@ mod tests {
             "signal_workflow_run",
             "next_run",
             "finish_run",
+            "archive_project",
+            "archive_issue",
+            "archive_done",
         ] {
             assert!(names.contains(expected), "missing tool {expected}");
         }
-        assert_eq!(tools.len(), 32);
+        assert_eq!(tools.len(), 35);
 
         // create_plan
         let (is_err, created) = call_tool(
@@ -2391,5 +2457,79 @@ mod tests {
         );
         assert!(!is_err, "comment_issue failed: {comment}");
         assert_eq!(comment["triggered_runs"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn archive_tools_work_via_mcp() {
+        let store = Store::in_memory().unwrap();
+        let plan = plan::create_plan(
+            &store,
+            &serde_json::from_value(json!({ "name": "MCP Archive", "issues": [] })).unwrap(),
+            "admin",
+            NOW,
+        )
+        .unwrap();
+        let project_id = plan.project.id;
+
+        let (_, i_open) = call_tool(
+            &store,
+            "admin",
+            "create_issue",
+            json!({ "title": "Open", "project": project_id }),
+        );
+        let (_, i_done) = call_tool(
+            &store,
+            "admin",
+            "create_issue",
+            json!({ "title": "Done", "project": project_id, "state": "done" }),
+        );
+        let open_id = i_open["id"].as_str().unwrap().to_string();
+        let done_id = i_done["id"].as_str().unwrap().to_string();
+
+        let (is_err, done_res) = call_tool(
+            &store,
+            "admin",
+            "archive_done",
+            json!({ "project": project_id }),
+        );
+        assert!(!is_err, "archive_done failed: {done_res}");
+        assert_eq!(done_res["archived"], 1);
+        assert_eq!(done_res["issues"][0]["id"], done_id);
+
+        let (is_err, arch_i) = call_tool(
+            &store,
+            "admin",
+            "archive_issue",
+            json!({ "issue": open_id }),
+        );
+        assert!(!is_err, "archive_issue failed: {arch_i}");
+        assert_eq!(arch_i["archived_at"], NOW);
+
+        let (is_err, unarch_i) = call_tool(
+            &store,
+            "admin",
+            "archive_issue",
+            json!({ "issue": open_id, "archived": false }),
+        );
+        assert!(!is_err, "archive_issue unarchive failed: {unarch_i}");
+        assert!(unarch_i["archived_at"].is_null());
+
+        let (is_err, arch_p) = call_tool(
+            &store,
+            "admin",
+            "archive_project",
+            json!({ "project": project_id }),
+        );
+        assert!(!is_err, "archive_project failed: {arch_p}");
+        assert_eq!(arch_p["archived_at"], NOW);
+
+        let (is_err, unarch_p) = call_tool(
+            &store,
+            "admin",
+            "archive_project",
+            json!({ "project": project_id, "archived": false }),
+        );
+        assert!(!is_err, "archive_project unarchive failed: {unarch_p}");
+        assert!(unarch_p["archived_at"].is_null());
     }
 }

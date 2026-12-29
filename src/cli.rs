@@ -41,6 +41,7 @@ client commands:
   plan approve <id> [--status approved|changes_requested] [--note <text>]
   plan next <id> [--lease <secs>] [--force]
   plan export <id>
+  plan archive <id> [--unarchive]
   issue list
   issue show <id>
   issue create <title> [--body <text>] [--project <id>] [--milestone <id>]
@@ -55,6 +56,8 @@ client commands:
   issue comment <id> <body...>
   issue attach <id> <url> [--label <l>]
   issue link <id> <blocks|related|duplicate> <other-id>
+  issue archive <id> [--unarchive]
+  issue archive-done [--project <id>]
   run list [--agent <a>] [--status <s>] [--limit <n>]
   run next [--lease <secs>] [--wait <secs>]
   run renew <id> [--lease <secs>]
@@ -113,6 +116,10 @@ enum Command {
     PlanExport {
         id: String,
     },
+    PlanArchive {
+        id: String,
+        archived: bool,
+    },
     IssueList,
     IssueShow {
         id: String,
@@ -169,6 +176,13 @@ enum Command {
         id: String,
         kind: String,
         other: String,
+    },
+    IssueArchive {
+        id: String,
+        archived: bool,
+    },
+    IssueArchiveDone {
+        project: Option<String>,
     },
     RunList {
         agent: Option<String>,
@@ -586,7 +600,7 @@ fn parse_f64_value(raw: &str, flag: &str) -> anyhow::Result<f64> {
 
 fn parse_plan(args: &[String]) -> anyhow::Result<Command> {
     let Some(sub) = args.first().map(String::as_str) else {
-        bail!("usage: monkeys plan <list|show|status|create|approve|next|export> ...");
+        bail!("usage: monkeys plan <list|show|status|create|approve|next|export|archive> ...");
     };
     let tail = &args[1..];
     match sub {
@@ -679,8 +693,25 @@ fn parse_plan(args: &[String]) -> anyhow::Result<Command> {
                 force,
             })
         }
+        "archive" => {
+            let Some(id) = tail.first() else {
+                bail!("usage: monkeys plan archive <id> [--unarchive]");
+            };
+            let mut archived = true;
+            for arg in &tail[1..] {
+                if arg == "--unarchive" {
+                    archived = false;
+                } else {
+                    bail!("unknown option '{arg}' for `plan archive`");
+                }
+            }
+            Ok(Command::PlanArchive {
+                id: id.clone(),
+                archived,
+            })
+        }
         _ => bail!(
-            "unknown `plan` subcommand '{sub}'; expected list, show, status, create, approve, next, or export"
+            "unknown `plan` subcommand '{sub}'; expected list, show, status, create, approve, next, export, or archive"
         ),
     }
 }
@@ -688,7 +719,7 @@ fn parse_plan(args: &[String]) -> anyhow::Result<Command> {
 fn parse_issue(args: &[String]) -> anyhow::Result<Command> {
     let Some(sub) = args.first().map(String::as_str) else {
         bail!(
-            "usage: monkeys issue <list|show|create|update|claim|renew|release|check|complete|comment|attach|link> ..."
+            "usage: monkeys issue <list|show|create|update|claim|renew|release|check|complete|comment|attach|link|archive|archive-done> ..."
         );
     };
     let tail = &args[1..];
@@ -932,8 +963,38 @@ fn parse_issue(args: &[String]) -> anyhow::Result<Command> {
                 other: other.clone(),
             })
         }
+        "archive" => {
+            let Some(id) = tail.first() else {
+                bail!("usage: monkeys issue archive <id> [--unarchive]");
+            };
+            let mut archived = true;
+            for arg in &tail[1..] {
+                if arg == "--unarchive" {
+                    archived = false;
+                } else {
+                    bail!("unknown option '{arg}' for `issue archive`");
+                }
+            }
+            Ok(Command::IssueArchive {
+                id: id.clone(),
+                archived,
+            })
+        }
+        "archive-done" => {
+            let mut project = None;
+            let mut i = 0;
+            while i < tail.len() {
+                let arg = tail[i].as_str();
+                if arg == "--project" || arg.starts_with("--project=") {
+                    project = Some(take_value(tail, &mut i, "--project")?);
+                } else {
+                    bail!("unknown option '{arg}' for `issue archive-done`");
+                }
+            }
+            Ok(Command::IssueArchiveDone { project })
+        }
         _ => bail!(
-            "unknown `issue` subcommand '{sub}'; expected list, show, create, update, claim, renew, release, check, complete, comment, attach, or link"
+            "unknown `issue` subcommand '{sub}'; expected list, show, create, update, claim, renew, release, check, complete, comment, attach, link, archive, or archive-done"
         ),
     }
 }
@@ -1323,6 +1384,10 @@ fn execute(client: &Client, command: &Command) -> anyhow::Result<Value> {
         Command::PlanExport { id } => {
             client.get(&format!("/projects/{}/export", encode_segment(id)), true)
         }
+        Command::PlanArchive { id, archived } => {
+            let action = if *archived { "archive" } else { "unarchive" };
+            client.post(&format!("/projects/{}/{action}", encode_segment(id)), None)
+        }
         Command::IssueList => client.get("/issues", true),
         Command::IssueShow { id } => client.get(&format!("/issues/{}", encode_segment(id)), true),
         Command::IssueCreate {
@@ -1440,6 +1505,17 @@ fn execute(client: &Client, command: &Command) -> anyhow::Result<Value> {
             &format!("/issues/{}/links", encode_segment(id)),
             Some(json!({ "kind": kind, "other": other })),
         ),
+        Command::IssueArchive { id, archived } => {
+            let action = if *archived { "archive" } else { "unarchive" };
+            client.post(&format!("/issues/{}/{action}", encode_segment(id)), None)
+        }
+        Command::IssueArchiveDone { project } => {
+            let mut payload = Map::new();
+            if let Some(project) = project {
+                payload.insert("project".to_string(), json!(project));
+            }
+            client.post("/issues/archive-done", Some(Value::Object(payload)))
+        }
         Command::RunList {
             agent,
             status,
@@ -1809,6 +1885,10 @@ fn format_human(command: &Command, value: &Value) -> String {
                 format!("{md}\n")
             }
         }
+        Command::PlanArchive { archived, .. } | Command::IssueArchive { archived, .. } => {
+            let label = if *archived { "archived" } else { "unarchived" };
+            format!("{}: {label}\n", s(value, "id"))
+        }
         Command::IssueList => {
             let Some(items) = value.as_array() else {
                 return format!("{value}\n");
@@ -1916,6 +1996,26 @@ fn format_human(command: &Command, value: &Value) -> String {
             s(value, "kind"),
             s(value, "other"),
         ),
+        Command::IssueArchiveDone { .. } => {
+            let count = n(value, "archived");
+            if count == 0 {
+                return "no done issues to archive\n".to_string();
+            }
+            let ids: Vec<&str> = value
+                .get("issues")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|i| i.get("id").and_then(Value::as_str))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if ids.is_empty() {
+                format!("archived {count} issue(s)\n")
+            } else {
+                format!("archived {count} issue(s): {}\n", ids.join(", "))
+            }
+        }
         Command::RunList { .. } => {
             let Some(items) = value.as_array() else {
                 return format!("{value}\n");
@@ -2549,6 +2649,83 @@ mod tests {
                 None
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn archive_subcommands_parse_for_plans_and_issues() {
+        let p_arch = parse_invocation(&args(&["plan", "archive", "PRJ-1"]), None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            p_arch.command,
+            Command::PlanArchive {
+                id: "PRJ-1".to_string(),
+                archived: true,
+            }
+        );
+
+        let p_unarch = parse_invocation(
+            &args(&["plan", "archive", "PRJ-1", "--unarchive"]),
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            p_unarch.command,
+            Command::PlanArchive {
+                id: "PRJ-1".to_string(),
+                archived: false,
+            }
+        );
+
+        let i_arch = parse_invocation(&args(&["issue", "archive", "WORK-1"]), None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            i_arch.command,
+            Command::IssueArchive {
+                id: "WORK-1".to_string(),
+                archived: true,
+            }
+        );
+
+        let i_unarch = parse_invocation(
+            &args(&["issue", "archive", "WORK-1", "--unarchive"]),
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            i_unarch.command,
+            Command::IssueArchive {
+                id: "WORK-1".to_string(),
+                archived: false,
+            }
+        );
+
+        let done_all = parse_invocation(&args(&["issue", "archive-done"]), None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            done_all.command,
+            Command::IssueArchiveDone { project: None }
+        );
+
+        let done_proj = parse_invocation(
+            &args(&["issue", "archive-done", "--project", "PRJ-9"]),
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            done_proj.command,
+            Command::IssueArchiveDone {
+                project: Some("PRJ-9".to_string()),
+            }
         );
     }
 }

@@ -47,7 +47,8 @@ const POSTGRES_V2_SCHEMA: &str = "
         approval_note TEXT,
         created_by TEXT NOT NULL DEFAULT '',
         created_at BIGINT NOT NULL,
-        updated_at BIGINT NOT NULL
+        updated_at BIGINT NOT NULL,
+        archived_at BIGINT
     );
     CREATE TABLE IF NOT EXISTS milestones (
         id TEXT PRIMARY KEY,
@@ -74,7 +75,8 @@ const POSTGRES_V2_SCHEMA: &str = "
         claimed_by TEXT,
         lease_until BIGINT,
         created_at BIGINT NOT NULL,
-        updated_at BIGINT NOT NULL
+        updated_at BIGINT NOT NULL,
+        archived_at BIGINT
     );
     CREATE TABLE IF NOT EXISTS comments (
         id BIGSERIAL PRIMARY KEY,
@@ -814,7 +816,7 @@ impl Db {
         }
     }
 
-    /// Creates all v2 tables and indexes in Postgres if version 2 has not yet been applied, then applies v4 through v6 migrations.
+    /// Creates all v2 tables and indexes in Postgres if version 2 has not yet been applied, then applies v4 through v7 migrations.
     pub fn migrate_postgres(&self) -> Result<(), DbError> {
         self.execute_batch(POSTGRES_SCHEMA_MIGRATIONS)?;
         self.with_transaction(|tx| {
@@ -888,6 +890,21 @@ impl Db {
                 tx.execute(
                     "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
                     &[DbVal::Int(6)],
+                )?;
+            }
+            let v7_applied = tx.query_opt(
+                "SELECT version FROM schema_migrations WHERE version = ?1",
+                &[DbVal::Int(7)],
+                |row| row.get_i64(0),
+            )?;
+            if v7_applied.is_none() {
+                tx.execute_batch(
+                    "ALTER TABLE projects ADD COLUMN IF NOT EXISTS archived_at BIGINT;
+                     ALTER TABLE issues ADD COLUMN IF NOT EXISTS archived_at BIGINT;",
+                )?;
+                tx.execute(
+                    "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
+                    &[DbVal::Int(7)],
                 )?;
             }
             Ok::<(), DbError>(())

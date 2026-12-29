@@ -550,6 +550,13 @@ h3 { font-size: 14px; font-weight: 600; margin: 0; color: var(--text); letter-sp
   background: var(--surface-muted);
   border-color: var(--border);
 }
+.pill.archived {
+  color: var(--text-muted);
+  background: var(--surface-muted);
+  border-color: var(--border);
+  font-style: italic;
+}
+.card.archived { opacity: 0.72; }
 
 /* Progress bar */
 .progress {
@@ -1011,7 +1018,12 @@ details.fold > summary:hover { color: var(--text); }
 <!-- TAB 1: PLANS & ISSUES -->
 <main id="view-plans" class="view plans-layout" hidden>
   <section class="plans-rail">
-    <h2>Plans</h2>
+    <div class="between" style="margin-bottom:8px">
+      <h2 style="margin:0">Plans</h2>
+      <label class="meta row" style="gap:4px; cursor:pointer; font-size:11.5px">
+        <input id="show-archived" type="checkbox"> Show archived
+      </label>
+    </div>
     <div id="projects-list"></div>
     <details id="new-plan-details" class="panel fold" style="margin-top:10px; padding:10px 12px">
       <summary>+ New Plan</summary>
@@ -1259,6 +1271,7 @@ let selectedIssueId = null;
 let issueComments = [];
 let issueAttachments = [];
 let showRequestChangesBox = false;
+let showArchived = false;
 
 // Schedules & Runs state
 let schedules = [];
@@ -1596,9 +1609,10 @@ async function start() {
 // ---------------------------------------------------------------------------
 
 async function refreshPlans() {
+  const archQuery = showArchived ? "?include_archived=true" : "";
   const [loadedProjects, loadedIssues] = await Promise.all([
-    api("GET", "/projects"),
-    api("GET", "/issues"),
+    api("GET", "/projects" + archQuery),
+    api("GET", "/issues" + archQuery),
   ]);
   projects = Array.isArray(loadedProjects) ? loadedProjects : [];
   issues = Array.isArray(loadedIssues) ? loadedIssues : [];
@@ -1610,7 +1624,7 @@ async function refreshPlans() {
 
   if (selectedProjectId) {
     const [detailRes, statusRes] = await Promise.allSettled([
-      api("GET", "/projects/" + encodeURIComponent(selectedProjectId)),
+      api("GET", "/projects/" + encodeURIComponent(selectedProjectId) + archQuery),
       api("GET", "/projects/" + encodeURIComponent(selectedProjectId) + "/status"),
     ]);
     selectedProjectDetail = detailRes.status === "fulfilled" ? detailRes.value : null;
@@ -1661,13 +1675,16 @@ function renderProjectsSidebar() {
     const total = counts ? counts.total : 0;
     const pct = total > 0 ? Math.round((done / total) * 100) : 0;
     return el("button", {
-      class: "card" + (selectedProjectId === project.id ? " selected" : ""),
+      class: "card" + (selectedProjectId === project.id ? " selected" : "") + (project.archived_at ? " archived" : ""),
       type: "button",
       onclick: () => selectProject(project.id),
     },
       el("div", { class: "between", style: "margin-bottom:4px" },
         el("span", { class: "title", style: "margin:0" }, project.name),
-        pill(project.approval_status || "draft", project.approval_status || "draft"),
+        el("div", { class: "row", style: "gap:4px; flex-wrap:nowrap" },
+          project.archived_at ? pill("archived", "archived") : null,
+          pill(project.approval_status || "draft", project.approval_status || "draft"),
+        ),
       ),
       el("div", { class: "between", style: "margin-bottom:5px" },
         el("span", { class: "meta mono" }, project.id),
@@ -1692,12 +1709,13 @@ function issueCard(issue, blockedByIds, showProjectTag) {
   const crit = criteriaCounts(issue.body);
   const blockers = blockedByIds || [];
   return el("button", {
-    class: "card" + (issue.id === selectedIssueId ? " selected" : ""),
+    class: "card" + (issue.id === selectedIssueId ? " selected" : "") + (issue.archived_at ? " archived" : ""),
     type: "button",
     onclick: () => selectIssue(issue.id),
   },
     el("div", { class: "row", style: "gap:5px; margin-bottom:4px" },
       pill(issue.state || "todo", issue.state || "todo"),
+      issue.archived_at ? pill("archived", "archived") : null,
       showProjectTag && issue.project ? pill(projectName(issue.project), "accent") : null,
       crit.total > 0 ? el("span", { class: "pill num " + (crit.done === crit.total ? "ok" : "") }, crit.done + "/" + crit.total + " criteria") : null,
       ...blockers.map((bid) => pill("blocked by " + bid, "bad")),
@@ -1761,6 +1779,7 @@ function renderPlansMain() {
   }
 
   // Header & approval controls
+  const doneCount = projIssues.filter((i) => !i.archived_at && (i.state === "done" || i.state === "canceled")).length;
   const noteInput = el("input", { placeholder: "Note explaining requested changes (optional)", style: "flex:1" });
   const approvalButtons = el("div", { class: "row", style: "gap:6px" },
     el("button", {
@@ -1774,6 +1793,16 @@ function renderPlansMain() {
       type: "button",
       onclick: () => { showRequestChangesBox = !showRequestChangesBox; renderPlansMain(); },
     }, "Request changes"),
+    doneCount > 0 ? el("button", {
+      class: "small",
+      type: "button",
+      onclick: () => archiveDoneIssues(project.id),
+    }, "Archive done (" + doneCount + ")") : null,
+    el("button", {
+      class: "small",
+      type: "button",
+      onclick: () => setProjectArchived(project.id, !project.archived_at),
+    }, project.archived_at ? "Unarchive" : "Archive"),
   );
 
   const changesForm = showRequestChangesBox ? el("form", {
@@ -1798,6 +1827,7 @@ function renderPlansMain() {
         el("div", { class: "row", style: "gap:8px; margin-bottom:4px" },
           el("h3", { style: "font-size:18px" }, project.name),
           pill(project.approval_status || "draft", project.approval_status || "draft"),
+          project.archived_at ? pill("archived", "archived") : null,
           el("span", { class: "meta mono" }, project.id),
         ),
         approvalMeta.length ? el("div", { class: "meta", style: "margin-bottom:4px" }, approvalMeta.join(" · ")) : null,
@@ -1931,19 +1961,62 @@ function renderAllIssues(container) {
     ),
   );
 
+  const doneCount = issues.filter((i) => !i.archived_at && (i.state === "done" || i.state === "canceled")).length;
   const filtered = issues
     .slice()
     .reverse()
     .filter((issue) => issueStateFilter === "all" || (issue.state || "todo") === issueStateFilter);
 
   container.replaceChildren(
-    el("h2", {}, "All Issues"),
+    el("div", { class: "between", style: "margin-bottom:8px" },
+      el("h2", { style: "margin:0" }, "All Issues"),
+      el("button", {
+        class: "small",
+        type: "button",
+        disabled: doneCount === 0,
+        onclick: () => archiveDoneIssues(null),
+      }, doneCount > 0 ? "Archive done (" + doneCount + ")" : "Archive done"),
+    ),
     addForm,
     filterRow,
     ...(filtered.length
       ? filtered.map((issue) => issueCard(issue, null, true))
       : [el("p", { class: "meta" }, "No Issues match this filter.")]),
   );
+}
+
+async function setProjectArchived(projectId, archive) {
+  try {
+    const action = archive ? "archive" : "unarchive";
+    await api("POST", "/projects/" + encodeURIComponent(projectId) + "/" + action);
+    showBanner(archive ? "Plan archived." : "Plan unarchived.", "ok");
+    await refreshPlans();
+  } catch (error) {
+    showBanner(error.message, "error");
+  }
+}
+
+async function setIssueArchived(issueId, archive) {
+  try {
+    const action = archive ? "archive" : "unarchive";
+    await api("POST", "/issues/" + encodeURIComponent(issueId) + "/" + action);
+    showBanner(archive ? "Issue archived." : "Issue unarchived.", "ok");
+    await refreshPlans();
+  } catch (error) {
+    showBanner(error.message, "error");
+  }
+}
+
+async function archiveDoneIssues(projectId) {
+  try {
+    const payload = projectId ? { project: projectId } : {};
+    const result = await api("POST", "/issues/archive-done", payload);
+    const count = result && typeof result.archived === "number" ? result.archived : 0;
+    showBanner(count === 0 ? "No done Issues to archive." : "Archived " + count + " done Issue" + (count === 1 ? "" : "s") + ".", "ok");
+    await refreshPlans();
+  } catch (error) {
+    showBanner(error.message, "error");
+  }
 }
 
 async function approveProject(projectId, approvalStatus, note) {
@@ -2016,6 +2089,11 @@ function renderIssueDetail(issue) {
     }, held && !mine ? "Held by " + issue.claimed_by : "Claim"),
     el("button", { class: "small", type: "button", onclick: () => issueLeaseAction("renew", issue), disabled: !mine }, "Renew"),
     el("button", { class: "small", type: "button", onclick: () => issueLeaseAction("release", issue), disabled: !mine }, "Release"),
+    el("button", {
+      class: "small",
+      type: "button",
+      onclick: () => setIssueArchived(issue.id, !issue.archived_at),
+    }, issue.archived_at ? "Unarchive" : "Archive"),
   );
 
   // Interactive acceptance criteria checkboxes
@@ -2121,6 +2199,7 @@ function renderIssueDetail(issue) {
         el("h3", { style: "font-size:17px; margin-bottom:4px" }, issue.title),
         el("div", { class: "row", style: "gap:6px" },
           el("span", { class: "meta mono" }, issue.id),
+          issue.archived_at ? pill("archived", "archived") : null,
           issue.project ? pill(projectName(issue.project), "accent") : null,
           leaseSpan(issue),
         ),
@@ -3756,6 +3835,8 @@ $("logout").onclick = async () => {
   selectedProjectDetail = null;
   issues = [];
   selectedIssueId = null;
+  showArchived = false;
+  if ($("show-archived")) $("show-archived").checked = false;
   schedules = [];
   runs = [];
   webhooks = [];
@@ -3796,6 +3877,10 @@ $("new-plan-form").onsubmit = async (event) => {
 };
 
 $("refresh-schedules").onclick = () => refreshSchedules().catch((e) => showBanner(e.message, "error"));
+$("show-archived").onchange = () => {
+  showArchived = $("show-archived").checked;
+  refreshPlans().catch((e) => showBanner(e.message, "error"));
+};
 $("refresh-webhooks").onclick = () => refreshSchedules().catch((e) => showBanner(e.message, "error"));
 $("refresh-runs").onclick = () => refreshSchedules().catch((e) => showBanner(e.message, "error"));
 $("runs-status-filter").onchange = renderRunsList;

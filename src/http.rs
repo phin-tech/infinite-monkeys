@@ -91,6 +91,12 @@ struct ApprovalRequest {
     note: Option<String>,
 }
 
+#[derive(Deserialize, Default)]
+struct ArchiveDoneRequest {
+    #[serde(default)]
+    project: Option<String>,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -206,26 +212,30 @@ pub fn handle_with_query(
         // ---------------------------------------------------------------------
         // Projects / Plans
         // ---------------------------------------------------------------------
-        ("GET", ["projects"]) => store
-            .projects()
-            .and_then(|projects| {
-                let mut summaries = Vec::with_capacity(projects.len());
-                for project in projects {
-                    let counts = plan::plan_status(store, &project.id, now)?.counts;
-                    summaries.push(ProjectSummary { project, counts });
-                }
-                Ok((200, json!(summaries)))
-            })
-            .map_err(Failure::Work),
+        ("GET", ["projects"]) => {
+            let include_archived = query_bool(query, "include_archived");
+            store
+                .projects_filtered(include_archived)
+                .and_then(|projects| {
+                    let mut summaries = Vec::with_capacity(projects.len());
+                    for project in projects {
+                        let counts = plan::plan_status(store, &project.id, now)?.counts;
+                        summaries.push(ProjectSummary { project, counts });
+                    }
+                    Ok((200, json!(summaries)))
+                })
+                .map_err(Failure::Work)
+        }
         ("POST", ["projects"]) => parse::<CreatePlanInput>(body).and_then(|input| {
             plan::create_plan(store, &input, &agent, now)
                 .map(|created| (201, json!(created)))
                 .map_err(Failure::Work)
         }),
         ("GET", ["projects", id]) => (|| {
+            let include_archived = query_bool(query, "include_archived");
             let project = store.project(id)?;
             let milestones = store.milestones(id)?;
-            let issues = store.project_issues(id)?;
+            let issues = store.project_issues_filtered(id, include_archived)?;
             let links = store.links_for_project(id)?;
             Ok((
                 200,
@@ -238,6 +248,14 @@ pub fn handle_with_query(
             ))
         })()
         .map_err(Failure::Work),
+        ("POST", ["projects", id, "archive"]) => store
+            .set_project_archived(id, true, &agent, now)
+            .map(|project| (200, json!(project)))
+            .map_err(Failure::Work),
+        ("POST", ["projects", id, "unarchive"]) => store
+            .set_project_archived(id, false, &agent, now)
+            .map(|project| (200, json!(project)))
+            .map_err(Failure::Work),
         ("PATCH", ["projects", id]) => parse::<ProjectPatch>(body).and_then(|patch| {
             store
                 .update_project(id, &patch, now)
@@ -302,10 +320,26 @@ pub fn handle_with_query(
         // ---------------------------------------------------------------------
         // Issues
         // ---------------------------------------------------------------------
-        ("GET", ["issues"]) => store
-            .issues()
-            .map(|issues| (200, json!(issues)))
-            .map_err(Failure::Work),
+        ("GET", ["issues"]) => {
+            let include_archived = query_bool(query, "include_archived");
+            store
+                .issues_filtered(include_archived)
+                .map(|issues| (200, json!(issues)))
+                .map_err(Failure::Work)
+        }
+        ("POST", ["issues", "archive-done"]) => {
+            let req = if body.trim().is_empty() {
+                Ok(ArchiveDoneRequest::default())
+            } else {
+                parse::<ArchiveDoneRequest>(body)
+            };
+            req.and_then(|req| {
+                store
+                    .archive_done_issues(req.project.as_deref(), &agent, now)
+                    .map(|issues| (200, json!({ "archived": issues.len(), "issues": issues })))
+                    .map_err(Failure::Work)
+            })
+        }
         ("POST", ["issues"]) => parse::<NewIssue>(body).and_then(|new| {
             let issue = store
                 .create_issue_in(
@@ -364,6 +398,14 @@ pub fn handle_with_query(
         }),
         ("POST", ["issues", id, "release"]) => store
             .release(id, &agent, now)
+            .map(|issue| (200, json!(issue)))
+            .map_err(Failure::Work),
+        ("POST", ["issues", id, "archive"]) => store
+            .set_issue_archived(id, true, &agent, now)
+            .map(|issue| (200, json!(issue)))
+            .map_err(Failure::Work),
+        ("POST", ["issues", id, "unarchive"]) => store
+            .set_issue_archived(id, false, &agent, now)
             .map(|issue| (200, json!(issue)))
             .map_err(Failure::Work),
         ("POST", ["issues", id, "check"]) => parse::<CheckItemRequest>(body).and_then(|req| {
@@ -758,6 +800,11 @@ pub(crate) fn query_param(query: &str, name: &str) -> Option<String> {
         .filter_map(|pair| pair.split_once('='))
         .find(|(key, _)| *key == name)
         .map(|(_, value)| percent_decode(value))
+}
+
+pub(crate) fn query_bool(query: &str, name: &str) -> bool {
+    query_param(query, name)
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
 }
 
 pub(crate) fn percent_decode(value: &str) -> String {
@@ -1589,5 +1636,166 @@ mod tests {
         .reply;
         assert_eq!(runs.status, 200);
         assert_eq!(runs.body.as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn archiving_projects_issues_and_done_items_works_over_http() {
+        let (store, builder, _) = setup();
+        let p = call(
+            &store,
+            "POST",
+            "/projects",
+            &builder,
+            &json!({ "name": "Archive Plan", "issues": [] }).to_string(),
+        );
+        assert_eq!(p.status, 201);
+        let project_id = p.body["project"]["id"].as_str().unwrap().to_string();
+
+        let i_open = call(
+            &store,
+            "POST",
+            "/issues",
+            &builder,
+            &json!({ "title": "Open", "project": project_id }).to_string(),
+        );
+        let i_done = call(
+            &store,
+            "POST",
+            "/issues",
+            &builder,
+            &json!({ "title": "Done", "project": project_id, "state": "done" }).to_string(),
+        );
+        let i_canceled = call(
+            &store,
+            "POST",
+            "/issues",
+            &builder,
+            &json!({ "title": "Canceled", "state": "canceled" }).to_string(),
+        );
+        let open_id = i_open.body["id"].as_str().unwrap().to_string();
+        let done_id = i_done.body["id"].as_str().unwrap().to_string();
+        let canceled_id = i_canceled.body["id"].as_str().unwrap().to_string();
+
+        // Archive done scoped to project.
+        let bulk_p = call(
+            &store,
+            "POST",
+            "/issues/archive-done",
+            &builder,
+            &json!({ "project": project_id }).to_string(),
+        );
+        assert_eq!(bulk_p.status, 200);
+        assert_eq!(bulk_p.body["archived"], 1);
+        assert_eq!(bulk_p.body["issues"][0]["id"], done_id);
+
+        // Default GET hides archived issue; include_archived=true reveals it.
+        let proj_default = call(
+            &store,
+            "GET",
+            &format!("/projects/{project_id}"),
+            &builder,
+            "",
+        );
+        assert_eq!(proj_default.body["issues"].as_array().unwrap().len(), 1);
+        let proj_all = handle_with_query(
+            &store,
+            "GET",
+            &format!("/projects/{project_id}"),
+            "include_archived=true",
+            Some(&builder),
+            None,
+            "",
+            NOW,
+        )
+        .reply;
+        assert_eq!(proj_all.body["issues"].as_array().unwrap().len(), 2);
+
+        // Global archive-done archives canceled issue.
+        let bulk_all = call(&store, "POST", "/issues/archive-done", &builder, "");
+        assert_eq!(bulk_all.status, 200);
+        assert_eq!(bulk_all.body["archived"], 1);
+        assert_eq!(bulk_all.body["issues"][0]["id"], canceled_id);
+
+        // Single issue archive/unarchive.
+        let arch_open = call(
+            &store,
+            "POST",
+            &format!("/issues/{open_id}/archive"),
+            &builder,
+            "",
+        );
+        assert_eq!(arch_open.status, 200);
+        assert_eq!(arch_open.body["archived_at"], NOW);
+        assert_eq!(
+            call(&store, "GET", "/issues", &builder, "")
+                .body
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+        let issues_all = handle_with_query(
+            &store,
+            "GET",
+            "/issues",
+            "include_archived=true",
+            Some(&builder),
+            None,
+            "",
+            NOW,
+        )
+        .reply;
+        assert_eq!(issues_all.body.as_array().unwrap().len(), 3);
+
+        let unarch_open = call(
+            &store,
+            "POST",
+            &format!("/issues/{open_id}/unarchive"),
+            &builder,
+            "",
+        );
+        assert_eq!(unarch_open.status, 200);
+        assert!(unarch_open.body["archived_at"].is_null());
+
+        // Project archive/unarchive.
+        let arch_proj = call(
+            &store,
+            "POST",
+            &format!("/projects/{project_id}/archive"),
+            &builder,
+            "",
+        );
+        assert_eq!(arch_proj.status, 200);
+        assert_eq!(arch_proj.body["archived_at"], NOW);
+        assert_eq!(
+            call(&store, "GET", "/projects", &builder, "")
+                .body
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+        let projs_all = handle_with_query(
+            &store,
+            "GET",
+            "/projects",
+            "include_archived=true",
+            Some(&builder),
+            None,
+            "",
+            NOW,
+        )
+        .reply;
+        assert_eq!(projs_all.body.as_array().unwrap().len(), 1);
+
+        let unarch_proj = call(
+            &store,
+            "POST",
+            &format!("/projects/{project_id}/unarchive"),
+            &builder,
+            "",
+        );
+        assert_eq!(unarch_proj.status, 200);
+        assert!(unarch_proj.body["archived_at"].is_null());
     }
 }
