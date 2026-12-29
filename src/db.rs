@@ -17,7 +17,7 @@ use rusqlite::{Connection, params_from_iter};
 
 use crate::state::{
     ApprovalStatus, IssueState, LinkKind, ProjectStatus, RunOutcome, RunStatus, ScheduleKind,
-    WorkflowRunStatus,
+    TriggerEventKind, WebhookSource, WorkflowRunStatus,
 };
 
 static NEXT_TX_ID: AtomicU64 = AtomicU64::new(1);
@@ -136,8 +136,26 @@ const POSTGRES_V2_SCHEMA: &str = "
         agent_name TEXT NOT NULL,
         prompt_template TEXT NOT NULL DEFAULT '',
         webhook_url TEXT,
+        workflow_id TEXT REFERENCES workflows(id) ON DELETE SET NULL,
+        event_kind TEXT,
+        mention_filter TEXT,
         last_run_at BIGINT,
         next_run_at BIGINT,
+        created_by TEXT NOT NULL,
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS webhooks (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        enabled BIGINT NOT NULL DEFAULT 1,
+        source TEXT NOT NULL DEFAULT 'generic',
+        signing_secret TEXT NOT NULL,
+        project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+        label_filter TEXT,
+        workflow_id TEXT REFERENCES workflows(id) ON DELETE SET NULL,
+        agent_name TEXT,
+        prompt_template TEXT NOT NULL DEFAULT '',
         created_by TEXT NOT NULL,
         created_at BIGINT NOT NULL,
         updated_at BIGINT NOT NULL
@@ -361,6 +379,8 @@ impl_state_enum_into_dbval!(
     ApprovalStatus,
     LinkKind,
     ScheduleKind,
+    TriggerEventKind,
+    WebhookSource,
     RunStatus,
     RunOutcome,
     WorkflowRunStatus,
@@ -792,7 +812,7 @@ impl Db {
         }
     }
 
-    /// Creates all v2 tables and indexes in Postgres if version 2 has not yet been applied, then applies v4 columns.
+    /// Creates all v2 tables and indexes in Postgres if version 2 has not yet been applied, then applies v4 and v5 migrations.
     pub fn migrate_postgres(&self) -> Result<(), DbError> {
         self.execute_batch(POSTGRES_SCHEMA_MIGRATIONS)?;
         self.with_transaction(|tx| {
@@ -821,6 +841,37 @@ impl Db {
                 tx.execute(
                     "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
                     &[DbVal::Int(4)],
+                )?;
+            }
+            let v5_applied = tx.query_opt(
+                "SELECT version FROM schema_migrations WHERE version = ?1",
+                &[DbVal::Int(5)],
+                |row| row.get_i64(0),
+            )?;
+            if v5_applied.is_none() {
+                tx.execute_batch(
+                    "ALTER TABLE schedules ADD COLUMN IF NOT EXISTS workflow_id TEXT REFERENCES workflows(id) ON DELETE SET NULL;
+                     ALTER TABLE schedules ADD COLUMN IF NOT EXISTS event_kind TEXT;
+                     ALTER TABLE schedules ADD COLUMN IF NOT EXISTS mention_filter TEXT;
+                     CREATE TABLE IF NOT EXISTS webhooks (
+                         id TEXT PRIMARY KEY,
+                         name TEXT NOT NULL,
+                         enabled BIGINT NOT NULL DEFAULT 1,
+                         source TEXT NOT NULL DEFAULT 'generic',
+                         signing_secret TEXT NOT NULL,
+                         project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+                         label_filter TEXT,
+                         workflow_id TEXT REFERENCES workflows(id) ON DELETE SET NULL,
+                         agent_name TEXT,
+                         prompt_template TEXT NOT NULL DEFAULT '',
+                         created_by TEXT NOT NULL,
+                         created_at BIGINT NOT NULL,
+                         updated_at BIGINT NOT NULL
+                     );",
+                )?;
+                tx.execute(
+                    "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
+                    &[DbVal::Int(5)],
                 )?;
             }
             Ok::<(), DbError>(())

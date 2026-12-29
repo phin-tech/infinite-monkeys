@@ -27,6 +27,7 @@ mod oidc;
 mod plan;
 mod state;
 mod store;
+mod webhooks;
 
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
@@ -228,16 +229,35 @@ fn handle_request(mut request: tiny_http::Request, shared: &SharedStore, sign_in
             drop(locked);
             response
         } else {
-            let mut outcome = http::handle_with_query(
-                &locked,
-                &method,
-                &path,
-                &query,
-                authorization.as_deref(),
-                cookie.as_deref(),
-                &body,
-                now(),
-            );
+            let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+            let mut outcome = if method == "POST"
+                && let ["webhooks", id, "receive"] = segments.as_slice()
+            {
+                let github_sig = header_value(&request, "X-Hub-Signature-256");
+                let github_event = header_value(&request, "X-GitHub-Event");
+                let linear_sig = header_value(&request, "Linear-Signature");
+                let monkeys_sig = header_value(&request, "X-Monkeys-Signature");
+                let secret_header = header_value(&request, "X-Webhook-Secret");
+                let headers = webhooks::WebhookHeaders {
+                    github_sig: github_sig.as_deref(),
+                    github_event: github_event.as_deref(),
+                    linear_sig: linear_sig.as_deref(),
+                    monkeys_sig: monkeys_sig.as_deref(),
+                    secret_header: secret_header.as_deref(),
+                };
+                http::handle_webhook_receive(&locked, id, &headers, &body, now())
+            } else {
+                http::handle_with_query(
+                    &locked,
+                    &method,
+                    &path,
+                    &query,
+                    authorization.as_deref(),
+                    cookie.as_deref(),
+                    &body,
+                    now(),
+                )
+            };
             let wait_secs = http::long_poll_wait_seconds(&method, &path, &query, &body);
             if wait_secs > 0 && http::is_empty_claim_reply(&outcome.reply) {
                 let deadline = Instant::now() + Duration::from_secs(wait_secs);

@@ -8,6 +8,7 @@ use crate::automation::{self, FinishRunInput, Run, ScheduleInput, SchedulePatch,
 use crate::plan::{self, AddStepsInput, CompleteStepInput, CreatePlanInput, PlanCounts};
 use crate::state::{ApprovalStatus, IssueState, LinkKind, RunStatus};
 use crate::store::{IssueDraft, IssuePatch, Project, ProjectPatch, Store, WorkError};
+use crate::webhooks::{self, WebhookHeaders, WebhookInput, WebhookPatch};
 
 /// The web page at `/`, which talks to this same API with the token its user pastes in or their session cookie.
 pub const PAGE: &str = include_str!("web/index.html");
@@ -248,10 +249,15 @@ pub fn handle_with_query(
             .map(|markdown| (200, json!({ "markdown": markdown })))
             .map_err(Failure::Work),
         ("POST", ["projects", id, "approve"]) => parse::<ApprovalRequest>(body).and_then(|req| {
-            store
+            let project = store
                 .set_project_approval(id, req.status, &agent, req.note.as_deref(), now)
-                .map(|project| (200, json!(project)))
-                .map_err(Failure::Work)
+                .map_err(Failure::Work)?;
+            if req.status == ApprovalStatus::Approved {
+                let triggered =
+                    automation::on_plan_approved(store, id, &agent, now).map_err(Failure::Work)?;
+                collect_webhooks(&mut webhooks, triggered);
+            }
+            Ok((200, json!(project)))
         }),
         ("POST", ["projects", id, "next"]) => {
             let req = if body.trim().is_empty() {
@@ -294,7 +300,7 @@ pub fn handle_with_query(
             .map(|issues| (200, json!(issues)))
             .map_err(Failure::Work),
         ("POST", ["issues"]) => parse::<NewIssue>(body).and_then(|new| {
-            store
+            let issue = store
                 .create_issue_in(
                     &IssueDraft {
                         title: &new.title,
@@ -310,8 +316,11 @@ pub fn handle_with_query(
                     },
                     now,
                 )
-                .map(|issue| (201, json!(issue)))
-                .map_err(Failure::Work)
+                .map_err(Failure::Work)?;
+            let triggered =
+                automation::on_issue_created(store, &issue, &agent, now).map_err(Failure::Work)?;
+            collect_webhooks(&mut webhooks, triggered);
+            Ok((201, json!(issue)))
         }),
         ("GET", ["issues", id]) => store
             .issue(id)
@@ -385,10 +394,14 @@ pub fn handle_with_query(
             .map(|comments| (200, json!(comments)))
             .map_err(Failure::Work),
         ("POST", ["issues", id, "comments"]) => parse::<NewComment>(body).and_then(|new| {
-            store
+            let comment = store
                 .comment(id, &agent, &new.body, now)
-                .map(|comment| (201, json!(comment)))
-                .map_err(Failure::Work)
+                .map_err(Failure::Work)?;
+            let issue = store.issue(id).map_err(Failure::Work)?;
+            let triggered = automation::on_comment_created(store, &issue, &comment, &agent, now)
+                .map_err(Failure::Work)?;
+            collect_webhooks(&mut webhooks, triggered);
+            Ok((201, json!(comment)))
         }),
         ("GET", ["issues", id, "links"]) => store
             .links_for_issue(id)
@@ -592,6 +605,29 @@ pub fn handle_with_query(
                 .map_err(Failure::Work)
         }
 
+        // ---------------------------------------------------------------------
+        // Inbound Webhooks
+        // ---------------------------------------------------------------------
+        ("GET", ["webhooks"]) => webhooks::list_webhooks(store)
+            .map(|hooks| (200, json!(hooks)))
+            .map_err(Failure::Work),
+        ("POST", ["webhooks"]) => parse::<WebhookInput>(body).and_then(|input| {
+            webhooks::create_webhook(store, &input, &agent, now)
+                .map(|created| (201, json!(created)))
+                .map_err(Failure::Work)
+        }),
+        ("GET", ["webhooks", id]) => webhooks::get_webhook(store, id)
+            .map(|hook| (200, json!(hook)))
+            .map_err(Failure::Work),
+        ("PATCH", ["webhooks", id]) => parse::<WebhookPatch>(body).and_then(|patch| {
+            webhooks::update_webhook(store, id, &patch, now)
+                .map(|hook| (200, json!(hook)))
+                .map_err(Failure::Work)
+        }),
+        ("DELETE", ["webhooks", id]) => webhooks::delete_webhook(store, id)
+            .map(|()| (200, json!({ "deleted": true })))
+            .map_err(Failure::Work),
+
         _ => Err(Failure::Route),
     };
 
@@ -600,6 +636,31 @@ pub fn handle_with_query(
         Err(failure) => failure.reply(),
     };
     HttpOutcome { reply, webhooks }
+}
+
+/// Handles an unauthenticated inbound webhook delivery (`POST /webhooks/:id/receive`).
+/// Authenticity is verified via HMAC signatures (or `X-Webhook-Secret` for generic hooks).
+pub fn handle_webhook_receive(
+    store: &Store,
+    id: &str,
+    headers: &WebhookHeaders<'_>,
+    body: &str,
+    now: i64,
+) -> HttpOutcome {
+    let reply = match webhooks::receive(store, id, headers, body, now) {
+        Ok(outcome) => Reply {
+            status: 200,
+            body: json!(outcome),
+        },
+        Err(WorkError::Invalid(message)) if message == "invalid webhook signature" => {
+            failure(401, &message)
+        }
+        Err(error) => Failure::Work(error).reply(),
+    };
+    HttpOutcome {
+        reply,
+        webhooks: Vec::new(),
+    }
 }
 
 /// Builds the JSON payload delivered to a schedule's outbound webhook URL.
@@ -1277,5 +1338,226 @@ mod tests {
         assert_eq!(reply.body["jsonrpc"], "2.0");
         assert_eq!(reply.body["id"], 1);
         assert!(reply.body["result"].is_object());
+    }
+
+    #[test]
+    fn webhooks_crud_and_receive_verify_signatures_and_map_statuses() {
+        let (store, builder, _) = setup();
+        let created = call(
+            &store,
+            "POST",
+            "/webhooks",
+            &builder,
+            &json!({
+                "name": "GH Hook",
+                "source": "github",
+                "label_filter": "auto-fix",
+                "agent_name": "builder"
+            })
+            .to_string(),
+        );
+        assert_eq!(created.status, 201);
+        let id = created.body["webhook"]["id"].as_str().unwrap().to_string();
+        let secret = created.body["signing_secret"].as_str().unwrap().to_string();
+
+        let listed = call(&store, "GET", "/webhooks", &builder, "");
+        assert_eq!(listed.status, 200);
+        assert_eq!(listed.body.as_array().unwrap().len(), 1);
+        assert!(listed.body[0].get("signing_secret").is_none());
+
+        let fetched = call(&store, "GET", &format!("/webhooks/{id}"), &builder, "");
+        assert_eq!(fetched.status, 200);
+        assert!(fetched.body.get("signing_secret").is_none());
+
+        // Missing webhook -> 404.
+        let missing =
+            handle_webhook_receive(&store, "WHK-missing", &WebhookHeaders::default(), "{}", NOW);
+        assert_eq!(missing.reply.status, 404);
+
+        // Bad signature -> 401.
+        let bad_sig = handle_webhook_receive(
+            &store,
+            &id,
+            &WebhookHeaders {
+                github_sig: Some("sha256=deadbeef"),
+                github_event: Some("issues"),
+                ..WebhookHeaders::default()
+            },
+            "{}",
+            NOW,
+        );
+        assert_eq!(bad_sig.reply.status, 401);
+
+        // Valid signature, malformed JSON -> 400.
+        let bad_json = "{not-json";
+        let bad_json_sig = format!(
+            "sha256={}",
+            webhooks::hmac_sha256(secret.as_bytes(), bad_json.as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        let bad_json_reply = handle_webhook_receive(
+            &store,
+            &id,
+            &WebhookHeaders {
+                github_sig: Some(&bad_json_sig),
+                github_event: Some("issues"),
+                ..WebhookHeaders::default()
+            },
+            bad_json,
+            NOW,
+        );
+        assert_eq!(bad_json_reply.reply.status, 400);
+
+        // Valid signature + matching label -> 200.
+        let body = json!({
+            "action": "opened",
+            "issue": {
+                "title": "Hook issue",
+                "body": "Body",
+                "labels": [{ "name": "auto-fix" }]
+            }
+        })
+        .to_string();
+        let sig = format!(
+            "sha256={}",
+            webhooks::hmac_sha256(secret.as_bytes(), body.as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        let ok = handle_webhook_receive(
+            &store,
+            &id,
+            &WebhookHeaders {
+                github_sig: Some(&sig),
+                github_event: Some("issues"),
+                ..WebhookHeaders::default()
+            },
+            &body,
+            NOW,
+        );
+        assert_eq!(ok.reply.status, 200);
+        assert_eq!(ok.reply.body["accepted"], true);
+        assert_eq!(ok.reply.body["ignored"], false);
+
+        // Disabled webhook -> 409.
+        let disabled = call(
+            &store,
+            "PATCH",
+            &format!("/webhooks/{id}"),
+            &builder,
+            r#"{"enabled":false}"#,
+        );
+        assert_eq!(disabled.status, 200);
+        let refused = handle_webhook_receive(
+            &store,
+            &id,
+            &WebhookHeaders {
+                github_sig: Some(&sig),
+                github_event: Some("issues"),
+                ..WebhookHeaders::default()
+            },
+            &body,
+            NOW,
+        );
+        assert_eq!(refused.reply.status, 409);
+
+        let deleted = call(&store, "DELETE", &format!("/webhooks/{id}"), &builder, "");
+        assert_eq!(deleted.status, 200);
+        assert_eq!(deleted.body, json!({ "deleted": true }));
+    }
+
+    #[test]
+    fn lifecycle_event_schedules_fire_on_approve_issue_create_and_comment() {
+        let (store, builder, reviewer) = setup();
+        for (name, event_kind, extra) in [
+            ("On approve", "plan_approved", json!({})),
+            ("On issue", "issue_created", json!({})),
+            (
+                "On mention",
+                "comment_created",
+                json!({ "mention_filter": "@reviewer" }),
+            ),
+        ] {
+            let mut payload = json!({
+                "name": name,
+                "kind": "event",
+                "event_kind": event_kind,
+                "agent_name": "reviewer",
+                "prompt_template": "Event fired",
+                "webhook_url": "https://hooks.example.test/event",
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                payload[k] = v.clone();
+            }
+            let r = call(&store, "POST", "/schedules", &builder, &payload.to_string());
+            assert_eq!(r.status, 201, "{name}: {:?}", r.body);
+        }
+
+        let created_plan = call(
+            &store,
+            "POST",
+            "/projects",
+            &builder,
+            &json!({ "name": "Event Plan", "issues": [] }).to_string(),
+        );
+        assert_eq!(created_plan.status, 201);
+        let project_id = created_plan.body["project"]["id"].as_str().unwrap();
+
+        let approved = handle_with_query(
+            &store,
+            "POST",
+            &format!("/projects/{project_id}/approve"),
+            "",
+            Some(&reviewer),
+            None,
+            r#"{"status":"approved"}"#,
+            NOW,
+        );
+        assert_eq!(approved.reply.status, 200);
+        assert_eq!(approved.webhooks.len(), 1);
+
+        let created_issue = handle_with_query(
+            &store,
+            "POST",
+            "/issues",
+            "",
+            Some(&builder),
+            None,
+            &json!({ "title": "Crash", "project": project_id }).to_string(),
+            NOW,
+        );
+        assert_eq!(created_issue.reply.status, 201);
+        assert_eq!(created_issue.webhooks.len(), 1);
+        let issue_id = created_issue.reply.body["id"].as_str().unwrap();
+
+        let commented = handle_with_query(
+            &store,
+            "POST",
+            &format!("/issues/{issue_id}/comments"),
+            "",
+            Some(&builder),
+            None,
+            r#"{"body":"cc @reviewer take a look"}"#,
+            NOW,
+        );
+        assert_eq!(commented.reply.status, 201);
+        assert_eq!(commented.webhooks.len(), 1);
+
+        let runs = handle_with_query(
+            &store,
+            "GET",
+            "/runs",
+            "agent=reviewer",
+            Some(&reviewer),
+            None,
+            "",
+            NOW,
+        )
+        .reply;
+        assert_eq!(runs.status, 200);
+        assert_eq!(runs.body.as_array().unwrap().len(), 3);
     }
 }

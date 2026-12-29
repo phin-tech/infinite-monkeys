@@ -128,8 +128,26 @@ const V2_TABLES: &str = "
         agent_name TEXT NOT NULL,
         prompt_template TEXT NOT NULL DEFAULT '',
         webhook_url TEXT,
+        workflow_id TEXT REFERENCES workflows(id) ON DELETE SET NULL,
+        event_kind TEXT,
+        mention_filter TEXT,
         last_run_at INTEGER,
         next_run_at INTEGER,
+        created_by TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS webhooks (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        source TEXT NOT NULL DEFAULT 'generic',
+        signing_secret TEXT NOT NULL,
+        project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+        label_filter TEXT,
+        workflow_id TEXT REFERENCES workflows(id) ON DELETE SET NULL,
+        agent_name TEXT,
+        prompt_template TEXT NOT NULL DEFAULT '',
         created_by TEXT NOT NULL,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
@@ -432,6 +450,9 @@ impl Store {
         }
         if version < 4 {
             migrate_v4(&mut connection)?;
+        }
+        if version < 5 {
+            migrate_v5(&mut connection)?;
         }
         Ok(Store {
             db: Db::Sqlite(connection),
@@ -1012,6 +1033,15 @@ impl Store {
         )?)
     }
 
+    /// Looks up the first Issue that has `url` attached, for deduplicating inbound webhook deliveries.
+    pub fn find_issue_by_attachment_url(&self, url: &str) -> Result<Option<Issue>, WorkError> {
+        let sql = format!(
+            "SELECT {ISSUE_COLUMNS} FROM issues
+             WHERE id = (SELECT issue FROM attachments WHERE url = ?1 ORDER BY id ASC LIMIT 1)"
+        );
+        Ok(self.db.query_opt(&sql, &[url.into()], issue_from_row)?)
+    }
+
     // -------------------------------------------------------------------------
     // Events
     // -------------------------------------------------------------------------
@@ -1256,6 +1286,46 @@ fn migrate_v4(connection: &mut Connection) -> Result<(), WorkError> {
         tx.execute_batch("ALTER TABLE runs ADD COLUMN via_edge_id TEXT;")?;
     }
     tx.pragma_update(None, "user_version", 4)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn migrate_v5(connection: &mut Connection) -> Result<(), WorkError> {
+    let tx = connection.transaction()?;
+    let schedule_cols: HashSet<String> = {
+        let mut statement = tx.prepare("PRAGMA table_info(schedules)")?;
+        let mapped = statement.query_map([], |row| row.get::<_, String>(1))?;
+        mapped.collect::<Result<HashSet<_>, _>>()?
+    };
+    if !schedule_cols.contains("workflow_id") {
+        tx.execute_batch(
+            "ALTER TABLE schedules ADD COLUMN workflow_id TEXT REFERENCES workflows(id) ON DELETE SET NULL;",
+        )?;
+    }
+    if !schedule_cols.contains("event_kind") {
+        tx.execute_batch("ALTER TABLE schedules ADD COLUMN event_kind TEXT;")?;
+    }
+    if !schedule_cols.contains("mention_filter") {
+        tx.execute_batch("ALTER TABLE schedules ADD COLUMN mention_filter TEXT;")?;
+    }
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS webhooks (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            source TEXT NOT NULL DEFAULT 'generic',
+            signing_secret TEXT NOT NULL,
+            project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+            label_filter TEXT,
+            workflow_id TEXT REFERENCES workflows(id) ON DELETE SET NULL,
+            agent_name TEXT,
+            prompt_template TEXT NOT NULL DEFAULT '',
+            created_by TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );",
+    )?;
+    tx.pragma_update(None, "user_version", 5)?;
     tx.commit()?;
     Ok(())
 }
@@ -1569,8 +1639,9 @@ mod tests {
             .db()
             .query_row("PRAGMA user_version", &[], |row| row.get_i64(0))
             .unwrap();
-        // v3 adds runs.step_order and v4 adds workflow_edges.max_traversals and runs.via_edge_id.
-        assert_eq!(v, 4);
+        // v3 adds runs.step_order, v4 adds workflow_edges.max_traversals and runs.via_edge_id,
+        // and v5 adds schedules.{workflow_id, event_kind, mention_filter} and webhooks.
+        assert_eq!(v, 5);
         store.health_check().unwrap();
 
         let issue = store.issue("WORK-old1").unwrap();
@@ -1622,6 +1693,7 @@ mod tests {
             "workflow_edges",
             "workflow_runs",
             "runs",
+            "webhooks",
         ] {
             let count = store
                 .db()
@@ -1648,6 +1720,14 @@ mod tests {
             })
             .unwrap();
         assert!(edge_cols.iter().any(|name| name == "max_traversals"));
+
+        let schedule_cols = store
+            .db()
+            .query_all("PRAGMA table_info(schedules)", &[], |row| row.get_string(1))
+            .unwrap();
+        assert!(schedule_cols.iter().any(|name| name == "workflow_id"));
+        assert!(schedule_cols.iter().any(|name| name == "event_kind"));
+        assert!(schedule_cols.iter().any(|name| name == "mention_filter"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

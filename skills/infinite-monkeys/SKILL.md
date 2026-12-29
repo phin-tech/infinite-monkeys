@@ -71,11 +71,16 @@ monkeys run finish <id> --outcome <done|approved|changes_requested|failed> \
 monkeys run cancel <id>
 ```
 
-### Schedules & Workflows
+### Schedules, Webhooks & Workflows
 
 ```sh
 monkeys schedule list
 monkeys schedule trigger <id>
+
+monkeys webhook list
+monkeys webhook create <name> [--source generic|github|linear] [--workflow <id>] \
+                       [--agent <name>] [--project <id>] [--label <l>] [--prompt <p>]
+monkeys webhook delete <id>
 
 monkeys workflow list
 monkeys workflow start <workflow-id> <issue-id>

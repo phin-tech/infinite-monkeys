@@ -13,6 +13,7 @@ use crate::checklist;
 use crate::plan::{self, AddStepsInput, CompleteStepInput, CreatePlanInput};
 use crate::state::{ApprovalStatus, IssueState, LinkKind, RunStatus};
 use crate::store::{Issue, IssueDraft, IssuePatch, Store, WorkError};
+use crate::webhooks::{self, WebhookInput};
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 const DEFAULT_LEASE_SECS: i64 = 900;
@@ -235,7 +236,17 @@ fn handle_tools_list() -> Value {
         ),
         tool_def(
             "list_schedules",
-            "List all cron and state-transition schedules.",
+            "List all cron, state-transition, and event schedules.",
+            true,
+            json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false,
+            }),
+        ),
+        tool_def(
+            "list_webhooks",
+            "List all inbound webhooks (signing secrets are never returned).",
             true,
             json!({
                 "type": "object",
@@ -645,6 +656,25 @@ fn handle_tools_list() -> Value {
             }),
         ),
         tool_def(
+            "create_webhook",
+            "Create an inbound webhook (returns signing_secret once) that verifies signatures and triggers a workflow or agent run.",
+            false,
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Display name for the webhook." },
+                    "enabled": { "type": "boolean" },
+                    "source": { "type": "string", "enum": ["generic", "github", "linear"] },
+                    "project_id": { "type": "string" },
+                    "label_filter": { "type": "string", "description": "Only trigger when payload carries this label." },
+                    "workflow_id": { "type": "string", "description": "Workflow id to start (preferred over agent_name)." },
+                    "agent_name": { "type": "string", "description": "Agent name to enqueue a direct run for." },
+                    "prompt_template": { "type": "string" },
+                },
+                "required": ["name"],
+            }),
+        ),
+        tool_def(
             "start_workflow",
             "Start a multi-agent workflow run on an issue.",
             false,
@@ -831,6 +861,10 @@ fn dispatch_tool(
             let schedules = automation::list_schedules(store).map_err(err_text)?;
             Ok(json!({ "schedules": schedules }))
         }
+        "list_webhooks" => {
+            let hooks = webhooks::list_webhooks(store).map_err(err_text)?;
+            Ok(json!({ "webhooks": hooks }))
+        }
         "list_workflows" => {
             let workflows = automation::list_workflows(store).map_err(err_text)?;
             Ok(json!({ "workflows": workflows }))
@@ -897,7 +931,13 @@ fn dispatch_tool(
                     now,
                 )
                 .map_err(err_text)?;
-            serde_json::to_value(project).map_err(err_text)
+            let mut value = serde_json::to_value(project).map_err(err_text)?;
+            if approval_status == ApprovalStatus::Approved {
+                let triggered = automation::on_plan_approved(store, project_id, agent, now)
+                    .map_err(err_text)?;
+                attach_triggered_runs(&mut value, triggered)?;
+            }
+            Ok(value)
         }
         "next_step" => {
             let project_id = req_str(args, "project")?;
@@ -950,7 +990,11 @@ fn dispatch_tool(
                     now,
                 )
                 .map_err(err_text)?;
-            serde_json::to_value(issue).map_err(err_text)
+            let mut value = serde_json::to_value(&issue).map_err(err_text)?;
+            let triggered =
+                automation::on_issue_created(store, &issue, agent, now).map_err(err_text)?;
+            attach_triggered_runs(&mut value, triggered)?;
+            Ok(value)
         }
         "update_issue" => {
             let id = req_str(args, "id")?;
@@ -968,15 +1012,7 @@ fn dispatch_tool(
                     now,
                 )
                 .map_err(err_text)?;
-                if !triggered.is_empty()
-                    && let Some(map) = value.as_object_mut()
-                {
-                    let runs: Vec<_> = triggered.into_iter().map(|(run, _)| run).collect();
-                    map.insert(
-                        "triggered_runs".to_string(),
-                        serde_json::to_value(runs).map_err(err_text)?,
-                    );
-                }
+                attach_triggered_runs(&mut value, triggered)?;
             }
             Ok(value)
         }
@@ -1012,7 +1048,12 @@ fn dispatch_tool(
             let id = req_str(args, "id")?;
             let body = req_str(args, "body")?;
             let comment = store.comment(id, agent, body, now).map_err(err_text)?;
-            serde_json::to_value(comment).map_err(err_text)
+            let issue = store.issue(id).map_err(err_text)?;
+            let mut value = serde_json::to_value(&comment).map_err(err_text)?;
+            let triggered = automation::on_comment_created(store, &issue, &comment, agent, now)
+                .map_err(err_text)?;
+            attach_triggered_runs(&mut value, triggered)?;
+            Ok(value)
         }
         "link_issues" => {
             let issue = req_str(args, "issue")?;
@@ -1045,6 +1086,12 @@ fn dispatch_tool(
                 "run": run,
                 "webhook_url": webhook_url,
             }))
+        }
+        "create_webhook" => {
+            let input: WebhookInput =
+                serde_json::from_value(args.clone()).map_err(|e| format!("bad arguments: {e}"))?;
+            let created = webhooks::create_webhook(store, &input, agent, now).map_err(err_text)?;
+            serde_json::to_value(created).map_err(err_text)
         }
         "start_workflow" => {
             let workflow_id = req_str(args, "workflow_id")?;
@@ -1720,6 +1767,22 @@ fn open_blocked_issue_ids(store: &Store, issues: &[Issue]) -> Result<HashSet<Str
     Ok(blocked)
 }
 
+fn attach_triggered_runs(
+    value: &mut Value,
+    triggered: Vec<(automation::Run, Option<String>)>,
+) -> Result<(), String> {
+    if !triggered.is_empty()
+        && let Some(map) = value.as_object_mut()
+    {
+        let runs: Vec<_> = triggered.into_iter().map(|(run, _)| run).collect();
+        map.insert(
+            "triggered_runs".to_string(),
+            serde_json::to_value(runs).map_err(err_text)?,
+        );
+    }
+    Ok(())
+}
+
 fn err_text(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
@@ -1853,6 +1916,7 @@ mod tests {
             "list_issues",
             "show_issue",
             "list_schedules",
+            "list_webhooks",
             "list_workflows",
             "list_workflow_runs",
             "list_runs",
@@ -1872,13 +1936,14 @@ mod tests {
             "attach_url",
             "create_schedule",
             "trigger_schedule",
+            "create_webhook",
             "start_workflow",
             "next_run",
             "finish_run",
         ] {
             assert!(names.contains(expected), "missing tool {expected}");
         }
-        assert_eq!(tools.len(), 29);
+        assert_eq!(tools.len(), 31);
 
         // create_plan
         let (is_err, created) = call_tool(
@@ -2195,5 +2260,98 @@ mod tests {
         assert_eq!(updated["state"], "in_review");
         assert_eq!(updated["triggered_runs"].as_array().unwrap().len(), 1);
         assert_eq!(updated["triggered_runs"][0]["agent_name"], "reviewer");
+    }
+
+    #[test]
+    fn webhooks_tools_and_lifecycle_event_hooks_work_via_mcp() {
+        let store = Store::in_memory().unwrap();
+
+        let (is_err, created_hook) = call_tool(
+            &store,
+            "admin",
+            "create_webhook",
+            json!({
+                "name": "GH Hook",
+                "source": "github",
+                "label_filter": "auto-fix",
+                "agent_name": "builder",
+            }),
+        );
+        assert!(!is_err, "create_webhook failed: {created_hook}");
+        assert!(
+            created_hook["signing_secret"]
+                .as_str()
+                .unwrap()
+                .starts_with("whsec_")
+        );
+
+        let (is_err, listed_hooks) = call_tool(&store, "admin", "list_webhooks", json!({}));
+        assert!(!is_err, "list_webhooks failed: {listed_hooks}");
+        assert_eq!(listed_hooks["webhooks"].as_array().unwrap().len(), 1);
+        assert!(listed_hooks["webhooks"][0].get("signing_secret").is_none());
+
+        // Event schedules for plan_approved, issue_created, and comment_created.
+        for (name, event_kind, extra) in [
+            ("On approve", "plan_approved", json!({})),
+            ("On issue", "issue_created", json!({})),
+            (
+                "On mention",
+                "comment_created",
+                json!({ "mention_filter": "@reviewer" }),
+            ),
+        ] {
+            let mut args = json!({
+                "name": name,
+                "kind": "event",
+                "event_kind": event_kind,
+                "agent_name": "reviewer",
+                "prompt_template": "Handle event",
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                args[k] = v.clone();
+            }
+            automation::create_schedule(
+                &store,
+                &serde_json::from_value(args).unwrap(),
+                "admin",
+                NOW,
+            )
+            .unwrap();
+        }
+
+        let plan = plan::create_plan(
+            &store,
+            &serde_json::from_value(json!({ "name": "Event Plan", "issues": [] })).unwrap(),
+            "admin",
+            NOW,
+        )
+        .unwrap();
+        let (is_err, approved) = call_tool(
+            &store,
+            "admin",
+            "approve_plan",
+            json!({ "project": plan.project.id }),
+        );
+        assert!(!is_err, "approve_plan failed: {approved}");
+        assert_eq!(approved["triggered_runs"].as_array().unwrap().len(), 1);
+
+        let (is_err, created_issue) = call_tool(
+            &store,
+            "admin",
+            "create_issue",
+            json!({ "title": "New bug", "project": plan.project.id }),
+        );
+        assert!(!is_err, "create_issue failed: {created_issue}");
+        assert_eq!(created_issue["triggered_runs"].as_array().unwrap().len(), 1);
+
+        let issue_id = created_issue["id"].as_str().unwrap();
+        let (is_err, comment) = call_tool(
+            &store,
+            "builder",
+            "comment_issue",
+            json!({ "id": issue_id, "body": "Hey @reviewer please check" }),
+        );
+        assert!(!is_err, "comment_issue failed: {comment}");
+        assert_eq!(comment["triggered_runs"].as_array().unwrap().len(), 1);
     }
 }

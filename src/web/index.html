@@ -1003,19 +1003,28 @@ details.fold > summary:hover { color: var(--text); }
           <label class="field">Name
             <input id="sch-name" placeholder="Nightly triage" required>
           </label>
-          <label class="field">Agent name
-            <input id="sch-agent" placeholder="builder" required>
-          </label>
-        </div>
-        <div class="grid-2">
           <label class="field">Trigger kind
             <select id="sch-kind">
               <option value="cron">Cron schedule</option>
               <option value="state_transition">State transition</option>
+              <option value="event">Event</option>
             </select>
           </label>
+        </div>
+        <div class="grid-2">
+          <label class="field">Target workflow (optional)
+            <select id="sch-workflow"></select>
+          </label>
+          <label class="field">Agent name (optional if workflow set)
+            <input id="sch-agent" placeholder="builder">
+          </label>
+        </div>
+        <div class="grid-2">
           <label class="field">Project (optional)
             <select id="sch-project"></select>
+          </label>
+          <label class="field">Webhook URL (optional)
+            <input id="sch-webhook" placeholder="https://…">
           </label>
         </div>
         <div id="sch-cron-fields">
@@ -1034,11 +1043,25 @@ details.fold > summary:hover { color: var(--text); }
             <input id="sch-label" placeholder="optional">
           </label>
         </div>
+        <div id="sch-event-fields" class="grid-3" hidden>
+          <label class="field">Event kind
+            <select id="sch-event-kind">
+              <option value="plan_approved">plan_approved</option>
+              <option value="issue_created">issue_created</option>
+              <option value="comment_created">comment_created</option>
+            </select>
+          </label>
+          <label class="field">Label filter
+            <input id="sch-event-label" placeholder="optional">
+          </label>
+          <label class="field" id="sch-mention-wrap" hidden>Mention filter
+            <input id="sch-mention" placeholder="@reviewer">
+          </label>
+        </div>
         <label class="field">Prompt template
           <textarea id="sch-prompt" placeholder="Instructions for the agent. Supports {{issue_id}}, {{title}}, {{body}}, {{state}}."></textarea>
         </label>
-        <div class="row">
-          <input id="sch-webhook" placeholder="Webhook URL (optional)" style="flex:1">
+        <div class="row" style="justify-content:flex-end">
           <button class="primary" type="submit">Create Schedule</button>
         </div>
       </form>
@@ -1050,6 +1073,51 @@ details.fold > summary:hover { color: var(--text); }
         <button id="refresh-schedules" class="small" type="button">Refresh</button>
       </div>
       <div id="schedules-list"></div>
+    </div>
+
+    <div class="panel">
+      <div class="between" style="margin-bottom:10px">
+        <h2 style="margin:0">Inbound Webhooks</h2>
+        <button id="refresh-webhooks" class="small" type="button">Refresh</button>
+      </div>
+      <form id="webhook-form" class="stack" style="margin-bottom:12px">
+        <div class="grid-2">
+          <label class="field">Name
+            <input id="wh-name" placeholder="GitHub Auto-Fix" required>
+          </label>
+          <label class="field">Source
+            <select id="wh-source">
+              <option value="generic">generic</option>
+              <option value="github">github</option>
+              <option value="linear">linear</option>
+            </select>
+          </label>
+        </div>
+        <div class="grid-2">
+          <label class="field">Label filter (optional)
+            <input id="wh-label" placeholder="auto-fix">
+          </label>
+          <label class="field">Project (optional)
+            <select id="wh-project"></select>
+          </label>
+        </div>
+        <div class="grid-2">
+          <label class="field">Target workflow (optional)
+            <select id="wh-workflow"></select>
+          </label>
+          <label class="field">Target agent (optional if workflow set)
+            <input id="wh-agent" placeholder="builder">
+          </label>
+        </div>
+        <label class="field">Prompt template (optional)
+          <input id="wh-prompt" placeholder="Fix {{issue.title}}">
+        </label>
+        <div class="row" style="justify-content:flex-end">
+          <button class="primary" type="submit">Create Webhook</button>
+        </div>
+      </form>
+      <div id="webhook-secret-banner" hidden style="margin-bottom:12px"></div>
+      <div id="webhooks-list"></div>
     </div>
   </section>
 
@@ -1150,7 +1218,10 @@ let showRequestChangesBox = false;
 // Schedules & Runs state
 let schedules = [];
 let runs = [];
+let webhooks = [];
 let confirmDeleteScheduleId = null;
+let confirmDeleteWebhookId = null;
+let lastCreatedWebhook = null;
 
 // Workflows state
 let workflows = [];
@@ -2049,13 +2120,35 @@ async function issueLeaseAction(action, issue) {
 // ---------------------------------------------------------------------------
 
 function syncScheduleProjectOptions() {
-  const select = $("sch-project");
-  const prev = select.value;
-  select.replaceChildren(
-    el("option", { value: "" }, "Any project"),
-    ...projects.map((p) => el("option", { value: p.id }, p.name)),
-  );
-  select.value = prev;
+  for (const id of ["sch-project", "wh-project"]) {
+    const select = $(id);
+    if (!select) continue;
+    const prev = select.value;
+    select.replaceChildren(
+      el("option", { value: "" }, "Any project"),
+      ...projects.map((p) => el("option", { value: p.id }, p.name)),
+    );
+    select.value = prev;
+  }
+}
+
+function syncWorkflowTargetOptions() {
+  for (const id of ["sch-workflow", "wh-workflow"]) {
+    const select = $(id);
+    if (!select) continue;
+    const prev = select.value;
+    select.replaceChildren(
+      el("option", { value: "" }, "None (use agent)"),
+      ...workflows.map((w) => el("option", { value: w.workflow.id }, w.workflow.name)),
+    );
+    select.value = prev;
+  }
+}
+
+function workflowName(id) {
+  if (!id) return null;
+  const found = workflows.find((w) => w.workflow && w.workflow.id === id);
+  return found ? found.workflow.name : id;
 }
 
 function initScheduleFormControls() {
@@ -2064,19 +2157,32 @@ function initScheduleFormControls() {
   $("sch-to").value = "in_review";
 
   const syncKind = () => {
-    const isCron = $("sch-kind").value === "cron";
-    $("sch-cron-fields").hidden = !isCron;
-    $("sch-state-fields").hidden = isCron;
+    const kind = $("sch-kind").value;
+    $("sch-cron-fields").hidden = kind !== "cron";
+    $("sch-state-fields").hidden = kind !== "state_transition";
+    $("sch-event-fields").hidden = kind !== "event";
+  };
+  const syncEventKind = () => {
+    $("sch-mention-wrap").hidden = $("sch-event-kind").value !== "comment_created";
   };
   $("sch-kind").onchange = syncKind;
+  $("sch-event-kind").onchange = syncEventKind;
   syncKind();
+  syncEventKind();
 
   $("schedule-form").onsubmit = async (event) => {
     event.preventDefault();
     const kind = $("sch-kind").value;
+    const workflowId = $("sch-workflow").value || null;
+    const agentName = $("sch-agent").value.trim();
+    if (!workflowId && !agentName) {
+      showBanner("Choose a target workflow or enter an agent name.", "error");
+      return;
+    }
     const payload = {
       name: $("sch-name").value.trim(),
-      agent_name: $("sch-agent").value.trim(),
+      agent_name: agentName,
+      workflow_id: workflowId,
       kind,
       enabled: true,
       project_id: $("sch-project").value || null,
@@ -2086,16 +2192,26 @@ function initScheduleFormControls() {
     if (kind === "cron") {
       payload.cron_expr = $("sch-cron").value.trim();
       if (!payload.cron_expr) { showBanner("Enter a cron expression.", "error"); return; }
-    } else {
+    } else if (kind === "state_transition") {
       payload.from_state = $("sch-from").value || null;
       payload.to_state = $("sch-to").value;
       payload.label_filter = $("sch-label").value.trim() || null;
+    } else if (kind === "event") {
+      payload.event_kind = $("sch-event-kind").value;
+      payload.label_filter = $("sch-event-label").value.trim() || null;
+      if (payload.event_kind === "comment_created") {
+        payload.mention_filter = $("sch-mention").value.trim() || null;
+      }
     }
     try {
       await api("POST", "/schedules", payload);
       $("sch-name").value = "";
+      $("sch-agent").value = "";
+      $("sch-workflow").value = "";
       $("sch-cron").value = "";
       $("sch-label").value = "";
+      $("sch-event-label").value = "";
+      $("sch-mention").value = "";
       $("sch-prompt").value = "";
       $("sch-webhook").value = "";
       showBanner("Schedule created.", "ok");
@@ -2104,22 +2220,63 @@ function initScheduleFormControls() {
       showBanner(error.message, "error");
     }
   };
+
+  $("webhook-form").onsubmit = async (event) => {
+    event.preventDefault();
+    const workflowId = $("wh-workflow").value || null;
+    const agentName = $("wh-agent").value.trim() || null;
+    if (!workflowId && !agentName) {
+      showBanner("Choose a target workflow or enter a target agent.", "error");
+      return;
+    }
+    const payload = {
+      name: $("wh-name").value.trim(),
+      source: $("wh-source").value,
+      enabled: true,
+      label_filter: $("wh-label").value.trim() || null,
+      project_id: $("wh-project").value || null,
+      workflow_id: workflowId,
+      agent_name: agentName,
+      prompt_template: $("wh-prompt").value,
+    };
+    try {
+      const created = await api("POST", "/webhooks", payload);
+      lastCreatedWebhook = created;
+      $("wh-name").value = "";
+      $("wh-label").value = "";
+      $("wh-workflow").value = "";
+      $("wh-agent").value = "";
+      $("wh-prompt").value = "";
+      showBanner("Webhook created. Copy the signing secret below — it is only shown once.", "ok");
+      await refreshSchedules();
+    } catch (error) {
+      showBanner(error.message, "error");
+    }
+  };
 }
 
 async function refreshSchedules() {
-  const [loadedSchedules, loadedRuns] = await Promise.all([
+  const [loadedSchedules, loadedRuns, loadedWebhooks, loadedWorkflows] = await Promise.all([
     api("GET", "/schedules"),
     api("GET", "/runs"),
+    api("GET", "/webhooks"),
+    api("GET", "/workflows"),
   ]);
   schedules = Array.isArray(loadedSchedules) ? loadedSchedules : [];
   runs = Array.isArray(loadedRuns) ? loadedRuns : [];
+  webhooks = Array.isArray(loadedWebhooks) ? loadedWebhooks : [];
+  workflows = Array.isArray(loadedWorkflows) ? loadedWorkflows : [];
   if (!projects.length) {
     try {
       const loadedProjects = await api("GET", "/projects");
-      if (Array.isArray(loadedProjects)) { projects = loadedProjects; syncScheduleProjectOptions(); }
+      if (Array.isArray(loadedProjects)) projects = loadedProjects;
     } catch (_) {}
   }
+  syncScheduleProjectOptions();
+  syncWorkflowTargetOptions();
   renderSchedulesList();
+  renderWebhookSecretBanner();
+  renderWebhooksList();
   renderRunsList();
 }
 
@@ -2127,16 +2284,19 @@ function renderSchedulesList() {
   const container = $("schedules-list");
   if (!schedules.length) {
     container.replaceChildren(el("div", { class: "panel" },
-      el("p", { class: "meta", style: "margin:0" }, "No schedules yet. Create a cron or state-transition trigger above."),
+      el("p", { class: "meta", style: "margin:0" }, "No schedules yet. Create a cron, state-transition, or event trigger above."),
     ));
     return;
   }
 
   container.replaceChildren(...schedules.map((sch) => {
     const isCron = sch.kind === "cron";
+    const isEvent = sch.kind === "event";
     const kindBadge = isCron
       ? pill("cron", "cron")
-      : pill("state: " + (sch.from_state ? labelForState(sch.from_state) : "any") + " → " + labelForState(sch.to_state), "accent");
+      : isEvent
+        ? pill("event: " + (sch.event_kind || "unknown"), "warn")
+        : pill("state: " + (sch.from_state ? labelForState(sch.from_state) : "any") + " → " + labelForState(sch.to_state), "accent");
 
     const toggle = el("label", { class: "switch", title: sch.enabled ? "Disable schedule" : "Enable schedule" },
       el("input", {
@@ -2187,7 +2347,9 @@ function renderSchedulesList() {
         el("div", { class: "row", style: "gap:7px" },
           el("h3", {}, sch.name),
           kindBadge,
-          pill(sch.agent_name, "info"),
+          sch.workflow_id ? pill("workflow: " + workflowName(sch.workflow_id), "info") : null,
+          sch.agent_name ? pill(sch.agent_name, "info") : null,
+          sch.mention_filter ? pill("mention: " + sch.mention_filter, "accent") : null,
           sch.label_filter ? pill("label: " + sch.label_filter, "draft") : null,
           sch.project_id ? pill(projectName(sch.project_id), "draft") : null,
         ),
@@ -2223,6 +2385,121 @@ function renderSchedulesList() {
           }, "Run now"),
           deleteBtn,
         ),
+      ),
+    );
+  }));
+}
+
+function renderWebhookSecretBanner() {
+  const box = $("webhook-secret-banner");
+  if (!lastCreatedWebhook || !lastCreatedWebhook.webhook) {
+    box.hidden = true;
+    box.replaceChildren();
+    return;
+  }
+  const hook = lastCreatedWebhook.webhook;
+  const receiveUrl = window.location.origin + "/webhooks/" + encodeURIComponent(hook.id) + "/receive";
+  const secret = lastCreatedWebhook.signing_secret || "";
+  box.hidden = false;
+  box.replaceChildren(
+    el("div", { class: "notice", style: "margin:0" },
+      el("div", { class: "between", style: "margin-bottom:6px" },
+        el("strong", {}, "Webhook “" + hook.name + "” created — copy your signing secret now"),
+        el("button", {
+          class: "ghost small",
+          type: "button",
+          onclick: () => { lastCreatedWebhook = null; renderWebhookSecretBanner(); },
+        }, "Dismiss"),
+      ),
+      el("div", { class: "stack", style: "gap:4px; font-weight:400" },
+        el("div", {}, el("span", { class: "meta" }, "Receive URL: "), el("span", { class: "mono" }, "POST " + receiveUrl)),
+        el("div", { class: "row", style: "gap:8px" },
+          el("span", {}, el("span", { class: "meta" }, "Signing secret: "), el("span", { class: "mono" }, secret)),
+          el("button", {
+            class: "small",
+            type: "button",
+            onclick: () => {
+              if (navigator.clipboard && navigator.clipboard.writeText) {
+                navigator.clipboard.writeText(secret).then(
+                  () => showBanner("Signing secret copied.", "ok"),
+                  () => {},
+                );
+              }
+            },
+          }, "Copy"),
+        ),
+      ),
+    ),
+  );
+}
+
+function renderWebhooksList() {
+  const container = $("webhooks-list");
+  if (!webhooks.length) {
+    container.replaceChildren(el("p", { class: "meta", style: "margin:0" }, "No inbound webhooks yet."));
+    return;
+  }
+  container.replaceChildren(...webhooks.map((hook) => {
+    const receiveUrl = window.location.origin + "/webhooks/" + encodeURIComponent(hook.id) + "/receive";
+    const toggle = el("label", { class: "switch", title: hook.enabled ? "Disable webhook" : "Enable webhook" },
+      el("input", {
+        type: "checkbox",
+        checked: hook.enabled,
+        onchange: async (event) => {
+          try {
+            await api("PATCH", "/webhooks/" + encodeURIComponent(hook.id), { enabled: event.target.checked });
+            await refreshSchedules();
+          } catch (error) {
+            event.target.checked = hook.enabled;
+            showBanner(error.message, "error");
+          }
+        },
+      }),
+      el("span", { class: "switch-track" }),
+      el("span", {}, hook.enabled ? "On" : "Off"),
+    );
+
+    const deleting = confirmDeleteWebhookId === hook.id;
+    const deleteBtn = deleting
+      ? el("span", { class: "row", style: "gap:4px" },
+          el("button", {
+            class: "danger small",
+            type: "button",
+            onclick: async () => {
+              try {
+                await api("DELETE", "/webhooks/" + encodeURIComponent(hook.id));
+                confirmDeleteWebhookId = null;
+                showBanner("Webhook deleted.", "ok");
+                await refreshSchedules();
+              } catch (error) {
+                showBanner(error.message, "error");
+              }
+            },
+          }, "Confirm"),
+          el("button", { class: "ghost small", type: "button", onclick: () => { confirmDeleteWebhookId = null; renderWebhooksList(); } }, "Cancel"),
+        )
+      : el("button", {
+          class: "ghost small",
+          type: "button",
+          style: "color:var(--bad)",
+          onclick: () => { confirmDeleteWebhookId = hook.id; renderWebhooksList(); },
+        }, "Delete");
+
+    return el("div", { class: "run-item" },
+      el("div", { class: "between", style: "margin-bottom:5px" },
+        el("div", { class: "row", style: "gap:6px" },
+          el("strong", {}, hook.name),
+          pill(hook.source, hook.source === "github" ? "info" : hook.source === "linear" ? "accent" : "draft"),
+          hook.label_filter ? pill("label: " + hook.label_filter, "draft") : null,
+          hook.workflow_id ? pill("workflow: " + workflowName(hook.workflow_id), "ok") : null,
+          hook.agent_name ? pill(hook.agent_name, "info") : null,
+          hook.project_id ? pill(projectName(hook.project_id), "draft") : null,
+        ),
+        toggle,
+      ),
+      el("div", { class: "between", style: "gap:8px" },
+        el("span", { class: "meta mono", style: "word-break:break-all" }, "POST " + receiveUrl),
+        deleteBtn,
       ),
     );
   }));
@@ -2352,6 +2629,7 @@ async function refreshWorkflows() {
   workflows = Array.isArray(loadedWorkflows) ? loadedWorkflows : [];
   if (Array.isArray(loadedIssues)) issues = loadedIssues;
   if (Array.isArray(loadedProjects)) { projects = loadedProjects; syncScheduleProjectOptions(); }
+  syncWorkflowTargetOptions();
 
   if (!wfDraft) {
     if (selectedWorkflowId) {
@@ -3369,6 +3647,9 @@ $("logout").onclick = async () => {
   selectedIssueId = null;
   schedules = [];
   runs = [];
+  webhooks = [];
+  confirmDeleteWebhookId = null;
+  lastCreatedWebhook = null;
   workflows = [];
   wfDraft = null;
   wfRuns = [];
@@ -3404,6 +3685,7 @@ $("new-plan-form").onsubmit = async (event) => {
 };
 
 $("refresh-schedules").onclick = () => refreshSchedules().catch((e) => showBanner(e.message, "error"));
+$("refresh-webhooks").onclick = () => refreshSchedules().catch((e) => showBanner(e.message, "error"));
 $("refresh-runs").onclick = () => refreshSchedules().catch((e) => showBanner(e.message, "error"));
 $("runs-status-filter").onchange = renderRunsList;
 

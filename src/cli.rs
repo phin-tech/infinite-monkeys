@@ -65,6 +65,10 @@ client commands:
   run cancel <id>
   schedule list
   schedule trigger <id>
+  webhook list
+  webhook create <name> [--source generic|github|linear] [--workflow <id>]
+                 [--agent <name>] [--project <id>] [--label <l>] [--prompt <p>]
+  webhook delete <id>
   workflow list
   workflow start <workflow-id> <issue-id>
   workflow runs [--workflow <id>] [--issue <id>]
@@ -195,6 +199,19 @@ enum Command {
     ScheduleTrigger {
         id: String,
     },
+    WebhookList,
+    WebhookCreate {
+        name: String,
+        source: Option<String>,
+        workflow_id: Option<String>,
+        agent_name: Option<String>,
+        project_id: Option<String>,
+        label_filter: Option<String>,
+        prompt_template: Option<String>,
+    },
+    WebhookDelete {
+        id: String,
+    },
     WorkflowList,
     WorkflowStart {
         workflow_id: String,
@@ -220,6 +237,7 @@ enum RequestMethod {
     Get,
     Post(Option<Value>),
     Patch(Value),
+    Delete,
 }
 
 struct Client {
@@ -292,6 +310,14 @@ impl Client {
                 req.send_json(&payload)
                     .with_context(|| format!("request failed: PATCH {url}"))?
             }
+            RequestMethod::Delete => {
+                let mut req = agent.delete(&url);
+                if let Some(tok) = token {
+                    req = req.header("Authorization", &format!("Bearer {tok}"));
+                }
+                req.call()
+                    .with_context(|| format!("request failed: DELETE {url}"))?
+            }
         };
 
         let status = response.status().as_u16();
@@ -357,6 +383,15 @@ impl Client {
     fn patch(&self, path: &str, body: Value) -> anyhow::Result<Value> {
         self.request(
             RequestMethod::Patch(body),
+            path,
+            true,
+            Duration::from_secs(DEFAULT_TIMEOUT_SECS),
+        )
+    }
+
+    fn delete(&self, path: &str) -> anyhow::Result<Value> {
+        self.request(
+            RequestMethod::Delete,
             path,
             true,
             Duration::from_secs(DEFAULT_TIMEOUT_SECS),
@@ -482,6 +517,7 @@ fn parse_invocation(
         "issue" => parse_issue(&rest[1..])?,
         "run" => parse_run(&rest[1..])?,
         "schedule" => parse_schedule(&rest[1..])?,
+        "webhook" => parse_webhook(&rest[1..])?,
         "workflow" => parse_workflow(&rest[1..])?,
         _ => return Ok(None),
     };
@@ -1045,6 +1081,89 @@ fn parse_schedule(args: &[String]) -> anyhow::Result<Command> {
     }
 }
 
+fn parse_webhook(args: &[String]) -> anyhow::Result<Command> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        bail!("usage: monkeys webhook <list|create|delete> ...");
+    };
+    let tail = &args[1..];
+    match sub {
+        "list" => {
+            ensure_no_extra(tail, "webhook list")?;
+            Ok(Command::WebhookList)
+        }
+        "create" => {
+            let mut name: Option<String> = None;
+            let mut source: Option<String> = None;
+            let mut workflow_id: Option<String> = None;
+            let mut agent_name: Option<String> = None;
+            let mut project_id: Option<String> = None;
+            let mut label_filter: Option<String> = None;
+            let mut prompt_template: Option<String> = None;
+            let mut i = 0;
+            let mut after_dd = false;
+            while i < tail.len() {
+                let arg = tail[i].as_str();
+                if after_dd {
+                    if name.is_none() {
+                        name = Some(arg.to_string());
+                        i += 1;
+                    } else {
+                        bail!("unexpected positional argument '{arg}' for `webhook create`");
+                    }
+                    continue;
+                }
+                if arg == "--" {
+                    after_dd = true;
+                    i += 1;
+                } else if arg == "--source" || arg.starts_with("--source=") {
+                    source = Some(take_value(tail, &mut i, "--source")?);
+                } else if arg == "--workflow" || arg.starts_with("--workflow=") {
+                    workflow_id = Some(take_value(tail, &mut i, "--workflow")?);
+                } else if arg == "--agent" || arg.starts_with("--agent=") {
+                    agent_name = Some(take_value(tail, &mut i, "--agent")?);
+                } else if arg == "--project" || arg.starts_with("--project=") {
+                    project_id = Some(take_value(tail, &mut i, "--project")?);
+                } else if arg == "--label" || arg.starts_with("--label=") {
+                    label_filter = Some(take_value(tail, &mut i, "--label")?);
+                } else if arg == "--prompt" || arg.starts_with("--prompt=") {
+                    prompt_template = Some(take_value(tail, &mut i, "--prompt")?);
+                } else if arg.starts_with('-') {
+                    bail!("unknown option '{arg}' for `webhook create`");
+                } else if name.is_none() {
+                    name = Some(arg.to_string());
+                    i += 1;
+                } else {
+                    bail!("unexpected positional argument '{arg}' for `webhook create`");
+                }
+            }
+            if let Some(ref src) = source
+                && !matches!(src.as_str(), "generic" | "github" | "linear")
+            {
+                bail!("--source must be 'generic', 'github', or 'linear', got '{src}'");
+            }
+            let name = name.context(
+                "usage: monkeys webhook create <name> [--source generic|github|linear] [--workflow <id>] [--agent <name>] [--project <id>] [--label <l>] [--prompt <p>]",
+            )?;
+            Ok(Command::WebhookCreate {
+                name,
+                source,
+                workflow_id,
+                agent_name,
+                project_id,
+                label_filter,
+                prompt_template,
+            })
+        }
+        "delete" => {
+            let [id] = tail else {
+                bail!("usage: monkeys webhook delete <id>");
+            };
+            Ok(Command::WebhookDelete { id: id.clone() })
+        }
+        _ => bail!("unknown `webhook` subcommand '{sub}'; expected list, create, or delete"),
+    }
+}
+
 fn parse_workflow(args: &[String]) -> anyhow::Result<Command> {
     let Some(sub) = args.first().map(String::as_str) else {
         bail!("usage: monkeys workflow <list|start|runs|resume> ...");
@@ -1374,6 +1493,41 @@ fn execute(client: &Client, command: &Command) -> anyhow::Result<Value> {
         Command::ScheduleList => client.get("/schedules", true),
         Command::ScheduleTrigger { id } => {
             client.post(&format!("/schedules/{}/trigger", encode_segment(id)), None)
+        }
+        Command::WebhookList => client.get("/webhooks", true),
+        Command::WebhookCreate {
+            name,
+            source,
+            workflow_id,
+            agent_name,
+            project_id,
+            label_filter,
+            prompt_template,
+        } => {
+            let mut payload = Map::new();
+            payload.insert("name".to_string(), json!(name));
+            if let Some(source) = source {
+                payload.insert("source".to_string(), json!(source));
+            }
+            if let Some(workflow_id) = workflow_id {
+                payload.insert("workflow_id".to_string(), json!(workflow_id));
+            }
+            if let Some(agent_name) = agent_name {
+                payload.insert("agent_name".to_string(), json!(agent_name));
+            }
+            if let Some(project_id) = project_id {
+                payload.insert("project_id".to_string(), json!(project_id));
+            }
+            if let Some(label_filter) = label_filter {
+                payload.insert("label_filter".to_string(), json!(label_filter));
+            }
+            if let Some(prompt_template) = prompt_template {
+                payload.insert("prompt_template".to_string(), json!(prompt_template));
+            }
+            client.post("/webhooks", Some(Value::Object(payload)))
+        }
+        Command::WebhookDelete { id } => {
+            client.delete(&format!("/webhooks/{}", encode_segment(id)))
         }
         Command::WorkflowList => client.get("/workflows", true),
         Command::WorkflowStart {
@@ -1793,6 +1947,51 @@ fn format_human(command: &Command, value: &Value) -> String {
             s(value, "id"),
             s(value, "agent_name"),
         ),
+        Command::WebhookList => {
+            let Some(items) = value.as_array() else {
+                return format!("{value}\n");
+            };
+            if items.is_empty() {
+                return "no webhooks\n".to_string();
+            }
+            let mut out = String::new();
+            for hook in items {
+                let enabled = if hook.get("enabled").and_then(Value::as_bool) == Some(true) {
+                    "enabled"
+                } else {
+                    "disabled"
+                };
+                let target = hook
+                    .get("workflow_id")
+                    .and_then(Value::as_str)
+                    .or_else(|| hook.get("agent_name").and_then(Value::as_str))
+                    .unwrap_or("-");
+                let label = hook
+                    .get("label_filter")
+                    .and_then(Value::as_str)
+                    .map(|l| format!("  label={l}"))
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    "{}  {enabled}  {}  {target}  {}{label}\n",
+                    s(hook, "id"),
+                    s(hook, "source"),
+                    s(hook, "name"),
+                ));
+            }
+            out
+        }
+        Command::WebhookCreate { .. } => {
+            let hook = &value["webhook"];
+            format!(
+                "created {}  [{}]  {}\nreceive: /webhooks/{}/receive\nsigning_secret: {}\n(save this secret now; it is only shown once)\n",
+                s(hook, "id"),
+                s(hook, "source"),
+                s(hook, "name"),
+                s(hook, "id"),
+                s(value, "signing_secret"),
+            )
+        }
+        Command::WebhookDelete { id } => format!("deleted {id}\n"),
         Command::WorkflowList => {
             let Some(items) = value.as_array() else {
                 return format!("{value}\n");
@@ -2200,5 +2399,66 @@ mod tests {
             "?agent=build%20bot&status=running"
         );
         assert_eq!(format_query(&[]), "");
+    }
+
+    #[test]
+    fn webhook_subcommands_parse_list_create_and_delete() {
+        let list = parse_invocation(&args(&["webhook", "list"]), None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(list.command, Command::WebhookList);
+
+        let create = parse_invocation(
+            &args(&[
+                "webhook",
+                "create",
+                "GH Auto-Fix",
+                "--source",
+                "github",
+                "--workflow",
+                "WFL-1234",
+                "--project",
+                "PRJ-5678",
+                "--label",
+                "auto-fix",
+                "--prompt",
+                "Fix {{issue.title}}",
+            ]),
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            create.command,
+            Command::WebhookCreate {
+                name: "GH Auto-Fix".to_string(),
+                source: Some("github".to_string()),
+                workflow_id: Some("WFL-1234".to_string()),
+                agent_name: None,
+                project_id: Some("PRJ-5678".to_string()),
+                label_filter: Some("auto-fix".to_string()),
+                prompt_template: Some("Fix {{issue.title}}".to_string()),
+            }
+        );
+
+        let delete = parse_invocation(&args(&["webhook", "delete", "WHK-9999"]), None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            delete.command,
+            Command::WebhookDelete {
+                id: "WHK-9999".to_string(),
+            }
+        );
+
+        assert!(
+            parse_invocation(
+                &args(&["webhook", "create", "Bad", "--source", "gitlab"]),
+                None,
+                None
+            )
+            .is_err()
+        );
     }
 }

@@ -9,6 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use ureq::Agent;
 use ureq::config::Config;
 use uuid::Uuid;
@@ -789,4 +790,200 @@ fn agent_cli_commands_drive_plan_and_run_queue_against_live_server() {
         markdown.contains("Build handler"),
         "expected second issue in markdown:\n{markdown}"
     );
+}
+
+fn hmac_sha256_hex(secret: &str, body: &str) -> String {
+    const BLOCK_SIZE: usize = 64;
+    let key = secret.as_bytes();
+    let mut key_block = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        key_block[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; BLOCK_SIZE];
+    let mut opad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(body.as_bytes());
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    outer
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+#[test]
+fn github_webhook_hmac_signature_and_label_filter_delegate_to_workflow_live() {
+    let server = TestServer::start();
+
+    let (status, project) = server.post(
+        "/projects",
+        Some(&server.admin_token),
+        &json!({
+            "name": "Webhook E2E",
+            "issues": []
+        }),
+    );
+    assert_eq!(status, 201, "create project: {project}");
+    let project_id = project["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+
+    let (status, wf) = server.post(
+        "/workflows",
+        Some(&server.admin_token),
+        &json!({
+            "name": "Auto-fix Workflow",
+            "project_id": project_id,
+            "max_loops": 2,
+            "steps": [
+                {
+                    "step_key": "fix",
+                    "name": "Fix",
+                    "agent_name": "builder",
+                    "prompt_template": "Fix {{title}}",
+                    "enter_state": "in_progress",
+                    "is_entry": true
+                }
+            ],
+            "edges": [
+                {
+                    "from_step": "fix",
+                    "to_step": null,
+                    "on_outcome": "done",
+                    "set_state": "done"
+                }
+            ]
+        }),
+    );
+    assert_eq!(status, 201, "create workflow: {wf}");
+    let wf_id = wf["workflow"]["id"]
+        .as_str()
+        .expect("workflow id")
+        .to_string();
+
+    let (status, created) = server.post(
+        "/webhooks",
+        Some(&server.admin_token),
+        &json!({
+            "name": "GH Issues Hook",
+            "source": "github",
+            "project_id": project_id,
+            "label_filter": "auto-fix",
+            "workflow_id": wf_id
+        }),
+    );
+    assert_eq!(status, 201, "create webhook: {created}");
+    let hook_id = created["webhook"]["id"]
+        .as_str()
+        .expect("webhook id")
+        .to_string();
+    let secret = created["signing_secret"]
+        .as_str()
+        .expect("signing secret")
+        .to_string();
+
+    let receive_url = format!("{}/webhooks/{hook_id}/receive", server.base_url);
+
+    // Spawn a long-polling builder worker before delivering the webhook to confirm Condvar wakeup.
+    let poll_client = server.client.clone();
+    let poll_base_url = server.base_url.clone();
+    let poll_token = server.builder_token.clone();
+    let poll_handle = thread::spawn(move || {
+        let started = Instant::now();
+        let reply = post_json(
+            &poll_client,
+            &poll_base_url,
+            "/runs/next",
+            Some(&poll_token),
+            &json!({ "lease_seconds": 300, "wait_seconds": 5 }),
+        );
+        (reply, started.elapsed())
+    });
+    thread::sleep(Duration::from_millis(120));
+
+    // Invalid signature is rejected with 401 (no Bearer token required).
+    let mut bad_resp = server
+        .client
+        .post(&receive_url)
+        .header("X-GitHub-Event", "issues")
+        .header("X-Hub-Signature-256", "sha256=deadbeef")
+        .header("Content-Type", "application/json")
+        .send("{}")
+        .expect("send bad signature webhook");
+    assert_eq!(bad_resp.status().as_u16(), 401);
+    let _ = bad_resp.body_mut().read_to_string();
+
+    // Non-matching label is accepted and ignored.
+    let ignored_body = json!({
+        "action": "opened",
+        "issue": {
+            "title": "Docs typo",
+            "body": "Small typo",
+            "html_url": "https://github.com/phin-tech/demo/issues/100",
+            "labels": [{ "name": "docs" }]
+        }
+    })
+    .to_string();
+    let ignored_sig = format!("sha256={}", hmac_sha256_hex(&secret, &ignored_body));
+    let mut ignored_resp = server
+        .client
+        .post(&receive_url)
+        .header("X-GitHub-Event", "issues")
+        .header("X-Hub-Signature-256", &ignored_sig)
+        .header("Content-Type", "application/json")
+        .send(&ignored_body)
+        .expect("send ignored webhook");
+    assert_eq!(ignored_resp.status().as_u16(), 200);
+    let ignored_json: Value = ignored_resp.body_mut().read_json().expect("ignored json");
+    assert_eq!(ignored_json["accepted"], true);
+    assert_eq!(ignored_json["ignored"], true);
+
+    // Matching label creates an Issue, launches the Workflow, and wakes the long-polling worker.
+    let matching_body = json!({
+        "action": "opened",
+        "issue": {
+            "title": "Fix nil deref",
+            "body": "Occurs when payload is empty.",
+            "html_url": "https://github.com/phin-tech/demo/issues/101",
+            "labels": [{ "name": "bug" }, { "name": "auto-fix" }]
+        }
+    })
+    .to_string();
+    let matching_sig = format!("sha256={}", hmac_sha256_hex(&secret, &matching_body));
+    let mut ok_resp = server
+        .client
+        .post(&receive_url)
+        .header("X-GitHub-Event", "issues")
+        .header("X-Hub-Signature-256", &matching_sig)
+        .header("Content-Type", "application/json")
+        .send(&matching_body)
+        .expect("send matching webhook");
+    assert_eq!(ok_resp.status().as_u16(), 200);
+    let ok_json: Value = ok_resp.body_mut().read_json().expect("ok json");
+    assert_eq!(ok_json["accepted"], true);
+    assert_eq!(ok_json["ignored"], false);
+    assert_eq!(ok_json["issue"]["title"], "Fix nil deref");
+    assert_eq!(ok_json["workflow_run"]["workflow_id"], wf_id);
+    assert_eq!(ok_json["run"]["trigger_kind"], "workflow");
+
+    let ((poll_status, claimed), elapsed) = poll_handle.join().expect("join poll thread");
+    assert_eq!(poll_status, 200, "builder long-poll: {claimed}");
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "webhook should wake long-polling worker promptly, took {elapsed:?}"
+    );
+    assert_eq!(claimed["id"], ok_json["run"]["id"]);
+    assert_eq!(claimed["step_key"], "fix");
 }

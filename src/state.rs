@@ -128,6 +128,25 @@ string_enum! {
     pub enum ScheduleKind, label = "schedule kind" {
         Cron => "cron",
         StateTransition => "state_transition",
+        Event => "event",
+    }
+}
+
+string_enum! {
+    /// Lifecycle event kind for an event-triggered Schedule.
+    pub enum TriggerEventKind, label = "trigger event kind" {
+        PlanApproved => "plan_approved",
+        IssueCreated => "issue_created",
+        CommentCreated => "comment_created",
+    }
+}
+
+string_enum! {
+    /// Origin format and signature scheme for an inbound Webhook.
+    pub enum WebhookSource, label = "webhook source" {
+        Generic => "generic",
+        Github => "github",
+        Linear => "linear",
     }
 }
 
@@ -235,6 +254,8 @@ mod tests {
         assert_round_trip(ApprovalStatus::ALL);
         assert_round_trip(LinkKind::ALL);
         assert_round_trip(ScheduleKind::ALL);
+        assert_round_trip(TriggerEventKind::ALL);
+        assert_round_trip(WebhookSource::ALL);
         assert_round_trip(RunOutcome::ALL);
         assert_round_trip(RunStatus::ALL);
         assert_round_trip(WorkflowRunStatus::ALL);
@@ -254,6 +275,12 @@ mod tests {
         for &s in ScheduleKind::ALL {
             assert_eq!(ScheduleKind::parse(s.as_str()).unwrap(), s);
         }
+        for &s in TriggerEventKind::ALL {
+            assert_eq!(TriggerEventKind::parse(s.as_str()).unwrap(), s);
+        }
+        for &s in WebhookSource::ALL {
+            assert_eq!(WebhookSource::parse(s.as_str()).unwrap(), s);
+        }
         for &s in RunOutcome::ALL {
             assert_eq!(RunOutcome::parse(s.as_str()).unwrap(), s);
         }
@@ -272,6 +299,13 @@ mod tests {
             "changes_requested"
         );
         assert_eq!(ScheduleKind::StateTransition.as_str(), "state_transition");
+        assert_eq!(ScheduleKind::Event.as_str(), "event");
+        assert_eq!(TriggerEventKind::PlanApproved.as_str(), "plan_approved");
+        assert_eq!(TriggerEventKind::IssueCreated.as_str(), "issue_created");
+        assert_eq!(TriggerEventKind::CommentCreated.as_str(), "comment_created");
+        assert_eq!(WebhookSource::Generic.as_str(), "generic");
+        assert_eq!(WebhookSource::Github.as_str(), "github");
+        assert_eq!(WebhookSource::Linear.as_str(), "linear");
         assert_eq!(RunOutcome::ChangesRequested.as_str(), "changes_requested");
         assert_eq!(
             WorkflowRunStatus::PausedMaxLoops.as_str(),
@@ -298,6 +332,14 @@ mod tests {
         ));
         assert!(matches!(
             ScheduleKind::parse("manual"),
+            Err(WorkError::Invalid(_))
+        ));
+        assert!(matches!(
+            TriggerEventKind::parse("deleted"),
+            Err(WorkError::Invalid(_))
+        ));
+        assert!(matches!(
+            WebhookSource::parse("gitlab"),
             Err(WorkError::Invalid(_))
         ));
         assert!(matches!(

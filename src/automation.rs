@@ -10,7 +10,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::cost::{self, Usage};
 use crate::cron::CronExpr;
 use crate::db::{Db, DbError, DbRow, DbVal};
-use crate::state::{IssueState, RunOutcome, RunStatus, ScheduleKind, WorkflowRunStatus};
+use crate::state::{
+    IssueState, RunOutcome, RunStatus, ScheduleKind, TriggerEventKind, WorkflowRunStatus,
+};
 use crate::store::{Comment, Issue, IssuePatch, Store, WorkError, parse_col, parse_opt_col};
 
 const RUN_COLUMNS: &str = "id, trigger_kind, trigger_id, workflow_run_id, step_key, attempt, via_edge_id, \
@@ -20,6 +22,7 @@ const RUN_COLUMNS: &str = "id, trigger_kind, trigger_id, workflow_run_id, step_k
 
 const SCHEDULE_COLUMNS: &str = "id, name, enabled, kind, cron_expr, from_state, to_state, \
     label_filter, project_id, agent_name, prompt_template, webhook_url, \
+    workflow_id, event_kind, mention_filter, \
     last_run_at, next_run_at, created_by, created_at, updated_at";
 
 const WORKFLOW_COLUMNS: &str = "id, name, description, enabled, project_id, trigger_state, \
@@ -459,6 +462,9 @@ pub struct Schedule {
     pub agent_name: String,
     pub prompt_template: String,
     pub webhook_url: Option<String>,
+    pub workflow_id: Option<String>,
+    pub event_kind: Option<TriggerEventKind>,
+    pub mention_filter: Option<String>,
     pub last_run_at: Option<i64>,
     pub next_run_at: Option<i64>,
     pub created_by: String,
@@ -477,10 +483,17 @@ pub struct ScheduleInput {
     pub to_state: Option<IssueState>,
     pub label_filter: Option<String>,
     pub project_id: Option<String>,
+    #[serde(default)]
     pub agent_name: String,
     #[serde(default)]
     pub prompt_template: String,
     pub webhook_url: Option<String>,
+    #[serde(default)]
+    pub workflow_id: Option<String>,
+    #[serde(default)]
+    pub event_kind: Option<TriggerEventKind>,
+    #[serde(default)]
+    pub mention_filter: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -501,15 +514,31 @@ pub struct SchedulePatch {
     pub prompt_template: Option<String>,
     #[serde(default, deserialize_with = "double_option")]
     pub webhook_url: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub workflow_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub event_kind: Option<Option<TriggerEventKind>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub mention_filter: Option<Option<String>>,
 }
 
-/// Creates a cron or state-transition Schedule.
+/// Creates a cron, state-transition, or lifecycle-event Schedule.
 pub fn create_schedule(
     store: &Store,
     input: &ScheduleInput,
     actor: &str,
     now: i64,
 ) -> Result<Schedule, WorkError> {
+    let workflow_id = input
+        .workflow_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let mention_filter = input
+        .mention_filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
     let next_run_at = validate_schedule_fields(
         store,
         &input.name,
@@ -519,6 +548,8 @@ pub fn create_schedule(
         input.to_state,
         input.project_id.as_deref(),
         &input.agent_name,
+        workflow_id,
+        input.event_kind,
         now,
     )?;
 
@@ -526,9 +557,10 @@ pub fn create_schedule(
     store.db().execute(
         "INSERT INTO schedules (
              id, name, enabled, kind, cron_expr, from_state, to_state, label_filter,
-             project_id, agent_name, prompt_template, webhook_url, next_run_at,
+             project_id, agent_name, prompt_template, webhook_url,
+             workflow_id, event_kind, mention_filter, next_run_at,
              created_by, created_at, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15)",
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?18)",
         &[
             id.as_str().into(),
             input.name.as_str().into(),
@@ -542,6 +574,9 @@ pub fn create_schedule(
             input.agent_name.as_str().into(),
             input.prompt_template.as_str().into(),
             input.webhook_url.as_deref().into(),
+            workflow_id.into(),
+            input.event_kind.into(),
+            mention_filter.into(),
             next_run_at.into(),
             actor.into(),
             now.into(),
@@ -604,6 +639,24 @@ pub fn update_schedule(
         Some(value) => value.as_deref(),
         None => current.webhook_url.as_deref(),
     };
+    let workflow_id = match &patch.workflow_id {
+        Some(value) => value
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty()),
+        None => current.workflow_id.as_deref(),
+    };
+    let event_kind = match &patch.event_kind {
+        Some(value) => *value,
+        None => current.event_kind,
+    };
+    let mention_filter = match &patch.mention_filter {
+        Some(value) => value
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty()),
+        None => current.mention_filter.as_deref(),
+    };
 
     let computed_next = validate_schedule_fields(
         store,
@@ -614,6 +667,8 @@ pub fn update_schedule(
         to_state,
         project_id,
         agent_name,
+        workflow_id,
+        event_kind,
         now,
     )?;
 
@@ -631,7 +686,8 @@ pub fn update_schedule(
         "UPDATE schedules SET
              name = ?2, enabled = ?3, cron_expr = ?4, from_state = ?5, to_state = ?6,
              label_filter = ?7, project_id = ?8, agent_name = ?9, prompt_template = ?10,
-             webhook_url = ?11, next_run_at = ?12, updated_at = ?13
+             webhook_url = ?11, workflow_id = ?12, event_kind = ?13, mention_filter = ?14,
+             next_run_at = ?15, updated_at = ?16
          WHERE id = ?1",
         &[
             id.into(),
@@ -645,6 +701,9 @@ pub fn update_schedule(
             agent_name.into(),
             prompt_template.into(),
             webhook_url.into(),
+            workflow_id.into(),
+            event_kind.into(),
+            mention_filter.into(),
             next_run_at.into(),
             now.into(),
         ],
@@ -663,7 +722,8 @@ pub fn delete_schedule(store: &Store, id: &str) -> Result<(), WorkError> {
     Ok(())
 }
 
-/// Enqueues a manual Run for a Schedule and returns `(run, schedule.webhook_url)`.
+/// Triggers a Schedule manually: starts its Workflow on the top ready Issue in its Project when configured,
+/// or falls back to enqueuing a single Run. Returns `(run, schedule.webhook_url)`.
 pub fn trigger_schedule(
     store: &Store,
     id: &str,
@@ -671,6 +731,43 @@ pub fn trigger_schedule(
     now: i64,
 ) -> Result<(Run, Option<String>), WorkError> {
     let schedule = get_schedule(store, id)?;
+    if let Some(wf_id) = schedule
+        .workflow_id
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        if let Some(pid) = schedule.project_id.as_deref() {
+            let status = crate::plan::plan_status(store, pid, now)?;
+            if let Some(issue) = status.ready.first() {
+                let (wf_run, run) = start_workflow(store, wf_id, &issue.id, actor, now)?;
+                store.db().execute(
+                    "UPDATE schedules SET last_run_at = ?2, updated_at = ?2 WHERE id = ?1",
+                    &[schedule.id.as_str().into(), now.into()],
+                )?;
+                store.record_event(
+                    Some(pid),
+                    Some(&issue.id),
+                    actor,
+                    "schedule_triggered",
+                    &serde_json::json!({
+                        "schedule_id": schedule.id,
+                        "workflow_id": wf_id,
+                        "workflow_run_id": wf_run.id,
+                        "run_id": run.id,
+                        "trigger": "manual",
+                    }),
+                    now,
+                )?;
+                return Ok((run, schedule.webhook_url));
+            }
+        }
+        if schedule.agent_name.trim().is_empty() {
+            return Err(WorkError::Conflict(format!(
+                "schedule {id} targets workflow {wf_id}, but no ready issue or fallback agent_name is available"
+            )));
+        }
+    }
+
     let run = enqueue_run(
         store,
         &EnqueueRun {
@@ -707,7 +804,7 @@ pub fn runs_for_schedule(store: &Store, schedule_id: &str) -> Result<Vec<Run>, W
     get_schedule(store, schedule_id)?;
     let sql = format!(
         "SELECT {RUN_COLUMNS} FROM runs
-         WHERE trigger_id = ?1 AND trigger_kind IN ('cron', 'state_transition', 'manual')
+         WHERE trigger_id = ?1 AND trigger_kind IN ('cron', 'state_transition', 'event', 'manual')
          ORDER BY created_at DESC, id DESC"
     );
     Ok(store
@@ -740,6 +837,53 @@ pub fn tick_cron_schedules(
                 schedule.id
             ))
         })?;
+        let next_run_at = expr.next_after(now);
+        // Advance next_run_at even when no ready issue exists so a workflow schedule cannot spin every tick.
+        store.db().execute(
+            "UPDATE schedules SET last_run_at = ?2, next_run_at = ?3, updated_at = ?2 WHERE id = ?1",
+            &[schedule.id.as_str().into(), now.into(), next_run_at.into()],
+        )?;
+
+        if let Some(wf_id) = schedule
+            .workflow_id
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
+            let mut started_wf = None;
+            if let Some(pid) = schedule.project_id.as_deref() {
+                let status = crate::plan::plan_status(store, pid, now)?;
+                for issue in &status.ready {
+                    if !has_active_workflow_run(store, wf_id, &issue.id)? {
+                        let (wf_run, run) =
+                            start_workflow(store, wf_id, &issue.id, "scheduler", now)?;
+                        started_wf = Some((wf_run, run, issue.id.clone()));
+                        break;
+                    }
+                }
+            }
+            if let Some((wf_run, run, issue_id)) = started_wf {
+                store.record_event(
+                    schedule.project_id.as_deref(),
+                    Some(&issue_id),
+                    "scheduler",
+                    "schedule_triggered",
+                    &serde_json::json!({
+                        "schedule_id": schedule.id,
+                        "workflow_id": wf_id,
+                        "workflow_run_id": wf_run.id,
+                        "run_id": run.id,
+                        "trigger": "cron",
+                    }),
+                    now,
+                )?;
+                triggered.push((run, schedule.webhook_url));
+                continue;
+            }
+            if schedule.agent_name.trim().is_empty() {
+                continue;
+            }
+        }
+
         let run = enqueue_run(
             store,
             &EnqueueRun {
@@ -751,11 +895,6 @@ pub fn tick_cron_schedules(
                 ..EnqueueRun::default()
             },
             now,
-        )?;
-        let next_run_at = expr.next_after(now);
-        store.db().execute(
-            "UPDATE schedules SET last_run_at = ?2, next_run_at = ?3, updated_at = ?2 WHERE id = ?1",
-            &[schedule.id.as_str().into(), now.into(), next_run_at.into()],
         )?;
         store.record_event(
             schedule.project_id.as_deref(),
@@ -809,6 +948,39 @@ pub fn on_issue_state_changed(
             && !required_label.is_empty()
             && !issue.labels.iter().any(|label| label == required_label)
         {
+            continue;
+        }
+
+        if let Some(wf_id) = schedule
+            .workflow_id
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
+            if has_active_workflow_run(store, wf_id, &issue.id)? {
+                continue;
+            }
+            let (wf_run, run) = start_workflow(store, wf_id, &issue.id, actor, now)?;
+            store.db().execute(
+                "UPDATE schedules SET last_run_at = ?2, updated_at = ?2 WHERE id = ?1",
+                &[schedule.id.as_str().into(), now.into()],
+            )?;
+            store.record_event(
+                issue.project.as_deref(),
+                Some(&issue.id),
+                actor,
+                "schedule_triggered",
+                &serde_json::json!({
+                    "schedule_id": schedule.id,
+                    "workflow_id": wf_id,
+                    "workflow_run_id": wf_run.id,
+                    "run_id": run.id,
+                    "trigger": "state_transition",
+                    "from_state": from_state,
+                    "to_state": to_state,
+                }),
+                now,
+            )?;
+            enqueued.push((run, schedule.webhook_url));
             continue;
         }
 
@@ -876,19 +1048,327 @@ pub fn on_issue_state_changed(
         {
             continue;
         }
-        let active = store.db().query_row(
-            "SELECT COUNT(*) FROM workflow_runs
-             WHERE workflow_id = ?1
-               AND issue_id = ?2
-               AND status IN ('running', 'paused_max_loops', 'paused_budget')",
-            &[workflow.id.as_str().into(), issue.id.as_str().into()],
-            |row| row.get_i64(0),
-        )?;
-        if active > 0 {
+        if has_active_workflow_run(store, &workflow.id, &issue.id)? {
             continue;
         }
         let (_wf_run, run) = start_workflow(store, &workflow.id, &issue.id, actor, now)?;
         enqueued.push((run, None));
+    }
+
+    Ok(enqueued)
+}
+
+/// Evaluates enabled `event` Schedules for `issue_created`, launching a Workflow or enqueuing a Run.
+pub fn on_issue_created(
+    store: &Store,
+    issue: &Issue,
+    actor: &str,
+    now: i64,
+) -> Result<Vec<(Run, Option<String>)>, WorkError> {
+    let sql = format!(
+        "SELECT {SCHEDULE_COLUMNS} FROM schedules
+         WHERE enabled = 1 AND kind = 'event' AND event_kind = 'issue_created'
+         ORDER BY created_at ASC, id ASC"
+    );
+    let schedules = store.db().query_all(&sql, &[], schedule_from_row)?;
+    let mut enqueued = Vec::new();
+
+    for schedule in schedules {
+        if !matches_project(&schedule, issue.project.as_deref()) {
+            continue;
+        }
+        if !matches_label_filter(&schedule, &issue.labels) {
+            continue;
+        }
+        if let Some(wf_id) = schedule
+            .workflow_id
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
+            if has_active_workflow_run(store, wf_id, &issue.id)? {
+                continue;
+            }
+            let (wf_run, run) = start_workflow(store, wf_id, &issue.id, actor, now)?;
+            store.db().execute(
+                "UPDATE schedules SET last_run_at = ?2, updated_at = ?2 WHERE id = ?1",
+                &[schedule.id.as_str().into(), now.into()],
+            )?;
+            store.record_event(
+                issue.project.as_deref(),
+                Some(&issue.id),
+                actor,
+                "schedule_triggered",
+                &serde_json::json!({
+                    "schedule_id": schedule.id,
+                    "workflow_id": wf_id,
+                    "workflow_run_id": wf_run.id,
+                    "run_id": run.id,
+                    "trigger": "event",
+                    "event_kind": TriggerEventKind::IssueCreated,
+                }),
+                now,
+            )?;
+            enqueued.push((run, schedule.webhook_url));
+            continue;
+        }
+        if schedule.agent_name.trim().is_empty() {
+            continue;
+        }
+        let prompt = render_prompt(&schedule.prompt_template, issue, None);
+        let run = enqueue_run(
+            store,
+            &EnqueueRun {
+                trigger_kind: "event",
+                trigger_id: Some(&schedule.id),
+                project_id: issue.project.as_deref(),
+                issue_id: Some(&issue.id),
+                agent_name: &schedule.agent_name,
+                prompt: &prompt,
+                ..EnqueueRun::default()
+            },
+            now,
+        )?;
+        store.db().execute(
+            "UPDATE schedules SET last_run_at = ?2, updated_at = ?2 WHERE id = ?1",
+            &[schedule.id.as_str().into(), now.into()],
+        )?;
+        store.record_event(
+            issue.project.as_deref(),
+            Some(&issue.id),
+            actor,
+            "schedule_triggered",
+            &serde_json::json!({
+                "schedule_id": schedule.id,
+                "run_id": run.id,
+                "trigger": "event",
+                "event_kind": TriggerEventKind::IssueCreated,
+            }),
+            now,
+        )?;
+        enqueued.push((run, schedule.webhook_url));
+    }
+
+    Ok(enqueued)
+}
+
+/// Evaluates enabled `event` Schedules for `plan_approved`, starting Workflows on every ready Issue or enqueuing a project-level Run.
+pub fn on_plan_approved(
+    store: &Store,
+    project_id: &str,
+    actor: &str,
+    now: i64,
+) -> Result<Vec<(Run, Option<String>)>, WorkError> {
+    let sql = format!(
+        "SELECT {SCHEDULE_COLUMNS} FROM schedules
+         WHERE enabled = 1 AND kind = 'event' AND event_kind = 'plan_approved'
+         ORDER BY created_at ASC, id ASC"
+    );
+    let schedules = store.db().query_all(&sql, &[], schedule_from_row)?;
+    let mut enqueued = Vec::new();
+
+    for schedule in schedules {
+        if !matches_project(&schedule, Some(project_id)) {
+            continue;
+        }
+        if let Some(wf_id) = schedule
+            .workflow_id
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
+            let status = crate::plan::plan_status(store, project_id, now)?;
+            let mut started_any = false;
+            for issue in &status.ready {
+                if has_active_workflow_run(store, wf_id, &issue.id)? {
+                    continue;
+                }
+                let (wf_run, run) = start_workflow(store, wf_id, &issue.id, actor, now)?;
+                store.record_event(
+                    Some(project_id),
+                    Some(&issue.id),
+                    actor,
+                    "schedule_triggered",
+                    &serde_json::json!({
+                        "schedule_id": schedule.id,
+                        "workflow_id": wf_id,
+                        "workflow_run_id": wf_run.id,
+                        "run_id": run.id,
+                        "trigger": "event",
+                        "event_kind": TriggerEventKind::PlanApproved,
+                    }),
+                    now,
+                )?;
+                enqueued.push((run, schedule.webhook_url.clone()));
+                started_any = true;
+            }
+            if started_any {
+                store.db().execute(
+                    "UPDATE schedules SET last_run_at = ?2, updated_at = ?2 WHERE id = ?1",
+                    &[schedule.id.as_str().into(), now.into()],
+                )?;
+            }
+            continue;
+        }
+        if schedule.agent_name.trim().is_empty() {
+            continue;
+        }
+        let run = enqueue_run(
+            store,
+            &EnqueueRun {
+                trigger_kind: "event",
+                trigger_id: Some(&schedule.id),
+                project_id: Some(project_id),
+                agent_name: &schedule.agent_name,
+                prompt: &schedule.prompt_template,
+                ..EnqueueRun::default()
+            },
+            now,
+        )?;
+        store.db().execute(
+            "UPDATE schedules SET last_run_at = ?2, updated_at = ?2 WHERE id = ?1",
+            &[schedule.id.as_str().into(), now.into()],
+        )?;
+        store.record_event(
+            Some(project_id),
+            None,
+            actor,
+            "schedule_triggered",
+            &serde_json::json!({
+                "schedule_id": schedule.id,
+                "run_id": run.id,
+                "trigger": "event",
+                "event_kind": TriggerEventKind::PlanApproved,
+            }),
+            now,
+        )?;
+        enqueued.push((run, schedule.webhook_url));
+    }
+
+    Ok(enqueued)
+}
+
+/// Evaluates enabled `event` Schedules for `comment_created`, guarding against self-loops and matching `mention_filter`.
+pub fn on_comment_created(
+    store: &Store,
+    issue: &Issue,
+    comment: &Comment,
+    actor: &str,
+    now: i64,
+) -> Result<Vec<(Run, Option<String>)>, WorkError> {
+    let sql = format!(
+        "SELECT {SCHEDULE_COLUMNS} FROM schedules
+         WHERE enabled = 1 AND kind = 'event' AND event_kind = 'comment_created'
+         ORDER BY created_at ASC, id ASC"
+    );
+    let schedules = store.db().query_all(&sql, &[], schedule_from_row)?;
+    let comment_lower = comment.body.to_lowercase();
+    let mut enqueued = Vec::new();
+
+    for schedule in schedules {
+        if !matches_project(&schedule, issue.project.as_deref()) {
+            continue;
+        }
+        if !matches_label_filter(&schedule, &issue.labels) {
+            continue;
+        }
+        // Skip comments authored by the target agent to prevent self-triggering reply loops.
+        if !schedule.agent_name.trim().is_empty() && comment.agent == schedule.agent_name {
+            continue;
+        }
+        if let Some(needle) = schedule
+            .mention_filter
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            && !comment_lower.contains(&needle.to_lowercase())
+        {
+            continue;
+        }
+
+        let comment_block = format!("Comment by {}:\n{}", comment.agent, comment.body);
+
+        if let Some(wf_id) = schedule
+            .workflow_id
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
+            if has_active_workflow_run(store, wf_id, &issue.id)? {
+                continue;
+            }
+            let (wf_run, mut run) = start_workflow(store, wf_id, &issue.id, actor, now)?;
+            let prompt = if run.prompt.trim().is_empty() {
+                comment_block
+            } else {
+                format!("{}\n\n{comment_block}", run.prompt)
+            };
+            store.db().execute(
+                "UPDATE runs SET prompt = ?2 WHERE id = ?1",
+                &[run.id.as_str().into(), prompt.as_str().into()],
+            )?;
+            run.prompt = prompt;
+            store.db().execute(
+                "UPDATE schedules SET last_run_at = ?2, updated_at = ?2 WHERE id = ?1",
+                &[schedule.id.as_str().into(), now.into()],
+            )?;
+            store.record_event(
+                issue.project.as_deref(),
+                Some(&issue.id),
+                actor,
+                "schedule_triggered",
+                &serde_json::json!({
+                    "schedule_id": schedule.id,
+                    "workflow_id": wf_id,
+                    "workflow_run_id": wf_run.id,
+                    "run_id": run.id,
+                    "comment_id": comment.id,
+                    "trigger": "event",
+                    "event_kind": TriggerEventKind::CommentCreated,
+                }),
+                now,
+            )?;
+            enqueued.push((run, schedule.webhook_url));
+            continue;
+        }
+        if schedule.agent_name.trim().is_empty() {
+            continue;
+        }
+        let base_prompt = render_prompt(&schedule.prompt_template, issue, None);
+        let prompt = if base_prompt.trim().is_empty() {
+            comment_block
+        } else {
+            format!("{base_prompt}\n\n{comment_block}")
+        };
+        let run = enqueue_run(
+            store,
+            &EnqueueRun {
+                trigger_kind: "event",
+                trigger_id: Some(&schedule.id),
+                project_id: issue.project.as_deref(),
+                issue_id: Some(&issue.id),
+                agent_name: &schedule.agent_name,
+                prompt: &prompt,
+                ..EnqueueRun::default()
+            },
+            now,
+        )?;
+        store.db().execute(
+            "UPDATE schedules SET last_run_at = ?2, updated_at = ?2 WHERE id = ?1",
+            &[schedule.id.as_str().into(), now.into()],
+        )?;
+        store.record_event(
+            issue.project.as_deref(),
+            Some(&issue.id),
+            actor,
+            "schedule_triggered",
+            &serde_json::json!({
+                "schedule_id": schedule.id,
+                "run_id": run.id,
+                "comment_id": comment.id,
+                "trigger": "event",
+                "event_kind": TriggerEventKind::CommentCreated,
+            }),
+            now,
+        )?;
+        enqueued.push((run, schedule.webhook_url));
     }
 
     Ok(enqueued)
@@ -1708,6 +2188,8 @@ fn validate_schedule_fields(
     to_state: Option<IssueState>,
     project_id: Option<&str>,
     agent_name: &str,
+    workflow_id: Option<&str>,
+    event_kind: Option<TriggerEventKind>,
     now: i64,
 ) -> Result<Option<i64>, WorkError> {
     if name.trim().is_empty() {
@@ -1715,9 +2197,13 @@ fn validate_schedule_fields(
             "schedule name must not be empty".to_string(),
         ));
     }
-    if agent_name.trim().is_empty() {
+    let has_workflow = workflow_id.is_some_and(|value| !value.trim().is_empty());
+    if let Some(wf_id) = workflow_id.filter(|value| !value.trim().is_empty()) {
+        get_workflow(store, wf_id)?;
+    }
+    if !has_workflow && agent_name.trim().is_empty() {
         return Err(WorkError::Invalid(
-            "schedule agent_name must not be empty".to_string(),
+            "schedule requires either workflow_id or agent_name".to_string(),
         ));
     }
     if let Some(pid) = project_id {
@@ -1752,6 +2238,51 @@ fn validate_schedule_fields(
             }
             Ok(None)
         }
+        ScheduleKind::Event => {
+            if event_kind.is_none() {
+                return Err(WorkError::Invalid(
+                    "event schedule requires event_kind".to_string(),
+                ));
+            }
+            Ok(None)
+        }
+    }
+}
+
+pub(crate) fn has_active_workflow_run(
+    store: &Store,
+    workflow_id: &str,
+    issue_id: &str,
+) -> Result<bool, WorkError> {
+    let active = store.db().query_row(
+        "SELECT COUNT(*) FROM workflow_runs
+         WHERE workflow_id = ?1
+           AND issue_id = ?2
+           AND status IN ('running', 'paused_max_loops', 'paused_budget')",
+        &[workflow_id.into(), issue_id.into()],
+        |row| row.get_i64(0),
+    )?;
+    Ok(active > 0)
+}
+
+fn matches_project(schedule: &Schedule, project_id: Option<&str>) -> bool {
+    match schedule.project_id.as_deref() {
+        Some(required) => project_id == Some(required),
+        None => true,
+    }
+}
+
+fn matches_label_filter(schedule: &Schedule, labels: &[String]) -> bool {
+    match schedule
+        .label_filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(required) => labels
+            .iter()
+            .any(|label| label.eq_ignore_ascii_case(required)),
+        None => true,
     }
 }
 
@@ -1965,7 +2496,11 @@ fn is_loop_back(
     Ok(to_first <= from_first)
 }
 
-fn render_prompt(template: &str, issue: &Issue, state_override: Option<IssueState>) -> String {
+pub(crate) fn render_prompt(
+    template: &str,
+    issue: &Issue,
+    state_override: Option<IssueState>,
+) -> String {
     let state = state_override.unwrap_or(issue.state);
     template
         .replace("{{issue.id}}", &issue.id)
@@ -2033,11 +2568,14 @@ fn schedule_from_row(row: &DbRow) -> Result<Schedule, DbError> {
         agent_name: row.get_string(9)?,
         prompt_template: row.get_string(10)?,
         webhook_url: row.get_opt_string(11)?,
-        last_run_at: row.get_opt_i64(12)?,
-        next_run_at: row.get_opt_i64(13)?,
-        created_by: row.get_string(14)?,
-        created_at: row.get_i64(15)?,
-        updated_at: row.get_i64(16)?,
+        workflow_id: row.get_opt_string(12)?,
+        event_kind: parse_opt_col(row.get_opt_string(13)?, TriggerEventKind::parse)?,
+        mention_filter: row.get_opt_string(14)?,
+        last_run_at: row.get_opt_i64(15)?,
+        next_run_at: row.get_opt_i64(16)?,
+        created_by: row.get_string(17)?,
+        created_at: row.get_i64(18)?,
+        updated_at: row.get_i64(19)?,
     })
 }
 
@@ -2205,6 +2743,9 @@ mod tests {
                 agent_name: "sweeper".to_string(),
                 prompt_template: "Run sweep".to_string(),
                 webhook_url: Some("https://hook.example.test/sweep".to_string()),
+                workflow_id: None,
+                event_kind: None,
+                mention_filter: None,
             },
             "sam",
             t0,
@@ -2305,6 +2846,9 @@ mod tests {
                 prompt_template: "Review {{issue.id}} {{issue.title}} [{{issue.state}}]"
                     .to_string(),
                 webhook_url: Some("https://hook.example.test/review".to_string()),
+                workflow_id: None,
+                event_kind: None,
+                mention_filter: None,
             },
             "sam",
             1_000,
@@ -3066,5 +3610,368 @@ mod tests {
                 "expected invalid error for {bad_limit}, got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn cron_and_state_transition_schedules_launch_workflows_and_deduplicate() {
+        let store = Store::in_memory().unwrap();
+        let project = store
+            .create_project("Auto WF", "", "", "sam", 1_000)
+            .unwrap();
+        let issue = store
+            .create_issue_in(
+                &IssueDraft {
+                    title: "Ship feature",
+                    project: Some(&project.id),
+                    state: Some(IssueState::Todo),
+                    ..IssueDraft::default()
+                },
+                1_000,
+            )
+            .unwrap();
+        let mut wf_input = impl_review_workflow(2, None);
+        wf_input.trigger_state = None;
+        let wf = create_workflow(&store, &wf_input, "sam", 1_000).unwrap();
+
+        // Cron schedule targeting a workflow with no agent_name starts on the top ready issue.
+        let cron_due = CronExpr::parse("*/5 * * * *")
+            .unwrap()
+            .next_after(1_000)
+            .unwrap();
+        let cron_sched = create_schedule(
+            &store,
+            &ScheduleInput {
+                name: "Pick ready".to_string(),
+                enabled: true,
+                kind: ScheduleKind::Cron,
+                cron_expr: Some("*/5 * * * *".to_string()),
+                from_state: None,
+                to_state: None,
+                label_filter: None,
+                project_id: Some(project.id.clone()),
+                agent_name: String::new(),
+                prompt_template: String::new(),
+                webhook_url: None,
+                workflow_id: Some(wf.workflow.id.clone()),
+                event_kind: None,
+                mention_filter: None,
+            },
+            "sam",
+            1_000,
+        )
+        .unwrap();
+        let fired = tick_cron_schedules(&store, cron_due).unwrap();
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].0.trigger_kind, "workflow");
+        assert_eq!(fired[0].0.issue_id.as_deref(), Some(issue.id.as_str()));
+        assert_eq!(
+            list_workflow_runs(&store, Some(&wf.workflow.id), Some(&issue.id))
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Re-running cron when no ready issues remain advances next_run_at cleanly without panicking.
+        let next_due = get_schedule(&store, &cron_sched.id)
+            .unwrap()
+            .next_run_at
+            .unwrap();
+        assert!(tick_cron_schedules(&store, next_due).unwrap().is_empty());
+
+        // State-transition schedule targeting a workflow is deduplicated while workflow run is active.
+        let st_sched = create_schedule(
+            &store,
+            &ScheduleInput {
+                name: "Transition WF".to_string(),
+                enabled: true,
+                kind: ScheduleKind::StateTransition,
+                cron_expr: None,
+                from_state: Some(IssueState::Todo),
+                to_state: Some(IssueState::InReview),
+                label_filter: None,
+                project_id: Some(project.id.clone()),
+                agent_name: String::new(),
+                prompt_template: String::new(),
+                webhook_url: None,
+                workflow_id: Some(wf.workflow.id.clone()),
+                event_kind: None,
+                mention_filter: None,
+            },
+            "sam",
+            1_000,
+        )
+        .unwrap();
+        assert!(
+            on_issue_state_changed(
+                &store,
+                &issue,
+                IssueState::Todo,
+                IssueState::InReview,
+                "sam",
+                1_050
+            )
+            .unwrap()
+            .is_empty()
+        );
+        delete_schedule(&store, &st_sched.id).unwrap();
+
+        // Validation requires event_kind for event schedules and either workflow_id or agent_name.
+        assert!(matches!(
+            create_schedule(
+                &store,
+                &ScheduleInput {
+                    name: "Missing event kind".to_string(),
+                    enabled: true,
+                    kind: ScheduleKind::Event,
+                    cron_expr: None,
+                    from_state: None,
+                    to_state: None,
+                    label_filter: None,
+                    project_id: None,
+                    agent_name: "builder".to_string(),
+                    prompt_template: String::new(),
+                    webhook_url: None,
+                    workflow_id: None,
+                    event_kind: None,
+                    mention_filter: None,
+                },
+                "sam",
+                1_000
+            ),
+            Err(WorkError::Invalid(_))
+        ));
+        assert!(matches!(
+            create_schedule(
+                &store,
+                &ScheduleInput {
+                    name: "No target".to_string(),
+                    enabled: true,
+                    kind: ScheduleKind::Event,
+                    cron_expr: None,
+                    from_state: None,
+                    to_state: None,
+                    label_filter: None,
+                    project_id: None,
+                    agent_name: "   ".to_string(),
+                    prompt_template: String::new(),
+                    webhook_url: None,
+                    workflow_id: None,
+                    event_kind: Some(TriggerEventKind::IssueCreated),
+                    mention_filter: None,
+                },
+                "sam",
+                1_000
+            ),
+            Err(WorkError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn plan_approved_event_trigger_auto_starts_workflow_on_ready_issues() {
+        let store = Store::in_memory().unwrap();
+        let project = store
+            .create_project("Launch", "Go live", "Spec", "sam", 1_000)
+            .unwrap();
+        let first = store
+            .create_issue_in(
+                &IssueDraft {
+                    title: "Ready task",
+                    project: Some(&project.id),
+                    state: Some(IssueState::Todo),
+                    ..IssueDraft::default()
+                },
+                1_000,
+            )
+            .unwrap();
+        let blocked = store
+            .create_issue_in(
+                &IssueDraft {
+                    title: "Blocked task",
+                    project: Some(&project.id),
+                    state: Some(IssueState::Todo),
+                    ..IssueDraft::default()
+                },
+                1_000,
+            )
+            .unwrap();
+        store
+            .add_link(&first.id, &blocked.id, crate::state::LinkKind::Blocks)
+            .unwrap();
+
+        let mut wf_input = impl_review_workflow(2, None);
+        wf_input.trigger_state = None;
+        let wf = create_workflow(&store, &wf_input, "sam", 1_000).unwrap();
+
+        let sched = create_schedule(
+            &store,
+            &ScheduleInput {
+                name: "Auto-start on approval".to_string(),
+                enabled: true,
+                kind: ScheduleKind::Event,
+                cron_expr: None,
+                from_state: None,
+                to_state: None,
+                label_filter: None,
+                project_id: Some(project.id.clone()),
+                agent_name: String::new(),
+                prompt_template: String::new(),
+                webhook_url: Some("https://hook.example.test/approved".to_string()),
+                workflow_id: Some(wf.workflow.id.clone()),
+                event_kind: Some(TriggerEventKind::PlanApproved),
+                mention_filter: None,
+            },
+            "sam",
+            1_000,
+        )
+        .unwrap();
+
+        let started = on_plan_approved(&store, &project.id, "sam", 1_100).unwrap();
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0].0.issue_id.as_deref(), Some(first.id.as_str()));
+        assert_eq!(started[0].0.trigger_kind, "workflow");
+        assert_eq!(
+            started[0].1.as_deref(),
+            Some("https://hook.example.test/approved")
+        );
+        assert_eq!(
+            get_schedule(&store, &sched.id).unwrap().last_run_at,
+            Some(1_100)
+        );
+
+        // Second approval call does not duplicate the active workflow run on `first` (and `blocked` is still blocked).
+        assert!(
+            on_plan_approved(&store, &project.id, "sam", 1_200)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn issue_created_and_comment_created_event_triggers_respect_filters_and_self_loop_guard() {
+        let store = Store::in_memory().unwrap();
+        let project = store
+            .create_project("Support", "", "", "sam", 1_000)
+            .unwrap();
+        let labels = vec!["Bug".to_string()];
+        let issue = store
+            .create_issue_in(
+                &IssueDraft {
+                    title: "Crash on save",
+                    project: Some(&project.id),
+                    labels: &labels,
+                    ..IssueDraft::default()
+                },
+                1_000,
+            )
+            .unwrap();
+
+        // issue_created matches case-insensitively on label_filter.
+        let ic_sched = create_schedule(
+            &store,
+            &ScheduleInput {
+                name: "Triage bugs".to_string(),
+                enabled: true,
+                kind: ScheduleKind::Event,
+                cron_expr: None,
+                from_state: None,
+                to_state: None,
+                label_filter: Some("bug".to_string()),
+                project_id: Some(project.id.clone()),
+                agent_name: "triager".to_string(),
+                prompt_template: "Triage {{issue.title}}".to_string(),
+                webhook_url: None,
+                workflow_id: None,
+                event_kind: Some(TriggerEventKind::IssueCreated),
+                mention_filter: None,
+            },
+            "sam",
+            1_000,
+        )
+        .unwrap();
+        let ic_runs = on_issue_created(&store, &issue, "sam", 1_010).unwrap();
+        assert_eq!(ic_runs.len(), 1);
+        assert_eq!(ic_runs[0].0.prompt, "Triage Crash on save");
+        assert_eq!(ic_runs[0].0.trigger_kind, "event");
+        assert_eq!(runs_for_schedule(&store, &ic_sched.id).unwrap().len(), 1);
+
+        // Non-matching label does not trigger.
+        let chore = store
+            .create_issue_in(
+                &IssueDraft {
+                    title: "Bump docs",
+                    project: Some(&project.id),
+                    labels: &["docs".to_string()],
+                    ..IssueDraft::default()
+                },
+                1_020,
+            )
+            .unwrap();
+        assert!(
+            on_issue_created(&store, &chore, "sam", 1_020)
+                .unwrap()
+                .is_empty()
+        );
+
+        // comment_created filters by case-insensitive mention_filter and guards against self-loops.
+        let cc_sched = create_schedule(
+            &store,
+            &ScheduleInput {
+                name: "Mention helper".to_string(),
+                enabled: true,
+                kind: ScheduleKind::Event,
+                cron_expr: None,
+                from_state: None,
+                to_state: None,
+                label_filter: None,
+                project_id: Some(project.id.clone()),
+                agent_name: "helper".to_string(),
+                prompt_template: "Respond to {{issue.id}}".to_string(),
+                webhook_url: None,
+                workflow_id: None,
+                event_kind: Some(TriggerEventKind::CommentCreated),
+                mention_filter: Some("@helper".to_string()),
+            },
+            "sam",
+            1_030,
+        )
+        .unwrap();
+
+        let no_mention = store
+            .comment(&issue.id, "sam", "Just a status note", 1_040)
+            .unwrap();
+        assert!(
+            on_comment_created(&store, &issue, &no_mention, "sam", 1_040)
+                .unwrap()
+                .is_empty()
+        );
+
+        let self_comment = store
+            .comment(&issue.id, "helper", "@helper talking to myself", 1_050)
+            .unwrap();
+        assert!(
+            on_comment_created(&store, &issue, &self_comment, "helper", 1_050)
+                .unwrap()
+                .is_empty()
+        );
+
+        let mention = store
+            .comment(&issue.id, "sam", "Hey @HELPER please investigate", 1_060)
+            .unwrap();
+        let cc_runs = on_comment_created(&store, &issue, &mention, "sam", 1_060).unwrap();
+        assert_eq!(cc_runs.len(), 1);
+        assert_eq!(cc_runs[0].0.agent_name, "helper");
+        assert!(
+            cc_runs[0]
+                .0
+                .prompt
+                .contains("Hey @HELPER please investigate")
+        );
+        assert!(
+            cc_runs[0]
+                .0
+                .prompt
+                .contains(&format!("Respond to {}", issue.id))
+        );
+        assert_eq!(runs_for_schedule(&store, &cc_sched.id).unwrap().len(), 1);
     }
 }
