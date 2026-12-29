@@ -15,7 +15,9 @@ use crate::state::{
     BuiltinCheck, IssueState, RunOutcome, RunStatus, ScheduleKind, StepKind, TriggerEventKind,
     WorkflowRunStatus,
 };
-use crate::store::{Comment, Issue, IssuePatch, Store, WorkError, parse_col, parse_opt_col};
+use crate::store::{
+    Comment, Issue, IssuePatch, Project, Store, WorkError, parse_col, parse_opt_col,
+};
 
 const RUN_COLUMNS: &str = "id, trigger_kind, trigger_id, workflow_run_id, step_key, attempt, via_edge_id, \
     project_id, issue_id, agent_name, prompt, status, outcome, claimed_by, lease_until, model, \
@@ -1000,7 +1002,13 @@ pub fn on_issue_state_changed(
             continue;
         }
 
-        let prompt = render_prompt(&schedule.prompt_template, issue, Some(to_state));
+        let project = issue_project(store, issue);
+        let prompt = render_prompt(
+            &schedule.prompt_template,
+            issue,
+            Some(to_state),
+            project.as_ref(),
+        );
         let run = enqueue_run(
             store,
             &EnqueueRun {
@@ -1116,7 +1124,8 @@ pub fn on_issue_created(
         if schedule.agent_name.trim().is_empty() {
             continue;
         }
-        let prompt = render_prompt(&schedule.prompt_template, issue, None);
+        let project = issue_project(store, issue);
+        let prompt = render_prompt(&schedule.prompt_template, issue, None, project.as_ref());
         let run = enqueue_run(
             store,
             &EnqueueRun {
@@ -1333,7 +1342,8 @@ pub fn on_comment_created(
         if schedule.agent_name.trim().is_empty() {
             continue;
         }
-        let base_prompt = render_prompt(&schedule.prompt_template, issue, None);
+        let project = issue_project(store, issue);
+        let base_prompt = render_prompt(&schedule.prompt_template, issue, None, project.as_ref());
         let prompt = if base_prompt.trim().is_empty() {
             comment_block
         } else {
@@ -1693,7 +1703,8 @@ pub fn start_workflow(
         return Ok((wf_run, next_run.unwrap_or(check_run)));
     }
 
-    let prompt = render_prompt(&entry.prompt_template, &issue, None);
+    let project = issue_project(store, &issue);
+    let prompt = render_prompt(&entry.prompt_template, &issue, None, project.as_ref());
     let run = enqueue_run(
         store,
         &EnqueueRun {
@@ -1831,7 +1842,8 @@ pub fn resume_workflow_run(
     }
 
     let attempt = max_attempt_for_step(store, id, &step.step_key)? + 1;
-    let prompt = render_prompt(&step.prompt_template, &issue, None);
+    let project = issue_project(store, &issue);
+    let prompt = render_prompt(&step.prompt_template, &issue, None, project.as_ref());
 
     store.db().execute(
         "UPDATE workflow_runs
@@ -2327,7 +2339,8 @@ fn route_workflow_edge(
         ],
     )?;
 
-    let mut prompt = render_prompt(&next_step.prompt_template, &issue, None);
+    let project = issue_project(store, &issue);
+    let mut prompt = render_prompt(&next_step.prompt_template, &issue, None, project.as_ref());
     if let Some(feedback) = feedback_comment.filter(|text| !text.trim().is_empty()) {
         prompt.push_str(&format!(
             "\n\nFeedback from previous step ({feedback_author}):\n{feedback}"
@@ -2686,18 +2699,32 @@ fn is_loop_back(
     Ok(to_first <= from_first)
 }
 
+fn issue_project(store: &Store, issue: &Issue) -> Option<Project> {
+    issue
+        .project
+        .as_deref()
+        .and_then(|id| store.project(id).ok())
+}
+
 pub(crate) fn render_prompt(
     template: &str,
     issue: &Issue,
     state_override: Option<IssueState>,
+    project: Option<&Project>,
 ) -> String {
     let state = state_override.unwrap_or(issue.state);
+    let project_repo = project.and_then(|p| p.repo.as_deref()).unwrap_or("");
+    let project_default_branch = project.map(|p| p.default_branch.as_str()).unwrap_or("");
+    let project_name = project.map(|p| p.name.as_str()).unwrap_or("");
     template
         .replace("{{issue.id}}", &issue.id)
         .replace("{{issue.title}}", &issue.title)
         .replace("{{issue.state}}", state.as_str())
         .replace("{{issue.body}}", &issue.body)
         .replace("{{issue.project}}", issue.project.as_deref().unwrap_or(""))
+        .replace("{{project.repo}}", project_repo)
+        .replace("{{project.default_branch}}", project_default_branch)
+        .replace("{{project.name}}", project_name)
 }
 
 fn new_id(prefix: &str) -> String {
@@ -4789,5 +4816,53 @@ mod tests {
         assert_eq!(check_runs[1].outcome, Some(RunOutcome::Done));
         assert_eq!(check_runs[2].step_key.as_deref(), Some("criteria"));
         assert_eq!(check_runs[2].outcome, Some(RunOutcome::Done));
+    }
+
+    #[test]
+    fn render_prompt_substitutes_project_repo_branch_and_name() {
+        let store = Store::in_memory().unwrap();
+        let project = store
+            .create_project_with_repo(
+                "Monkeys",
+                "",
+                "",
+                Some("phin-tech/infinite-monkeys"),
+                Some("develop"),
+                "sam",
+                1_000,
+            )
+            .unwrap();
+        let issue = store
+            .create_issue_in(
+                &IssueDraft {
+                    title: "Add repo context",
+                    project: Some(&project.id),
+                    ..IssueDraft::default()
+                },
+                1_000,
+            )
+            .unwrap();
+
+        let rendered = render_prompt(
+            "Project {{project.name}} ({{issue.project}}) repo={{project.repo}} base={{project.default_branch}} issue={{issue.id}}",
+            &issue,
+            Some(IssueState::InReview),
+            Some(&project),
+        );
+        assert_eq!(
+            rendered,
+            format!(
+                "Project Monkeys ({}) repo=phin-tech/infinite-monkeys base=develop issue={}",
+                project.id, issue.id
+            )
+        );
+
+        let standalone = render_prompt(
+            "repo={{project.repo}} base={{project.default_branch}} name={{project.name}}",
+            &issue,
+            None,
+            None,
+        );
+        assert_eq!(standalone, "repo= base= name=");
     }
 }

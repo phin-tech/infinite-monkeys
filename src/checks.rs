@@ -4,7 +4,7 @@ use serde::Deserialize;
 
 use crate::checklist;
 use crate::state::{BuiltinCheck, LinkKind, RunOutcome};
-use crate::store::{Issue, Store, WorkError};
+use crate::store::{Issue, Project, Store, WorkError};
 
 const GITHUB_API_BASE: &str = "https://api.github.com";
 const USER_AGENT: &str = "infinite-monkeys";
@@ -142,13 +142,63 @@ fn find_attached_pr(
     Ok(None)
 }
 
+/// Parses `owner/repo` or `https://github.com/<owner>/<repo>` (stripping optional `.git`, trailing `/`, query, fragment).
+pub fn parse_github_repo(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let rest = trimmed
+        .strip_prefix("https://github.com/")
+        .or_else(|| trimmed.strip_prefix("http://github.com/"))
+        .unwrap_or(trimmed);
+    if rest.contains("://") {
+        return None;
+    }
+    let path = rest.split(['?', '#']).next()?.trim_matches('/');
+    let mut parts = path.split('/');
+    let owner = parts.next()?;
+    let repo_raw = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let repo = repo_raw.strip_suffix(".git").unwrap_or(repo_raw);
+    if owner.is_empty()
+        || repo.is_empty()
+        || owner.contains(char::is_whitespace)
+        || repo.contains(char::is_whitespace)
+    {
+        return None;
+    }
+    Some((owner.to_string(), repo.to_string()))
+}
+
 fn find_attached_branch(
     store: &Store,
     issue_id: &str,
+    project: Option<&Project>,
 ) -> Result<Option<(String, GithubBranchRef)>, WorkError> {
+    let project_repo = project
+        .and_then(|p| p.repo.as_deref())
+        .and_then(parse_github_repo);
     for attachment in store.attachments(issue_id)? {
         if let Some(parsed) = parse_github_branch_url(&attachment.url) {
             return Ok(Some((attachment.url, parsed)));
+        }
+        if let Some(branch_raw) = attachment.url.trim().strip_prefix("branch:") {
+            let branch = branch_raw.trim().to_string();
+            if !branch.is_empty()
+                && let Some((ref owner, ref repo)) = project_repo
+            {
+                return Ok(Some((
+                    attachment.url,
+                    GithubBranchRef {
+                        owner: owner.clone(),
+                        repo: repo.clone(),
+                        branch,
+                    },
+                )));
+            }
         }
     }
     Ok(None)
@@ -321,10 +371,19 @@ fn check_create_pr(
     actor: &str,
     now: i64,
 ) -> Result<CheckResult, WorkError> {
-    let Some((_, branch)) = find_attached_branch(store, &issue.id)? else {
+    let project = issue
+        .project
+        .as_deref()
+        .and_then(|id| store.project(id).ok());
+    let base_branch = project
+        .as_ref()
+        .map(|p| p.default_branch.as_str())
+        .filter(|b| !b.trim().is_empty())
+        .unwrap_or("main");
+    let Some((_, branch)) = find_attached_branch(store, &issue.id, project.as_ref())? else {
         return Ok(CheckResult::Outcome {
             outcome: RunOutcome::Failed,
-            comment: "No GitHub branch URL (https://github.com/<owner>/<repo>/tree/<branch>) is attached to this issue.".to_string(),
+            comment: "No GitHub branch URL (https://github.com/<owner>/<repo>/tree/<branch>) or branch:<name> attachment (with project repo set) is attached to this issue.".to_string(),
         });
     };
 
@@ -355,7 +414,7 @@ fn check_create_pr(
     let payload = serde_json::json!({
         "title": issue.title,
         "head": branch.branch,
-        "base": "main",
+        "base": base_branch,
         "body": body,
     });
 
@@ -736,5 +795,116 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn parse_github_repo_and_create_pr_branch_resolution_use_project_repo() {
+        assert_eq!(
+            parse_github_repo("phin-tech/infinite-monkeys"),
+            Some(("phin-tech".to_string(), "infinite-monkeys".to_string()))
+        );
+        assert_eq!(
+            parse_github_repo("https://github.com/phin-tech/infinite-monkeys.git/"),
+            Some(("phin-tech".to_string(), "infinite-monkeys".to_string()))
+        );
+        assert_eq!(
+            parse_github_repo("https://github.com/phin-tech/infinite-monkeys?tab=readme"),
+            Some(("phin-tech".to_string(), "infinite-monkeys".to_string()))
+        );
+        assert_eq!(parse_github_repo(""), None);
+        assert_eq!(parse_github_repo("just-a-repo"), None);
+        assert_eq!(parse_github_repo("https://gitlab.com/org/repo"), None);
+        assert_eq!(
+            parse_github_repo("https://github.com/org/repo/tree/main"),
+            None
+        );
+
+        let store = Store::in_memory().unwrap();
+        let project = store
+            .create_project_with_repo(
+                "Monkeys",
+                "",
+                "",
+                Some("phin-tech/infinite-monkeys"),
+                Some("develop"),
+                "sam",
+                1_000,
+            )
+            .unwrap();
+        let issue = store
+            .create_issue_in(
+                &crate::store::IssueDraft {
+                    title: "Branch attachment test",
+                    project: Some(&project.id),
+                    ..crate::store::IssueDraft::default()
+                },
+                1_000,
+            )
+            .unwrap();
+
+        // Plain branch attachment fails without project repo, succeeds with it.
+        store
+            .attach_url(
+                &issue.id,
+                "branch:feature/project-repo",
+                "Branch",
+                "builder",
+                1_010,
+            )
+            .unwrap();
+        assert_eq!(find_attached_branch(&store, &issue.id, None).unwrap(), None);
+        let (_, resolved) = find_attached_branch(&store, &issue.id, Some(&project))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            resolved,
+            GithubBranchRef {
+                owner: "phin-tech".to_string(),
+                repo: "infinite-monkeys".to_string(),
+                branch: "feature/project-repo".to_string(),
+            }
+        );
+
+        // create_pr resolves the branch from project.repo before checking MONKEYS_GITHUB_TOKEN.
+        let check_res = run_builtin_check(
+            &store,
+            BuiltinCheck::CreatePr,
+            &issue,
+            "builtin-check",
+            1_020,
+        )
+        .unwrap();
+        if github_token().is_none() {
+            assert!(matches!(
+                check_res,
+                CheckResult::Outcome {
+                    outcome: RunOutcome::Failed,
+                    ref comment,
+                } if comment.contains("MONKEYS_GITHUB_TOKEN")
+            ));
+        }
+
+        // Full GitHub tree URL works even without a project.
+        let standalone = store.create_issue("Standalone", "", 1_030).unwrap();
+        store
+            .attach_url(
+                &standalone.id,
+                "https://github.com/org/other/tree/feat/url",
+                "Branch",
+                "builder",
+                1_040,
+            )
+            .unwrap();
+        let (_, from_url) = find_attached_branch(&store, &standalone.id, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            from_url,
+            GithubBranchRef {
+                owner: "org".to_string(),
+                repo: "other".to_string(),
+                branch: "feat/url".to_string(),
+            }
+        );
     }
 }

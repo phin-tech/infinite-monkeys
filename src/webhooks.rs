@@ -467,7 +467,12 @@ pub fn receive(
     let agent_name = clean_opt(webhook.agent_name.as_deref()).ok_or_else(|| {
         WorkError::Invalid("webhook has neither workflow_id nor agent_name".to_string())
     })?;
-    let mut prompt = automation::render_prompt(&webhook.prompt_template, &issue, None);
+    let project = issue
+        .project
+        .as_deref()
+        .and_then(|id| store.project(id).ok());
+    let mut prompt =
+        automation::render_prompt(&webhook.prompt_template, &issue, None, project.as_ref());
     if let Some(extra) = clean_opt(parsed.prompt.as_deref()) {
         if prompt.trim().is_empty() {
             prompt = extra.to_string();

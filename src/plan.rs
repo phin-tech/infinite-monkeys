@@ -55,6 +55,10 @@ pub struct CreatePlanInput {
     pub spec: String,
     pub status: Option<ProjectStatus>,
     #[serde(default)]
+    pub repo: Option<String>,
+    #[serde(default)]
+    pub default_branch: Option<String>,
+    #[serde(default)]
     pub milestones: Vec<PlanMilestoneInput>,
     #[serde(default)]
     pub issues: Vec<PlanIssueInput>,
@@ -139,6 +143,8 @@ pub struct NextStepContext {
     pub comments: Vec<Comment>,
     pub project_summary: String,
     pub project_spec: String,
+    pub project_repo: Option<String>,
+    pub project_default_branch: Option<String>,
     pub blocker_comments: Vec<Comment>,
     pub warning: Option<String>,
 }
@@ -218,8 +224,15 @@ pub fn create_plan(
     )?;
 
     store.db().with_transaction(|_| {
-        let mut project =
-            store.create_project(&input.name, &input.summary, &input.spec, actor, now)?;
+        let mut project = store.create_project_with_repo(
+            &input.name,
+            &input.summary,
+            &input.spec,
+            input.repo.as_deref(),
+            input.default_branch.as_deref(),
+            actor,
+            now,
+        )?;
         if let Some(status) = input.status
             && status != project.status
         {
@@ -637,6 +650,8 @@ pub fn next_step(
         comments,
         project_summary: project.summary,
         project_spec: project.spec,
+        project_repo: project.repo,
+        project_default_branch: Some(project.default_branch),
         blocker_comments,
         warning,
     }))
@@ -869,6 +884,10 @@ pub fn render_markdown(store: &Store, project_id: &str, now: i64) -> Result<Stri
     let _ = writeln!(out, "# {} ({})", project.name, project.id);
     let _ = writeln!(out);
     let _ = writeln!(out, "- **Status:** {}", project.status);
+    if let Some(ref repo) = project.repo {
+        let _ = writeln!(out, "- **Repo:** {repo}");
+        let _ = writeln!(out, "- **Default branch:** {}", project.default_branch);
+    }
     match (&project.approved_by, &project.approval_note) {
         (Some(by), Some(note)) if !note.is_empty() => {
             let _ = writeln!(
@@ -1873,5 +1892,49 @@ mod tests {
         assert!(md.contains("Write migration"));
         assert!(md.contains("blocks"));
         assert!(md.contains("blocked by"));
+        assert!(!md.contains("- **Repo:**"));
+    }
+
+    #[test]
+    fn create_plan_persists_repo_context_in_next_step_and_markdown() {
+        let store = Store::in_memory().unwrap();
+        let input: CreatePlanInput = serde_json::from_value(json!({
+            "name": "Repo Plan",
+            "summary": "Track repo metadata.",
+            "repo": "  phin-tech/infinite-monkeys  ",
+            "default_branch": "develop",
+            "issues": [
+                { "ref": "step1", "title": "First step", "body": "- [ ] Do it\n" }
+            ]
+        }))
+        .unwrap();
+        let created = create_plan(&store, &input, "sam", 1_000).unwrap();
+        assert_eq!(
+            created.project.repo.as_deref(),
+            Some("phin-tech/infinite-monkeys")
+        );
+        assert_eq!(created.project.default_branch, "develop");
+
+        let md = render_markdown(&store, &created.project.id, 1_010).unwrap();
+        assert!(md.contains("- **Repo:** phin-tech/infinite-monkeys"));
+        assert!(md.contains("- **Default branch:** develop"));
+
+        store
+            .set_project_approval(
+                &created.project.id,
+                ApprovalStatus::Approved,
+                "sam",
+                None,
+                1_020,
+            )
+            .unwrap();
+        let next = next_step(&store, &created.project.id, "builder", 600, false, 1_030)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            next.project_repo.as_deref(),
+            Some("phin-tech/infinite-monkeys")
+        );
+        assert_eq!(next.project_default_branch.as_deref(), Some("develop"));
     }
 }

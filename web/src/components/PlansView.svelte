@@ -93,6 +93,24 @@
     }
   }
 
+  function repoHref(raw: string): string | null {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(trimmed)) {
+      const clean = trimmed.endsWith(".git") ? trimmed.slice(0, -4) : trimmed;
+      return `https://github.com/${clean}`;
+    }
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === "https:") {
+        return parsed.href;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
   let selectedProjectId = $state<string | null>(null);
   let projectDetail = $state<ProjectDetail | null>(null);
   let projectStatus = $state<PlanStatus | null>(null);
@@ -112,7 +130,15 @@
   let newPlanName = $state("");
   let newPlanSummary = $state("");
   let newPlanSpec = $state("");
+  let newPlanRepo = $state("");
+  let newPlanDefaultBranch = $state("");
   let creatingPlan = $state(false);
+
+  // Edit Repo inline form
+  let showEditRepo = $state(false);
+  let editRepo = $state("");
+  let editDefaultBranch = $state("");
+  let savingRepo = $state(false);
 
   // Approval / Request Changes
   let showChangesBox = $state(false);
@@ -324,6 +350,9 @@
     selectedProjectId = id;
     showChangesBox = false;
     changesNote = "";
+    showEditRepo = false;
+    editRepo = "";
+    editDefaultBranch = "";
     newIssueMilestone = "";
     error = "";
   }
@@ -357,16 +386,46 @@
         name,
         summary: newPlanSummary.trim(),
         spec: newPlanSpec.trim(),
+        repo: newPlanRepo.trim() || undefined,
+        default_branch: newPlanDefaultBranch.trim() || undefined,
       });
       newPlanName = "";
       newPlanSummary = "";
       newPlanSpec = "";
+      newPlanRepo = "";
+      newPlanDefaultBranch = "";
       showNewPlan = false;
       await onRefresh();
       selectedProjectId = created.project.id;
       showNotice(`Created plan “${name}”.`);
     });
     creatingPlan = false;
+  }
+
+  function openEditRepo(repo: string | null, defaultBranch: string) {
+    if (showEditRepo) {
+      showEditRepo = false;
+      return;
+    }
+    editRepo = repo ?? "";
+    editDefaultBranch = defaultBranch || "main";
+    showEditRepo = true;
+    showChangesBox = false;
+  }
+
+  async function saveProjectRepo(event: SubmitEvent, projectId: string) {
+    event.preventDefault();
+    savingRepo = true;
+    await runAction(async () => {
+      await api("PATCH", `/projects/${encodeURIComponent(projectId)}`, {
+        repo: editRepo.trim(),
+        default_branch: editDefaultBranch.trim(),
+      });
+      showEditRepo = false;
+      showNotice(editRepo.trim() ? "Updated repository settings." : "Cleared repository.");
+      await refreshAll();
+    });
+    savingRepo = false;
   }
 
   async function setProjectApproval(
@@ -756,6 +815,24 @@
               bind:value={newPlanSpec}
             ></textarea>
           </label>
+          <div class="grid-2">
+            <label class="field">
+              Repo
+              <input
+                type="text"
+                placeholder="phin-tech/infinite-monkeys or https://github.com/..."
+                bind:value={newPlanRepo}
+              />
+            </label>
+            <label class="field">
+              Branch
+              <input
+                type="text"
+                placeholder="main"
+                bind:value={newPlanDefaultBranch}
+              />
+            </label>
+          </div>
           <div class="row">
             <button type="submit" class="primary small" disabled={creatingPlan}>
               {creatingPlan ? "Creating…" : "Create Plan"}
@@ -789,6 +866,23 @@
               <span class="pill {proj.approval_status}">
                 {approvalLabel(proj.approval_status)}
               </span>
+              {#if proj.repo}
+                {@const href = repoHref(proj.repo)}
+                {@const label = `${proj.repo}@${proj.default_branch || "main"}`}
+                {#if href}
+                  <a
+                    class="pill repo-badge mono"
+                    {href}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    title="Open repository"
+                  >
+                    {label}
+                  </a>
+                {:else}
+                  <span class="pill repo-badge mono">{label}</span>
+                {/if}
+              {/if}
               {#if proj.archived_at}
                 <span class="pill archived">archived</span>
               {/if}
@@ -823,6 +917,13 @@
             <button
               type="button"
               class="small"
+              onclick={() => openEditRepo(proj.repo, proj.default_branch)}
+            >
+              {proj.repo ? "Edit Repo" : "Add Repo"}
+            </button>
+            <button
+              type="button"
+              class="small"
               onclick={() => toggleProjectArchived(proj)}
             >
               {proj.archived_at ? "Unarchive" : "Archive"}
@@ -837,6 +938,40 @@
             </button>
           </div>
         </div>
+
+        {#if showEditRepo}
+          <form
+            class="stack section-divider"
+            onsubmit={(e) => void saveProjectRepo(e, proj.id)}
+          >
+            <div class="grid-2">
+              <label class="field">
+                Repository
+                <input
+                  type="text"
+                  placeholder="phin-tech/infinite-monkeys or https://github.com/..."
+                  bind:value={editRepo}
+                />
+              </label>
+              <label class="field">
+                Default branch
+                <input
+                  type="text"
+                  placeholder="main"
+                  bind:value={editDefaultBranch}
+                />
+              </label>
+            </div>
+            <div class="row">
+              <button type="submit" class="primary small" disabled={savingRepo}>
+                {savingRepo ? "Saving…" : "Save Repo"}
+              </button>
+              <button type="button" class="ghost small" onclick={() => (showEditRepo = false)}>
+                Cancel
+              </button>
+            </div>
+          </form>
+        {/if}
 
         {#if showChangesBox}
           <form

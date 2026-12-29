@@ -75,6 +75,8 @@ export interface Project {
   created_at: number;
   updated_at: number;
   archived_at: number | null;
+  repo: string | null;
+  default_branch: string;
 }
 
 export interface PlanCounts {

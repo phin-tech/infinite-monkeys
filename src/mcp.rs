@@ -309,6 +309,8 @@ fn handle_tools_list() -> Value {
                     "name": { "type": "string", "description": "Project name." },
                     "summary": { "type": "string", "description": "Short project summary." },
                     "spec": { "type": "string", "description": "Detailed project specification." },
+                    "repo": { "type": "string", "description": "Optional repository (e.g. 'owner/repo' or 'https://github.com/owner/repo')." },
+                    "default_branch": { "type": "string", "description": "Default branch for the repository (defaults to 'main')." },
                     "status": {
                         "type": "string",
                         "enum": ["planned", "started", "paused", "completed", "canceled"],
@@ -904,13 +906,27 @@ fn dispatch_tool(
             let links = store.links_for_issue(id).map_err(err_text)?;
             let attachments = store.attachments(id).map_err(err_text)?;
             let comments = store.comments(id).map_err(err_text)?;
-            Ok(json!({
+            let mut value = json!({
                 "issue": issue,
                 "criteria": criteria,
                 "links": links,
                 "attachments": attachments,
                 "comments": comments,
-            }))
+            });
+            if let Some(project) = issue
+                .project
+                .as_deref()
+                .and_then(|project_id| store.project(project_id).ok())
+                && let Some(ref repo) = project.repo
+                && let Some(map) = value.as_object_mut()
+            {
+                map.insert("project_repo".to_string(), json!(repo));
+                map.insert(
+                    "project_default_branch".to_string(),
+                    json!(project.default_branch),
+                );
+            }
+            Ok(value)
         }
         "list_schedules" => {
             let schedules = automation::list_schedules(store).map_err(err_text)?;
@@ -1430,8 +1446,14 @@ fn render_issue_markdown(store: &Store, issue_id: &str, now: i64) -> Result<Stri
     let _ = writeln!(out, "# {} ({})", issue.title, issue.id);
     let _ = writeln!(out);
     let _ = writeln!(out, "- **State:** {}", issue.state);
-    if let Some(ref project) = issue.project {
-        let _ = writeln!(out, "- **Project:** {project}");
+    if let Some(ref project_id) = issue.project {
+        let _ = writeln!(out, "- **Project:** {project_id}");
+        if let Ok(project) = store.project(project_id)
+            && let Some(ref repo) = project.repo
+        {
+            let _ = writeln!(out, "- **Repo:** {repo}");
+            let _ = writeln!(out, "- **Default branch:** {}", project.default_branch);
+        }
     }
     if let Some(ref milestone) = issue.milestone {
         let _ = writeln!(out, "- **Milestone:** {milestone}");
@@ -2531,5 +2553,69 @@ mod tests {
         );
         assert!(!is_err, "archive_project unarchive failed: {unarch_p}");
         assert!(unarch_p["archived_at"].is_null());
+    }
+
+    #[test]
+    fn mcp_create_plan_show_issue_and_issue_resource_expose_project_repo_context() {
+        let store = Store::in_memory().unwrap();
+
+        let (status, list_body) = call(
+            &store,
+            "planner",
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+        );
+        assert_eq!(status, 200);
+        let create_plan_tool = list_body["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "create_plan")
+            .unwrap();
+        assert!(
+            create_plan_tool["inputSchema"]["properties"]
+                .get("repo")
+                .is_some()
+        );
+        assert!(
+            create_plan_tool["inputSchema"]["properties"]
+                .get("default_branch")
+                .is_some()
+        );
+
+        let (is_err, created) = call_tool(
+            &store,
+            "planner",
+            "create_plan",
+            json!({
+                "name": "Repo MCP Plan",
+                "repo": "phin-tech/infinite-monkeys",
+                "default_branch": "develop",
+                "issues": [{ "ref": "i1", "title": "Wire repo" }],
+            }),
+        );
+        assert!(!is_err, "create_plan failed: {created}");
+        assert_eq!(created["project"]["repo"], "phin-tech/infinite-monkeys");
+        assert_eq!(created["project"]["default_branch"], "develop");
+        let issue_id = created["refs"]["i1"].as_str().unwrap();
+
+        let (is_err, shown) = call_tool(&store, "reader", "show_issue", json!({ "id": issue_id }));
+        assert!(!is_err, "show_issue failed: {shown}");
+        assert_eq!(shown["project_repo"], "phin-tech/infinite-monkeys");
+        assert_eq!(shown["project_default_branch"], "develop");
+
+        let (status, issue_md) = call(
+            &store,
+            "reader",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "resources/read",
+                "params": { "uri": format!("monkeys://issue/{issue_id}") },
+            }),
+        );
+        assert_eq!(status, 200);
+        let text = issue_md["result"]["contents"][0]["text"].as_str().unwrap();
+        assert!(text.contains("- **Repo:** phin-tech/infinite-monkeys"));
+        assert!(text.contains("- **Default branch:** develop"));
     }
 }

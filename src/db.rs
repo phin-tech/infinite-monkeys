@@ -48,7 +48,9 @@ const POSTGRES_V2_SCHEMA: &str = "
         created_by TEXT NOT NULL DEFAULT '',
         created_at BIGINT NOT NULL,
         updated_at BIGINT NOT NULL,
-        archived_at BIGINT
+        archived_at BIGINT,
+        repo TEXT,
+        default_branch TEXT NOT NULL DEFAULT 'main'
     );
     CREATE TABLE IF NOT EXISTS milestones (
         id TEXT PRIMARY KEY,
@@ -818,7 +820,7 @@ impl Db {
         }
     }
 
-    /// Creates all v2 tables and indexes in Postgres if version 2 has not yet been applied, then applies v4 through v8 migrations.
+    /// Creates all v2 tables and indexes in Postgres if version 2 has not yet been applied, then applies v4 through v9 migrations.
     pub fn migrate_postgres(&self) -> Result<(), DbError> {
         self.execute_batch(POSTGRES_SCHEMA_MIGRATIONS)?;
         self.with_transaction(|tx| {
@@ -921,6 +923,21 @@ impl Db {
                 tx.execute(
                     "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
                     &[DbVal::Int(8)],
+                )?;
+            }
+            let v9_applied = tx.query_opt(
+                "SELECT version FROM schema_migrations WHERE version = ?1",
+                &[DbVal::Int(9)],
+                |row| row.get_i64(0),
+            )?;
+            if v9_applied.is_none() {
+                tx.execute_batch(
+                    "ALTER TABLE projects ADD COLUMN IF NOT EXISTS repo TEXT;
+                     ALTER TABLE projects ADD COLUMN IF NOT EXISTS default_branch TEXT NOT NULL DEFAULT 'main';",
+                )?;
+                tx.execute(
+                    "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
+                    &[DbVal::Int(9)],
                 )?;
             }
             Ok::<(), DbError>(())

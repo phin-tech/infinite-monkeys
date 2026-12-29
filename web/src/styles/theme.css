@@ -549,6 +549,17 @@ h3 { font-size: 14px; font-weight: 600; margin: 0; color: var(--text); letter-sp
   border-color: var(--border);
   font-style: italic;
 }
+.pill.repo-badge {
+  color: var(--info-text);
+  background: var(--info-bg);
+  border-color: var(--info-border);
+  text-decoration: none;
+  font-weight: 500;
+}
+a.pill.repo-badge:hover {
+  filter: brightness(0.97);
+  text-decoration: underline;
+}
 .card.archived { opacity: 0.72; }
 
 /* Progress bar */

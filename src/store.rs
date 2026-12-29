@@ -24,7 +24,7 @@ const ISSUE_COLUMNS: &str = "id, title, body, project, milestone, parent, state,
     position, labels, verification, claimed_by, lease_until, created_at, updated_at, archived_at";
 
 const PROJECT_COLUMNS: &str = "id, name, summary, spec, status, approval_status, approved_by, \
-    approved_at, approval_note, created_by, created_at, updated_at, archived_at";
+    approved_at, approval_note, created_by, created_at, updated_at, archived_at, repo, default_branch";
 
 const MILESTONE_COLUMNS: &str =
     "id, project, name, description, position, target_date, created_at, updated_at";
@@ -80,7 +80,9 @@ const V2_TABLES: &str = "
         created_by TEXT NOT NULL DEFAULT '',
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL,
-        archived_at INTEGER
+        archived_at INTEGER,
+        repo TEXT,
+        default_branch TEXT NOT NULL DEFAULT 'main'
     );
     CREATE TABLE IF NOT EXISTS milestones (
         id TEXT PRIMARY KEY,
@@ -309,6 +311,8 @@ pub struct Project {
     pub created_at: i64,
     pub updated_at: i64,
     pub archived_at: Option<i64>,
+    pub repo: Option<String>,
+    pub default_branch: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -317,6 +321,10 @@ pub struct ProjectPatch {
     pub summary: Option<String>,
     pub spec: Option<String>,
     pub status: Option<ProjectStatus>,
+    #[serde(default)]
+    pub repo: Option<String>,
+    #[serde(default)]
+    pub default_branch: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -469,6 +477,9 @@ impl Store {
         if version < 8 {
             migrate_v8(&mut connection)?;
         }
+        if version < 9 {
+            migrate_v9(&mut connection)?;
+        }
         Ok(Store {
             db: Db::Sqlite(connection),
         })
@@ -556,6 +567,7 @@ impl Store {
     // Projects
     // -------------------------------------------------------------------------
 
+    #[cfg(test)]
     pub fn create_project(
         &self,
         name: &str,
@@ -564,15 +576,31 @@ impl Store {
         created_by: &str,
         now: i64,
     ) -> Result<Project, WorkError> {
+        self.create_project_with_repo(name, summary, spec, None, None, created_by, now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_project_with_repo(
+        &self,
+        name: &str,
+        summary: &str,
+        spec: &str,
+        repo: Option<&str>,
+        default_branch: Option<&str>,
+        created_by: &str,
+        now: i64,
+    ) -> Result<Project, WorkError> {
         if name.trim().is_empty() {
             return Err(WorkError::Invalid(
                 "project name must not be empty".to_string(),
             ));
         }
+        let repo = normalize_repo(repo);
+        let default_branch = normalize_default_branch(default_branch);
         let id = new_id("PRJ");
         self.db.execute(
-            "INSERT INTO projects (id, name, summary, spec, created_by, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+            "INSERT INTO projects (id, name, summary, spec, created_by, created_at, updated_at, repo, default_branch)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8)",
             &[
                 id.as_str().into(),
                 name.into(),
@@ -580,6 +608,8 @@ impl Store {
                 spec.into(),
                 created_by.into(),
                 now.into(),
+                repo.as_deref().into(),
+                default_branch.as_str().into(),
             ],
         )?;
         self.project(&id)
@@ -652,9 +682,18 @@ impl Store {
         let summary = patch.summary.as_deref().unwrap_or(&current.summary);
         let spec = patch.spec.as_deref().unwrap_or(&current.spec);
         let status = patch.status.unwrap_or(current.status);
+        let repo = match patch.repo.as_deref() {
+            Some(raw) => normalize_repo(Some(raw)),
+            None => current.repo.clone(),
+        };
+        let default_branch = match patch.default_branch.as_deref() {
+            Some(raw) => normalize_default_branch(Some(raw)),
+            None => current.default_branch.clone(),
+        };
 
         self.db.execute(
-            "UPDATE projects SET name = ?2, summary = ?3, spec = ?4, status = ?5, updated_at = ?6
+            "UPDATE projects
+             SET name = ?2, summary = ?3, spec = ?4, status = ?5, repo = ?6, default_branch = ?7, updated_at = ?8
              WHERE id = ?1",
             &[
                 id.into(),
@@ -662,6 +701,8 @@ impl Store {
                 summary.into(),
                 spec.into(),
                 status.into(),
+                repo.as_deref().into(),
+                default_branch.as_str().into(),
                 now.into(),
             ],
         )?;
@@ -1554,6 +1595,39 @@ fn migrate_v8(connection: &mut Connection) -> Result<(), WorkError> {
     Ok(())
 }
 
+fn migrate_v9(connection: &mut Connection) -> Result<(), WorkError> {
+    let tx = connection.transaction()?;
+    let project_cols: HashSet<String> = {
+        let mut statement = tx.prepare("PRAGMA table_info(projects)")?;
+        let mapped = statement.query_map([], |row| row.get::<_, String>(1))?;
+        mapped.collect::<Result<HashSet<_>, _>>()?
+    };
+    if !project_cols.contains("repo") {
+        tx.execute_batch("ALTER TABLE projects ADD COLUMN repo TEXT;")?;
+    }
+    if !project_cols.contains("default_branch") {
+        tx.execute_batch(
+            "ALTER TABLE projects ADD COLUMN default_branch TEXT NOT NULL DEFAULT 'main';",
+        )?;
+    }
+    tx.pragma_update(None, "user_version", 9)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn normalize_repo(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn normalize_default_branch(raw: Option<&str>) -> String {
+    raw.map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("main")
+        .to_string()
+}
+
 pub(crate) fn parse_col<T>(parsed: Result<T, WorkError>) -> Result<T, DbError> {
     parsed.map_err(|error| DbError::Message(error.to_string()))
 }
@@ -1594,6 +1668,8 @@ fn project_from_row(row: &DbRow) -> Result<Project, DbError> {
         created_at: row.get_i64(10)?,
         updated_at: row.get_i64(11)?,
         archived_at: row.get_opt_i64(12)?,
+        repo: row.get_opt_string(13)?,
+        default_branch: row.get_string(14)?,
     })
 }
 
@@ -1868,8 +1944,8 @@ mod tests {
         // v3 adds runs.step_order, v4 adds workflow_edges.max_traversals and runs.via_edge_id,
         // v5 adds schedules.{workflow_id, event_kind, mention_filter} and webhooks,
         // v6 adds workflow_steps.step_kind, v7 adds archived_at to projects and issues,
-        // and v8 adds workflow_steps.check_kind.
-        assert_eq!(v, 8);
+        // v8 adds workflow_steps.check_kind, and v9 adds repo and default_branch to projects.
+        assert_eq!(v, 9);
         store.health_check().unwrap();
 
         let issue = store.issue("WORK-old1").unwrap();
@@ -1971,6 +2047,8 @@ mod tests {
             .query_all("PRAGMA table_info(projects)", &[], |row| row.get_string(1))
             .unwrap();
         assert!(project_cols.iter().any(|name| name == "archived_at"));
+        assert!(project_cols.iter().any(|name| name == "repo"));
+        assert!(project_cols.iter().any(|name| name == "default_branch"));
 
         let issue_cols = store
             .db()
@@ -2438,5 +2516,76 @@ mod tests {
                 .kind,
             "issue_archived"
         );
+    }
+
+    #[test]
+    fn project_repo_and_default_branch_persist_trim_and_default_to_main() {
+        let store = Store::in_memory().unwrap();
+        let default_proj = store
+            .create_project("Default Branch", "", "", "sam", 1_000)
+            .unwrap();
+        assert_eq!(default_proj.repo, None);
+        assert_eq!(default_proj.default_branch, "main");
+
+        let with_repo = store
+            .create_project_with_repo(
+                "With Repo",
+                "",
+                "",
+                Some("  phin-tech/infinite-monkeys  "),
+                Some("  develop  "),
+                "sam",
+                1_010,
+            )
+            .unwrap();
+        assert_eq!(
+            with_repo.repo.as_deref(),
+            Some("phin-tech/infinite-monkeys")
+        );
+        assert_eq!(with_repo.default_branch, "develop");
+
+        // Omitting repo/default_branch in ProjectPatch JSON preserves existing values.
+        let partial: ProjectPatch = serde_json::from_str(r#"{"summary":"Updated"}"#).unwrap();
+        let preserved = store
+            .update_project(&with_repo.id, &partial, 1_020)
+            .unwrap();
+        assert_eq!(preserved.summary, "Updated");
+        assert_eq!(
+            preserved.repo.as_deref(),
+            Some("phin-tech/infinite-monkeys")
+        );
+        assert_eq!(preserved.default_branch, "develop");
+
+        // Empty repo clears to None; empty default_branch falls back to "main".
+        let cleared = store
+            .update_project(
+                &with_repo.id,
+                &ProjectPatch {
+                    repo: Some("   ".to_string()),
+                    default_branch: Some("".to_string()),
+                    ..ProjectPatch::default()
+                },
+                1_030,
+            )
+            .unwrap();
+        assert_eq!(cleared.repo, None);
+        assert_eq!(cleared.default_branch, "main");
+
+        let set_again = store
+            .update_project(
+                &with_repo.id,
+                &ProjectPatch {
+                    repo: Some("https://github.com/phin-tech/corkboard".to_string()),
+                    default_branch: Some("trunk".to_string()),
+                    ..ProjectPatch::default()
+                },
+                1_040,
+            )
+            .unwrap();
+        assert_eq!(
+            set_again.repo.as_deref(),
+            Some("https://github.com/phin-tech/corkboard")
+        );
+        assert_eq!(set_again.default_branch, "trunk");
     }
 }
