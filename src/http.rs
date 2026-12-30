@@ -466,6 +466,13 @@ pub fn handle_with_query_with_auth(
                 )
                 .map_err(Failure::Work)?;
                 collect_webhooks(&mut webhooks, triggered);
+                if issue.state == IssueState::Done
+                    && prev != IssueState::Done
+                    && let Some(project_id) = issue.project.as_deref()
+                {
+                    let _ = plan::maybe_auto_advance(store, project_id, &agent, now)
+                        .map_err(Failure::Work)?;
+                }
             }
             Ok((200, json!(issue)))
         }),
@@ -519,6 +526,13 @@ pub fn handle_with_query_with_auth(
                     )
                     .map_err(Failure::Work)?;
                     collect_webhooks(&mut webhooks, triggered);
+                    if completed.issue.state == IssueState::Done
+                        && prev_state != IssueState::Done
+                        && let Some(project_id) = completed.issue.project.as_deref()
+                    {
+                        let _ = plan::maybe_auto_advance(store, project_id, &agent, now)
+                        .map_err(Failure::Work)?;
+                    }
                 }
                 Ok((200, json!(completed)))
             })
@@ -633,6 +647,11 @@ pub fn handle_with_query_with_auth(
         ("GET", ["runs", id]) => automation::get_run(store, id)
             .map(|run| (200, json!(run)))
             .map_err(Failure::Work),
+        ("POST", ["runs", id, "claim"]) => lease(body).and_then(|seconds| {
+            automation::claim_run_by_id(store, id, &agent, seconds, now)
+                .map(|run| (200, json!(run)))
+                .map_err(Failure::Work)
+        }),
         ("POST", ["runs", id, "renew"]) => lease(body).and_then(|seconds| {
             automation::renew_run(store, id, &agent, seconds, now)
                 .map(|run| (200, json!(run)))
@@ -2285,5 +2304,59 @@ mod tests {
         assert_eq!(dup.status, 200);
         assert_eq!(dup.body["already_queued"], true);
         assert_eq!(dup.body["run"]["id"], started.body["run"]["id"]);
+    }
+
+    #[test]
+    fn post_runs_claim_returns_409_on_double_claim() {
+        let (store, builder, reviewer) = setup();
+        let run = automation::enqueue_run(
+            &store,
+            &automation::EnqueueRun {
+                trigger_kind: "manual",
+                agent_name: "builder",
+                prompt: "claim me",
+                ..Default::default()
+            },
+            NOW,
+        )
+        .unwrap();
+
+        let missing = call(&store, "POST", "/runs/RUN-nope/claim", &builder, "");
+        assert_eq!(missing.status, 404);
+
+        let first = call(
+            &store,
+            "POST",
+            &format!("/runs/{}/claim", run.id),
+            &builder,
+            r#"{"lease_seconds":120}"#,
+        );
+        assert_eq!(first.status, 200);
+        assert_eq!(first.body["status"], "running");
+        assert_eq!(first.body["claimed_by"], "builder");
+        assert_eq!(first.body["lease_until"], NOW + 120);
+
+        let second = call(
+            &store,
+            "POST",
+            &format!("/runs/{}/claim", run.id),
+            &reviewer,
+            "",
+        );
+        assert_eq!(second.status, 409);
+
+        // After lease expires, another worker can reclaim it.
+        let reclaimed = handle(
+            &store,
+            "POST",
+            &format!("/runs/{}/claim", run.id),
+            Some(&reviewer),
+            None,
+            "",
+            NOW + 120,
+        );
+        assert_eq!(reclaimed.status, 200);
+        assert_eq!(reclaimed.body["claimed_by"], "reviewer");
+        assert_eq!(reclaimed.body["lease_until"], NOW + 120 + DEFAULT_LEASE_SECS);
     }
 }

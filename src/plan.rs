@@ -1855,6 +1855,81 @@ pub struct StartBuildResult {
     pub issue: Option<Issue>,
 }
 
+/// Auto-advances a plan by starting the next ready issue when `project.auto_advance` is enabled
+/// and the project is approved.
+///
+/// Prefers an enabled workflow (project-scoped first, then global where `project_id IS NULL`),
+/// calling `automation::start_workflow` if the ready issue does not already have an active
+/// workflow run. Falls back to `start_build` when no enabled workflow exists.
+///
+/// Swallows `WorkError::Invalid` (e.g. no build agent configured) and `WorkError::Conflict` so
+/// completing an issue never fails due to auto-advance misconfiguration or races.
+pub fn maybe_auto_advance(
+    store: &Store,
+    project_id: &str,
+    actor: &str,
+    now: i64,
+) -> Result<Option<StartBuildResult>, WorkError> {
+    let project = store.project(project_id)?;
+    if !project.auto_advance || project.approval_status != ApprovalStatus::Approved {
+        return Ok(None);
+    }
+    let Some(ready_issue) = plan_status(store, project_id, now)?.ready.into_iter().next() else {
+        return Ok(None);
+    };
+
+    let workflows = crate::automation::list_workflows(store)?;
+    let chosen_workflow = workflows
+        .iter()
+        .find(|detail| {
+            detail.workflow.enabled
+                && detail.workflow.project_id.as_deref() == Some(project_id)
+                && !detail.steps.is_empty()
+        })
+        .or_else(|| {
+            workflows.iter().find(|detail| {
+                detail.workflow.enabled
+                    && detail.workflow.project_id.is_none()
+                    && !detail.steps.is_empty()
+            })
+        });
+
+    if let Some(detail) = chosen_workflow {
+        let active_id = store.db().query_opt(
+            "SELECT id FROM workflow_runs
+             WHERE issue_id = ?1
+               AND status IN ('running', 'waiting', 'paused_max_loops', 'paused_budget')
+             LIMIT 1",
+            &[ready_issue.id.as_str().into()],
+            |row| row.get_string(0),
+        )?;
+        if active_id.is_some() {
+            return Ok(None);
+        }
+        return match crate::automation::start_workflow(
+            store,
+            &detail.workflow.id,
+            &ready_issue.id,
+            actor,
+            now,
+        ) {
+            Ok((_wf_run, run)) => Ok(Some(StartBuildResult {
+                run,
+                already_queued: false,
+                issue: Some(ready_issue),
+            })),
+            Err(WorkError::Invalid(_) | WorkError::Conflict(_)) => Ok(None),
+            Err(err) => Err(err),
+        };
+    }
+
+    match start_build(store, project_id, &StartBuildRequest::default(), actor, now) {
+        Ok(res) => Ok(Some(res)),
+        Err(WorkError::Invalid(_) | WorkError::Conflict(_)) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 /// Explicitly enqueues a `plan_build` Run for an approved project.
 ///
 /// Refuses unapproved plans with `WorkError::Conflict` (HTTP 409). Resolves the target agent from
@@ -2984,5 +3059,156 @@ mod tests {
         // build_started event recorded.
         let events = store.events_for_project(&project.id).unwrap();
         assert!(events.iter().any(|e| e.kind == "build_started"));
+    }
+
+    #[test]
+    fn maybe_auto_advance_queues_next_ready_issue_when_enabled() {
+        let store = Store::in_memory().unwrap();
+        let project = store
+            .create_project("AutoProj", "", "spec", "sam", 1_000)
+            .unwrap();
+        let build_profile = store
+            .create_agent_profile(
+                &crate::store::NewAgentProfile {
+                    label: "Auto Builder".to_string(),
+                    agent: "codex".to_string(),
+                    is_default_build: true,
+                    ..crate::store::NewAgentProfile::default()
+                },
+                1_001,
+            )
+            .unwrap();
+        let issue = store
+            .create_issue_in(
+                &IssueDraft {
+                    title: "Next Ready",
+                    project: Some(&project.id),
+                    ..IssueDraft::default()
+                },
+                1_002,
+            )
+            .unwrap();
+
+        // auto_advance off -> None.
+        assert!(
+            maybe_auto_advance(&store, &project.id, "sam", 1_010)
+                .unwrap()
+                .is_none()
+        );
+
+        // auto_advance on, but unapproved -> None.
+        store
+            .update_project_by(
+                &project.id,
+                &ProjectPatch {
+                    auto_advance: Some(true),
+                    ..ProjectPatch::default()
+                },
+                "sam",
+                1_011,
+            )
+            .unwrap();
+        assert!(
+            maybe_auto_advance(&store, &project.id, "sam", 1_012)
+                .unwrap()
+                .is_none()
+        );
+
+        // Approve project -> queues next ready issue.
+        store
+            .set_project_approval(&project.id, ApprovalStatus::Approved, "sam", None, 1_020)
+            .unwrap();
+        let first = maybe_auto_advance(&store, &project.id, "sam", 1_021)
+            .unwrap()
+            .expect("should queue next ready issue");
+        assert!(!first.already_queued);
+        assert_eq!(first.run.agent_name, build_profile.id);
+        assert_eq!(
+            first.issue.as_ref().map(|i| i.id.as_str()),
+            Some(issue.id.as_str())
+        );
+
+        // Idempotent while run is already queued.
+        let second = maybe_auto_advance(&store, &project.id, "sam", 1_022)
+            .unwrap()
+            .expect("should return already-queued run");
+        assert!(second.already_queued);
+        assert_eq!(second.run.id, first.run.id);
+
+        // No ready issues left -> None.
+        store
+            .update_issue(
+                &issue.id,
+                &IssuePatch {
+                    state: Some(IssueState::Done),
+                    ..IssuePatch::default()
+                },
+                1_030,
+            )
+            .unwrap();
+        assert!(
+            maybe_auto_advance(&store, &project.id, "sam", 1_031)
+                .unwrap()
+                .is_none()
+        );
+
+        // When an enabled workflow exists, prefers start_workflow over start_build
+        // and skips if the ready issue already has an active workflow run.
+        let wf = crate::automation::create_workflow(
+            &store,
+            &crate::automation::WorkflowInput {
+                name: "Build-Review-Fix".to_string(),
+                description: String::new(),
+                enabled: true,
+                project_id: Some(project.id.clone()),
+                trigger_state: None,
+                max_loops: 3,
+                budget_usd: None,
+                steps: vec![crate::automation::WorkflowStepInput {
+                    step_key: "build".to_string(),
+                    name: "Build".to_string(),
+                    step_kind: crate::state::StepKind::Agent,
+                    check_kind: None,
+                    sub_workflow_id: None,
+                    agent_name: build_profile.id.clone(),
+                    prompt_template: "Build it".to_string(),
+                    enter_state: None,
+                    is_entry: true,
+                    pos_x: 0.0,
+                    pos_y: 0.0,
+                }],
+                edges: vec![],
+            },
+            "sam",
+            1_035,
+        )
+        .unwrap();
+        let next_issue = store
+            .create_issue_in(
+                &IssueDraft {
+                    title: "Workflow Task",
+                    project: Some(&project.id),
+                    ..IssueDraft::default()
+                },
+                1_036,
+            )
+            .unwrap();
+        let wf_started = maybe_auto_advance(&store, &project.id, "sam", 1_040)
+            .unwrap()
+            .expect("should start workflow for next ready issue");
+        assert!(!wf_started.already_queued);
+        assert_eq!(wf_started.run.trigger_kind, "workflow");
+        assert_eq!(wf_started.run.trigger_id.as_deref(), Some(wf.workflow.id.as_str()));
+        assert_eq!(
+            wf_started.issue.as_ref().map(|i| i.id.as_str()),
+            Some(next_issue.id.as_str())
+        );
+
+        // Active workflow run on the ready issue -> skips (None).
+        assert!(
+            maybe_auto_advance(&store, &project.id, "sam", 1_041)
+                .unwrap()
+                .is_none()
+        );
     }
 }

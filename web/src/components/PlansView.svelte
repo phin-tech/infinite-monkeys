@@ -185,6 +185,7 @@
   let editBuildAgent = $state("");
   let savingBuilder = $state(false);
   let startingBuild = $state(false);
+  let togglingAutoAdvance = $state(false);
 
   // Approval / Request Changes
   let showChangesBox = $state(false);
@@ -719,6 +720,23 @@
     startingBuild = false;
   }
 
+  async function toggleAutoAdvance(proj: { id: string; auto_advance?: boolean }) {
+    const next = !proj.auto_advance;
+    togglingAutoAdvance = true;
+    await runAction(async () => {
+      await api("PATCH", `/projects/${encodeURIComponent(proj.id)}`, {
+        auto_advance: next,
+      });
+      showNotice(
+        next
+          ? "Auto-advance enabled — completing a task queues the next ready build."
+          : "Auto-advance disabled.",
+      );
+      await refreshAll();
+    });
+    togglingAutoAdvance = false;
+  }
+
   async function saveProjectRepo(event: SubmitEvent, projectId: string) {
     event.preventDefault();
     savingRepo = true;
@@ -790,8 +808,8 @@
       );
       showNotice(
         res.archived === 1
-          ? "Archived 1 done issue."
-          : `Archived ${res.archived} done issues.`,
+          ? "Archived 1 done task."
+          : `Archived ${res.archived} done tasks.`,
       );
       await refreshAll();
     });
@@ -816,7 +834,7 @@
       newIssueBody = "";
       newIssuePriority = "0";
       onSelectIssue(created.id);
-      showNotice(`Created issue “${created.title}”.`);
+      showNotice(`Created task “${created.title}”.`);
       await refreshAll();
     });
     addingIssue = false;
@@ -836,7 +854,7 @@
     const action = issue.archived_at ? "unarchive" : "archive";
     await runAction(async () => {
       await api("POST", `/issues/${encodeURIComponent(issue.id)}/${action}`);
-      showNotice(issue.archived_at ? "Issue unarchived." : "Issue archived.");
+      showNotice(issue.archived_at ? "Task unarchived." : "Task archived.");
       await refreshAll();
     }, selectedIssueId === issue.id);
     busyAction = false;
@@ -988,7 +1006,7 @@
         action: () => claimNextReadyStep(project.id),
       },
       {
-        label: "Archive done issues",
+        label: "Archive done tasks",
         hint: project.counts.done > 0 ? String(project.counts.done) : undefined,
         disabled: project.counts.done === 0,
         action: () => archiveDoneIssues(project.id),
@@ -1058,7 +1076,7 @@
       },
       { sep: true },
       {
-        label: issue.archived_at ? "Unarchive issue" : "Archive issue",
+        label: issue.archived_at ? "Unarchive task" : "Archive task",
         danger: !issue.archived_at,
         action: () => toggleIssueArchived(issue),
       },
@@ -1077,9 +1095,9 @@
           ),
       },
       {
-        label: "Copy Issue ID",
+        label: "Copy Task ID",
         hint: issue.id.slice(0, 8),
-        action: () => copyText(issue.id, "Issue ID"),
+        action: () => copyText(issue.id, "Task ID"),
       },
     ]);
   }
@@ -1146,7 +1164,7 @@
       onclick={() => selectProject(null)}
     >
       <div class="between">
-        <span class="title" style="margin: 0;">All Issues</span>
+        <span class="title" style="margin: 0;">All Tasks</span>
         <span class="pill num">{issues.length}</span>
       </div>
       <div class="meta" style="margin-top: 2px;">Across every plan &amp; standalone</div>
@@ -1313,6 +1331,19 @@
                 onclick={() => openEditBuilder(proj.build_agent)}
               >
                 {builderInfo.label ? `Builder: ${builderInfo.label}` : "+ Builder"}
+              </button>
+              <button
+                type="button"
+                class={["auto-advance-toggle", "small", proj.auto_advance && "active"]}
+                aria-pressed={Boolean(proj.auto_advance)}
+                disabled={togglingAutoAdvance}
+                title={proj.auto_advance
+                  ? "Auto-advance is on: completing a task automatically queues the next ready build. Click to turn off."
+                  : "Auto-advance is off: click to automatically queue the next ready build when a task is completed."}
+                onclick={() => void toggleAutoAdvance(proj)}
+              >
+                <span class="auto-advance-dot" aria-hidden="true"></span>
+                <span>Auto-advance</span>
               </button>
               {#if proj.archived_at}
                 <span class="pill archived">archived</span>
@@ -1511,10 +1542,10 @@
                 <polyline points="4 12 5 13 7 11" />
                 <circle cx="5.5" cy="18" r="1" fill="currentColor" stroke="none" />
               </svg>
-              <span>Issues</span>
+              <span>Tasks</span>
               <span
                 class="tab-badge mono"
-                title="{openIssues} open of {totalIssues} total issues"
+                title="{openIssues} open of {totalIssues} total tasks"
               >
                 {openIssues}/{totalIssues}
               </span>
@@ -1706,13 +1737,13 @@
       {:else}
       <!-- Quick Add Issue in Project -->
       <details class="fold panel" style="margin: 0 0 12px;">
-        <summary>Add Issue</summary>
+        <summary>Add Task</summary>
         <form class="stack" style="margin-top: 10px;" onsubmit={addIssue}>
           <div class="row">
             <input
               type="text"
               required
-              placeholder="Issue title"
+              placeholder="Task title"
               bind:value={newIssueTitle}
               style="flex: 1; min-width: 180px;"
             />
@@ -1760,7 +1791,7 @@
               <p class="meta" style="margin: 0 0 8px;">{group.milestone.description}</p>
             {/if}
             {#if group.items.length === 0}
-              <p class="meta">No issues in this milestone.</p>
+              <p class="meta">No tasks in this milestone.</p>
             {:else}
               {#each group.items as issue (issue.id)}
                 {@render issueCard(issue)}
@@ -1807,7 +1838,7 @@
       <!-- All Issues View -->
       <div class="between" style="margin-bottom: 12px;">
         <div>
-          <h3 style="font-size: 16px;">All Issues</h3>
+          <h3 style="font-size: 16px;">All Tasks</h3>
           <div class="meta">{filteredAllIssues.length} shown · {issues.length} total</div>
         </div>
         <button
@@ -1820,7 +1851,7 @@
         </button>
       </div>
 
-      <div class="filter-pills" role="group" aria-label="Filter issues by state">
+      <div class="filter-pills" role="group" aria-label="Filter tasks by state">
         <button
           type="button"
           class="filter-pill"
@@ -1842,13 +1873,13 @@
       </div>
 
       <details class="fold panel" style="margin: 12px 0;">
-        <summary>Add Issue</summary>
+        <summary>Add Task</summary>
         <form class="stack" style="margin-top: 10px;" onsubmit={addIssue}>
           <div class="row">
             <input
               type="text"
               required
-              placeholder="Issue title"
+              placeholder="Task title"
               bind:value={newIssueTitle}
               style="flex: 1; min-width: 180px;"
             />
@@ -1872,7 +1903,7 @@
 
       {#if filteredAllIssues.length === 0}
         <div class="panel">
-          <p class="meta" style="margin: 0;">No issues match this filter.</p>
+          <p class="meta" style="margin: 0;">No tasks match this filter.</p>
         </div>
       {:else}
         {#each filteredAllIssues as issue (issue.id)}
@@ -1902,7 +1933,7 @@
             <button
               type="button"
               class="ghost small"
-              aria-label="Close issue detail"
+              aria-label="Close task detail"
               onclick={() => onSelectIssue(null)}
             >
               ×
@@ -1916,7 +1947,7 @@
           <!-- State & Archive controls -->
           <div class="row section-divider" style="gap: 8px;">
             <select
-              aria-label="Issue state"
+              aria-label="Task state"
               value={selectedIssue.state}
               disabled={busyAction}
               onchange={(e) =>
@@ -1988,7 +2019,7 @@
             {#if loadingDetail && issueWorkflowRuns.length === 0}
               <p class="meta">Loading…</p>
             {:else if issueWorkflowRuns.length === 0}
-              <p class="meta" style="margin: 0 0 8px;">No workflow runs on this issue yet.</p>
+              <p class="meta" style="margin: 0 0 8px;">No workflow runs on this task yet.</p>
             {:else}
               <div class="stack" style="gap: 6px; margin-bottom: 8px;">
                 {#each issueWorkflowRuns as run (run.id)}
@@ -2168,7 +2199,7 @@
       {:else}
         <div class="panel">
           <p class="meta" style="margin: 0;">
-            Select an issue to view details, acceptance criteria, leases, attachments, and comments.
+            Select a task to view details, acceptance criteria, leases, attachments, and comments.
           </p>
         </div>
       {/if}
@@ -2232,5 +2263,41 @@
   }
   .plan-note-compact.approved .plan-note-link:hover:not(:disabled) {
     background: rgba(21, 117, 57, 0.11);
+  }
+  .auto-advance-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+    line-height: 1.25;
+    border: 1px solid transparent;
+    background: transparent;
+    box-shadow: none;
+    color: var(--text-muted);
+    font-weight: 550;
+  }
+  .auto-advance-toggle:hover:not(:disabled) {
+    background: var(--surface-hover);
+    color: var(--text);
+  }
+  .auto-advance-toggle.active {
+    background: var(--ok-bg);
+    border-color: var(--ok-border);
+    color: var(--ok-text);
+  }
+  .auto-advance-toggle.active:hover:not(:disabled) {
+    background: var(--ok-bg);
+    filter: brightness(0.97);
+  }
+  .auto-advance-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: currentColor;
+    opacity: 0.45;
+    flex: none;
+  }
+  .auto-advance-toggle.active .auto-advance-dot {
+    opacity: 1;
   }
 </style>

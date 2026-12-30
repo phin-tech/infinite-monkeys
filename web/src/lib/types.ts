@@ -69,6 +69,7 @@ export interface Project {
   spec_version?: number;
   review_agent?: string | null;
   build_agent?: string | null;
+  auto_advance?: boolean;
   status: ProjectStatusValue;
   approval_status: ApprovalStatus;
   approved_by: string | null;

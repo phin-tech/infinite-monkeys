@@ -53,7 +53,8 @@ const POSTGRES_V2_SCHEMA: &str = "
         default_branch TEXT NOT NULL DEFAULT 'main',
         spec_version BIGINT NOT NULL DEFAULT 1,
         review_agent TEXT,
-        build_agent TEXT
+        build_agent TEXT,
+        auto_advance BIGINT NOT NULL DEFAULT 0
     );
     CREATE TABLE IF NOT EXISTS project_spec_revisions (
         project_id TEXT NOT NULL,
@@ -1110,6 +1111,20 @@ impl Db {
                 tx.execute(
                     "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
                     &[DbVal::Int(14)],
+                )?;
+            }
+            let v15_applied = tx.query_opt(
+                "SELECT version FROM schema_migrations WHERE version = ?1",
+                &[DbVal::Int(15)],
+                |row| row.get_i64(0),
+            )?;
+            if v15_applied.is_none() {
+                tx.execute_batch(
+                    "ALTER TABLE projects ADD COLUMN IF NOT EXISTS auto_advance BIGINT NOT NULL DEFAULT 0;",
+                )?;
+                tx.execute(
+                    "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
+                    &[DbVal::Int(15)],
                 )?;
             }
             Ok::<(), DbError>(())

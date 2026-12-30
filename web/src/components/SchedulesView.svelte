@@ -46,7 +46,7 @@
 
   const EVENT_KINDS: { value: TriggerEventKind; label: string }[] = [
     { value: "plan_approved", label: "Plan approved" },
-    { value: "issue_created", label: "Issue created" },
+    { value: "issue_created", label: "Task created" },
     { value: "comment_created", label: "Comment created" },
   ];
 
@@ -1073,7 +1073,7 @@
                     rows="2"
                     style="min-height: 54px;"
                     bind:value={schPromptTemplate}
-                    placeholder={"Handle issue {{issue.id}}: {{issue.title}}"}
+                    placeholder={"Handle task {{issue.id}}: {{issue.title}}"}
                   ></textarea>
                 </label>
 
@@ -1104,7 +1104,7 @@
                   No schedules configured yet
                 </p>
                 <p class="meta" style="margin: 0 0 12px;">
-                  Create a cron timer, issue state transition, or lifecycle event trigger.
+                  Create a cron timer, task state transition, or lifecycle event trigger.
                 </p>
                 <button
                   type="button"

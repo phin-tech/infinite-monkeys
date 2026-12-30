@@ -346,7 +346,7 @@
       let summary = ev.kind.replaceAll("_", " ");
       let tone: ActivityEntry["tone"] = "muted";
       if (ev.kind === "claimed") {
-        summary = ev.issue ? `Claimed ${ev.issue}` : "Claimed issue";
+        summary = ev.issue ? `Claimed ${ev.issue}` : "Claimed task";
         tone = "info";
       } else if (ev.kind === "build_started") {
         const parts = ["Started build"];

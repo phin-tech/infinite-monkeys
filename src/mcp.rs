@@ -485,7 +485,7 @@ fn handle_tools_list() -> Value {
         ),
         tool_def(
             "update_plan",
-            "Patch a project's metadata fields (name, summary, repo, default_branch, review_agent, build_agent).",
+            "Patch a project's metadata fields (name, summary, repo, default_branch, review_agent, build_agent, auto_advance).",
             false,
             json!({
                 "type": "object",
@@ -497,6 +497,7 @@ fn handle_tools_list() -> Value {
                     "default_branch": { "type": "string", "description": "Default branch for the repository." },
                     "review_agent": { "type": ["string", "null"], "description": "Agent profile id for plan review (null to clear)." },
                     "build_agent": { "type": ["string", "null"], "description": "Agent profile id for builds (null to clear)." },
+                    "auto_advance": { "type": "boolean", "description": "Automatically queue the next ready issue's plan_build run when an issue completes." },
                 },
                 "required": ["project"],
             }),
@@ -1392,6 +1393,12 @@ fn dispatch_tool(
                 )
                 .map_err(err_text)?;
                 attach_triggered_runs(&mut value, triggered)?;
+                if issue.state == IssueState::Done
+                    && prev != IssueState::Done
+                    && let Some(project_id) = issue.project.as_deref()
+                {
+                    let _ = plan::maybe_auto_advance(store, project_id, agent, now);
+                }
             }
             Ok(value)
         }

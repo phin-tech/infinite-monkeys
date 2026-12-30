@@ -1428,11 +1428,11 @@
 
   async function startOnIssue(): Promise<void> {
     if (!draft.id) {
-      error = "Save this workflow before starting it on an issue.";
+      error = "Save this workflow before starting it on a task.";
       return;
     }
     if (!startIssueId) {
-      error = "Choose an issue to start this workflow on.";
+      error = "Choose a task to start this workflow on.";
       return;
     }
     error = "";
@@ -2244,12 +2244,12 @@
       <div class="wf-actions-cluster">
         <div class="wf-launch-group">
           <select
-            aria-label="Issue to start workflow on"
+            aria-label="Task to start workflow on"
             class="wf-issue-select"
             bind:value={startIssueId}
           >
             {#if activeIssues.length === 0}
-              <option value="">No active issues</option>
+              <option value="">No active tasks</option>
             {:else}
               {#each activeIssues as issue (issue.id)}
                 <option value={issue.id}>{issue.id} · {issue.title}</option>
@@ -2262,7 +2262,7 @@
             onclick={startOnIssue}
             disabled={!draft.id || !startIssueId}
           >
-            Start on Issue
+            Start on Task
           </button>
         </div>
 

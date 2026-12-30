@@ -25,7 +25,7 @@ const ISSUE_COLUMNS: &str = "id, title, body, project, milestone, parent, state,
 
 const PROJECT_COLUMNS: &str = "id, name, summary, spec, status, approval_status, approved_by, \
     approved_at, approval_note, created_by, created_at, updated_at, archived_at, repo, default_branch, \
-    spec_version, review_agent, build_agent";
+    spec_version, review_agent, build_agent, auto_advance";
 
 const MILESTONE_COLUMNS: &str =
     "id, project, name, description, position, target_date, created_at, updated_at";
@@ -124,7 +124,8 @@ const V2_TABLES: &str = "
         default_branch TEXT NOT NULL DEFAULT 'main',
         spec_version INTEGER NOT NULL DEFAULT 1,
         review_agent TEXT,
-        build_agent TEXT
+        build_agent TEXT,
+        auto_advance INTEGER NOT NULL DEFAULT 0
     );
     CREATE TABLE IF NOT EXISTS project_spec_revisions (
         project_id TEXT NOT NULL,
@@ -428,6 +429,7 @@ pub struct Project {
     pub spec_version: i64,
     pub review_agent: Option<String>,
     pub build_agent: Option<String>,
+    pub auto_advance: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -446,6 +448,8 @@ pub struct ProjectPatch {
     pub review_agent: Option<Option<String>>,
     #[serde(default, deserialize_with = "double_option")]
     pub build_agent: Option<Option<String>>,
+    #[serde(default)]
+    pub auto_advance: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -737,6 +741,9 @@ impl Store {
         if version < 14 {
             migrate_v14(&mut connection)?;
         }
+        if version < 15 {
+            migrate_v15(&mut connection)?;
+        }
         Ok(Store {
             db: Db::Sqlite(connection),
         })
@@ -999,11 +1006,12 @@ impl Store {
                     .map(str::to_string),
                 None => current.build_agent.clone(),
             };
+            let auto_advance = patch.auto_advance.unwrap_or(current.auto_advance);
 
             db.execute(
                 "UPDATE projects
                  SET name = ?2, summary = ?3, spec = ?4, status = ?5, repo = ?6, default_branch = ?7,
-                     spec_version = ?8, review_agent = ?9, build_agent = ?10, updated_at = ?11
+                     spec_version = ?8, review_agent = ?9, build_agent = ?10, auto_advance = ?11, updated_at = ?12
                  WHERE id = ?1",
                 &[
                     id.into(),
@@ -1016,6 +1024,7 @@ impl Store {
                     next_spec_version.into(),
                     review_agent.as_deref().into(),
                     build_agent.as_deref().into(),
+                    i64::from(auto_advance).into(),
                     now.into(),
                 ],
             )?;
@@ -2418,6 +2427,23 @@ fn migrate_v14(connection: &mut Connection) -> Result<(), WorkError> {
     Ok(())
 }
 
+fn migrate_v15(connection: &mut Connection) -> Result<(), WorkError> {
+    let tx = connection.transaction()?;
+    let project_cols: HashSet<String> = {
+        let mut statement = tx.prepare("PRAGMA table_info(projects)")?;
+        let mapped = statement.query_map([], |row| row.get::<_, String>(1))?;
+        mapped.collect::<Result<HashSet<_>, _>>()?
+    };
+    if !project_cols.contains("auto_advance") {
+        tx.execute_batch(
+            "ALTER TABLE projects ADD COLUMN auto_advance INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    tx.pragma_update(None, "user_version", 15)?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn validate_default_role(raw: &str) -> Result<String, WorkError> {
     let role = raw.trim().to_ascii_lowercase();
     if role.is_empty()
@@ -2677,6 +2703,7 @@ fn project_from_row(row: &DbRow) -> Result<Project, DbError> {
         spec_version: row.get_i64(15)?,
         review_agent: row.get_opt_string(16)?,
         build_agent: row.get_opt_string(17)?,
+        auto_advance: row.get_i64(18)? != 0,
     })
 }
 
@@ -2955,8 +2982,10 @@ mod tests {
         // and v10 adds workflow_steps.sub_workflow_id and workflow_runs.parent_workflow_run_id,
         // and v11 adds projects.{spec_version, review_agent}, project_spec_revisions, and spec_comments,
         // and v12 adds agent_profiles,
-        // and v13 adds agent_types with seeded built-in defaults.
-        assert_eq!(v, 14);
+        // and v13 adds agent_types with seeded built-in defaults,
+        // v14 adds projects.build_agent and agent_profiles.default_roles_json,
+        // and v15 adds projects.auto_advance.
+        assert_eq!(v, 15);
         store.health_check().unwrap();
 
         let issue = store.issue("WORK-old1").unwrap();
@@ -3934,10 +3963,11 @@ mod tests {
             .db()
             .query_row("PRAGMA user_version", &[], |row| row.get_i64(0))
             .unwrap();
-        assert_eq!(v, 14);
+        assert_eq!(v, 15);
 
         let proj = store.project("PRJ-1").unwrap();
         assert_eq!(proj.build_agent, None);
+        assert!(!proj.auto_advance);
 
         let profile = store.agent_profile("PRF-1").unwrap();
         assert!(profile.is_default_review);
