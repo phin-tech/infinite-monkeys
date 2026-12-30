@@ -25,6 +25,7 @@
     api,
     formatCost,
     formatTime,
+    formatTokens,
     leaseText,
     parseCheckboxes,
   } from "../lib/api";
@@ -581,6 +582,96 @@
     }
     const issueIds = new Set(projectDetail.issues.map((i) => i.id));
     return allWorkflowRuns.filter((r) => issueIds.has(r.issue_id));
+  });
+
+  type TaskUsage = { tokens: number; cost: number; runs: number };
+
+  let taskUsageMap = $derived.by(() => {
+    const map = new Map<string, TaskUsage>();
+    const add = (issueId: string, tokens: number, cost: number) => {
+      const prev = map.get(issueId) ?? { tokens: 0, cost: 0, runs: 0 };
+      prev.tokens += Math.max(0, tokens);
+      prev.cost += Math.max(0, cost);
+      prev.runs += 1;
+      map.set(issueId, prev);
+    };
+    for (const wfr of allWorkflowRuns) {
+      const tok =
+        (wfr.total_input_tokens ?? 0) +
+        (wfr.total_output_tokens ?? 0) +
+        (wfr.total_cache_read_tokens ?? 0);
+      add(wfr.issue_id, tok, wfr.total_cost_usd ?? 0);
+    }
+    for (const r of queueRuns) {
+      if (r.issue_id && !r.workflow_run_id) {
+        const tok =
+          (r.input_tokens ?? 0) +
+          (r.output_tokens ?? 0) +
+          (r.cache_read_tokens ?? 0);
+        add(r.issue_id, tok, r.cost_usd ?? 0);
+      }
+    }
+    return map;
+  });
+
+  let planCostRollup = $derived.by(() => {
+    if (!selectedProjectId) return null;
+    const planIssues =
+      projectDetail && projectDetail.project.id === selectedProjectId
+        ? projectDetail.issues
+        : issues.filter((i) => i.project === selectedProjectId);
+    let totalTokens = 0;
+    let totalCost = 0;
+    let doneCost = 0;
+    let activeCost = 0;
+    let billedTasks = 0;
+    const segments: {
+      issueId: string;
+      title: string;
+      tokens: number;
+      cost: number;
+      variant: "done" | "done-alt-1" | "done-alt-2" | "active" | "other";
+    }[] = [];
+    let doneIdx = 0;
+
+    for (const issue of planIssues) {
+      const u = taskUsageMap.get(issue.id);
+      if (!u || (u.tokens === 0 && u.cost === 0)) continue;
+      totalTokens += u.tokens;
+      totalCost += u.cost;
+      billedTasks += 1;
+      let variant: "done" | "done-alt-1" | "done-alt-2" | "active" | "other" = "other";
+      if (issue.state === "done") {
+        doneCost += u.cost;
+        variant =
+          doneIdx % 3 === 0 ? "done" : doneIdx % 3 === 1 ? "done-alt-1" : "done-alt-2";
+        doneIdx += 1;
+      } else if (issue.state === "in_progress" || issue.state === "in_review") {
+        activeCost += u.cost;
+        variant = "active";
+      }
+      segments.push({
+        issueId: issue.id,
+        title: issue.title,
+        tokens: u.tokens,
+        cost: u.cost,
+        variant,
+      });
+    }
+
+    const totalWeight = totalCost > 0 ? totalCost : totalTokens;
+    return {
+      totalTokens,
+      totalCost,
+      doneCost,
+      activeCost,
+      billedTasks,
+      totalTasks: planIssues.length,
+      segments: segments.map((s) => ({
+        ...s,
+        pct: totalWeight > 0 ? ((totalCost > 0 ? s.cost : s.tokens) / totalWeight) * 100 : 0,
+      })),
+    };
   });
 
   let selectedIssueCheckboxes = $derived(
@@ -1168,6 +1259,7 @@
   {@const boxes = parseCheckboxes(issue.body)}
   {@const tickedCount = boxes.filter((b) => b.ticked).length}
   {@const blockers = blockedByMap.get(issue.id) ?? []}
+  {@const usage = taskUsageMap.get(issue.id)}
   <button
     type="button"
     class="card"
@@ -1190,6 +1282,11 @@
           blocked: {blockerId.slice(0, 8)}
         </span>
       {/each}
+      {#if usage && (usage.tokens > 0 || usage.cost > 0)}
+        <span class="task-cost-inline" title="{usage.runs} run{usage.runs === 1 ? '' : 's'}">
+          {formatTokens(usage.tokens)} · {formatCost(usage.cost)}
+        </span>
+      {/if}
     </div>
     {#if issue.claimed_by}
       <div class="meta mono" style="margin-top: 5px;">
@@ -1440,6 +1537,35 @@
                   </span>
                 </div>
               {/if}
+            </div>
+          {/if}
+
+          {#if planCostRollup && planCostRollup.billedTasks > 0}
+            <div class="plan-cost-rollup" aria-label="Plan token and cost rollup">
+              <div class="cost-rollup-totals">
+                <span class="cost-rollup-label">Tokens</span>
+                <span class="cost-rollup-value">{formatTokens(planCostRollup.totalTokens)} tok</span>
+                <span class="cost-rollup-sep" aria-hidden="true"></span>
+                <span class="cost-rollup-label">Spend</span>
+                <span class="cost-rollup-value strong">{formatCost(planCostRollup.totalCost)}</span>
+                <span class="cost-rollup-sep" aria-hidden="true"></span>
+                <span class="cost-rollup-breakdown">
+                  Done {formatCost(planCostRollup.doneCost)} · Active {formatCost(planCostRollup.activeCost)}
+                  · {planCostRollup.billedTasks}/{planCostRollup.totalTasks} billed
+                </span>
+              </div>
+              <div class="cost-rollup-by-task">
+                <span class="cost-rollup-label">By task</span>
+                <div class="cost-rollup-bar" role="img" aria-label="Relative token spend by task">
+                  {#each planCostRollup.segments as seg (seg.issueId)}
+                    <span
+                      class="cost-rollup-segment {seg.variant}"
+                      style="width: {seg.pct.toFixed(2)}%;"
+                      title="{seg.issueId} · {seg.title}: {formatTokens(seg.tokens)} tok · {formatCost(seg.cost)}"
+                    ></span>
+                  {/each}
+                </div>
+              </div>
             </div>
           {/if}
 
@@ -1984,6 +2110,14 @@
                 <span class="pill {selectedIssue.state}">{stateLabel(selectedIssue.state)}</span>
                 {#if selectedIssue.archived_at}
                   <span class="pill archived">archived</span>
+                {/if}
+                {#if taskUsageMap.get(selectedIssue.id)}
+                  {@const u = taskUsageMap.get(selectedIssue.id)!}
+                  {#if u.tokens > 0 || u.cost > 0}
+                    <span class="task-cost-inline" title="{u.runs} run{u.runs === 1 ? '' : 's'}">
+                      {formatTokens(u.tokens)} tok · {formatCost(u.cost)}
+                    </span>
+                  {/if}
                 {/if}
               </div>
             </div>
