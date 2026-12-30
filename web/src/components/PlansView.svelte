@@ -1262,37 +1262,43 @@
   {@const usage = taskUsageMap.get(issue.id)}
   <button
     type="button"
-    class="card"
+    class="issue-row state-{issue.state}"
     class:selected={selectedIssueId === issue.id}
     class:archived={Boolean(issue.archived_at)}
     onclick={() => onSelectIssue(issue.id)}
     oncontextmenu={(e) => openIssueMenu(e, issue)}
   >
-    <div class="title">{issue.title}</div>
-    <div class="row" style="gap: 6px; margin-top: 4px;">
-      <span class="pill {issue.state}">{stateLabel(issue.state)}</span>
+    <span class="issue-row-left">
+      <span class="issue-dot {issue.state}" title={stateLabel(issue.state)} aria-hidden="true"></span>
+      <span class="issue-row-id">{issue.id.slice(0, 8)}</span>
+      <span class="issue-row-title">{issue.title}</span>
       {#if issue.archived_at}
         <span class="pill archived">archived</span>
       {/if}
-      {#if boxes.length > 0}
-        <span class="pill num">{tickedCount}/{boxes.length} criteria</span>
-      {/if}
-      {#each blockers as blockerId (blockerId)}
-        <span class="pill blocked mono" title="Blocked by {blockerId}">
-          blocked: {blockerId.slice(0, 8)}
+    </span>
+    <span class="issue-row-right">
+      {#if blockers.length > 0}
+        <span class="issue-row-blocked" title="Blocked by {blockers.join(', ')}">
+          blocked by {blockers[0].slice(0, 6)}
         </span>
-      {/each}
+      {:else if issue.state === "in_progress" || issue.state === "in_review"}
+        <span class="pill {issue.state}">{stateLabel(issue.state)}</span>
+      {/if}
       {#if usage && (usage.tokens > 0 || usage.cost > 0)}
         <span class="task-cost-inline" title="{usage.runs} run{usage.runs === 1 ? '' : 's'}">
           {formatTokens(usage.tokens)} · {formatCost(usage.cost)}
         </span>
       {/if}
-    </div>
-    {#if issue.claimed_by}
-      <div class="meta mono" style="margin-top: 5px;">
-        {leaseText(issue, nowSec)}
-      </div>
-    {/if}
+      {#if boxes.length > 0}
+        <span
+          class="issue-row-ratio"
+          class:complete={tickedCount === boxes.length}
+          title="{tickedCount} of {boxes.length} criteria checked"
+        >
+          {tickedCount}/{boxes.length}
+        </span>
+      {/if}
+    </span>
   </button>
 {/snippet}
 
@@ -1976,9 +1982,11 @@
             {#if group.items.length === 0}
               <p class="meta">No tasks in this milestone.</p>
             {:else}
-              {#each group.items as issue (issue.id)}
-                {@render issueCard(issue)}
-              {/each}
+              <div class="issue-list-group">
+                {#each group.items as issue (issue.id)}
+                  {@render issueCard(issue)}
+                {/each}
+              </div>
             {/if}
           </section>
         {/each}
@@ -2089,9 +2097,11 @@
           <p class="meta" style="margin: 0;">No tasks match this filter.</p>
         </div>
       {:else}
-        {#each filteredAllIssues as issue (issue.id)}
-          {@render issueCard(issue)}
-        {/each}
+        <div class="issue-list-group">
+          {#each filteredAllIssues as issue (issue.id)}
+            {@render issueCard(issue)}
+          {/each}
+        </div>
       {/if}
     {/if}
   </main>
