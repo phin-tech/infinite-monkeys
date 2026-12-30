@@ -51,6 +51,99 @@ export function buildReviewRequest({ status, note, baseSpecVersion }) {
   return body;
 }
 
+export function agentCliFlags(profile) {
+  const agent = (profile?.agent || "claude").trim();
+  const model = (profile?.model || "").trim();
+  const permissionMode = (profile?.permission_mode || "ask").trim();
+  const sandbox = (profile?.sandbox || "default").trim();
+  const effort = (profile?.effort || "").trim();
+
+  const flags = [];
+  if (model) flags.push("--model", model);
+
+  if (agent === "claude") {
+    if (permissionMode === "yolo") flags.push("--dangerously-skip-permissions");
+    else if (permissionMode === "auto_edit") flags.push("--permission-mode", "acceptEdits");
+    if (effort === "low" || effort === "medium" || effort === "high") {
+      flags.push("--effort", effort);
+    }
+  } else if (agent === "codex") {
+    if (permissionMode === "yolo") flags.push("--dangerously-bypass-approvals-and-sandbox");
+    else if (permissionMode === "auto_edit") flags.push("--full-auto");
+    if (sandbox === "off" && permissionMode !== "yolo") {
+      flags.push("--sandbox", "danger-full-access");
+    }
+  } else if (agent === "gemini") {
+    if (permissionMode === "yolo") flags.push("--yolo");
+    else if (permissionMode === "auto_edit") flags.push("--approval-mode", "auto_edit");
+  }
+  return flags;
+}
+
+export function buildAgentPrompt(run, review) {
+  const projectId = run?.project_id || review?.project_id || "";
+  const runId = run?.id || "";
+  const parts = [];
+  if (run?.trigger_kind === "plan_review" && projectId) {
+    const ver = review?.spec_version ?? "?";
+    parts.push(
+      `Review and revise Infinite Monkeys plan ${projectId} (spec v${ver}, run ${runId}).`,
+    );
+    parts.push("Call `get_plan_review` to inspect the latest spec, diff, and inline comments.");
+    if (review?.approval_note) {
+      parts.push(`Reviewer summary: ${review.approval_note}`);
+    }
+    const openComments = (review?.comments ?? []).filter((c) => c.status !== "resolved");
+    if (openComments.length > 0) {
+      parts.push(`There are ${openComments.length} open inline spec comment(s) to address.`);
+    }
+    parts.push(
+      "When finished, update the spec with `submit_plan_spec` and resolve addressed comments with `resolve_spec_comment`.",
+    );
+  } else {
+    parts.push(run?.prompt || `Execute Infinite Monkeys run ${runId}.`);
+  }
+  return parts.join(" ");
+}
+
+export function buildHcLaunchArgs(run, profile, review = null, options = {}) {
+  const agent = (profile?.agent || "claude").trim();
+  const flags = agentCliFlags(profile);
+  const prompt = buildAgentPrompt(run, review);
+  const args = [
+    "run",
+    "--bg",
+    "--outlive-parent",
+    "--json",
+    "--label",
+    `monkeys.run_id=${run?.id || ""}`,
+    "--label",
+    `monkeys.agent=${agent}`,
+  ];
+  if (run?.project_id) {
+    args.push("--label", `monkeys.project_id=${run.project_id}`);
+  }
+  if (options.cwd) {
+    args.push("--cwd", options.cwd);
+  }
+  if (options.machine) {
+    args.push("--on", options.machine);
+  }
+  args.push("--", agent, ...flags, prompt);
+  return args;
+}
+
+export function findProfileForRun(run, profiles) {
+  if (!run || !Array.isArray(profiles) || profiles.length === 0) return null;
+  return (
+    profiles.find((p) => p.id === run.agent_name) ??
+    profiles.find((p) => p.plugin_id && p.plugin_id === run.agent_name && p.is_default_review) ??
+    profiles.find((p) => p.is_default_review) ??
+    profiles[0] ??
+    null
+  );
+}
+
 export function createInitialState(serverUrl = DEFAULT_SERVER_URL) {
   return {
     serverUrl: normalizeServerUrl(serverUrl),

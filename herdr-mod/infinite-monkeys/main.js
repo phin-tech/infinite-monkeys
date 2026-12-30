@@ -3,10 +3,12 @@ import {
   closeOverlay,
   exec,
   focused,
+  hc,
   layout,
   panes,
   props,
   run,
+  spaces,
   theme,
   window as herdrWindow,
 } from "herdr";
@@ -15,10 +17,12 @@ import { h_flex, v_flex } from "gpui-base";
 import {
   applySnapshot,
   approvalLabel,
+  buildHcLaunchArgs,
   buildReviewRequest,
   createInitialState,
   demoSnapshot,
   findModBlockId,
+  findProfileForRun,
   formatProfileBadge,
   isRiskyProfile,
   normalizeServerUrl,
@@ -231,6 +235,64 @@ export default class InfiniteMonkeysMod extends View {
         this.poll(spawnCx, true);
       } catch (err) {
         this.state = { ...this.state, error: String(err?.message || err) };
+      } finally {
+        spawnCx.notify();
+      }
+    });
+  }
+
+  launchRun(cx, targetRun) {
+    const profile = findProfileForRun(targetRun, this.state.profiles);
+    const activeSpaceId = focused()?.space ?? null;
+    const activeSpace = spaces().find((s) => s.id === activeSpaceId) ?? null;
+    const options = {
+      cwd: activeSpace?.folder || undefined,
+      machine: activeSpace?.machine || undefined,
+    };
+
+    if (this.demo) {
+      this.state = {
+        ...this.state,
+        notice: `Demo: launched ${profile?.label || targetRun.agent_name} via hc for ${targetRun.id}.`,
+      };
+      cx.notify();
+      return;
+    }
+
+    const base = this.state.serverUrl;
+    this.state = { ...this.state, error: null, notice: `Launching ${targetRun.id} via hc…` };
+    cx.notify();
+
+    cx.spawn(async (spawnCx) => {
+      try {
+        let review = null;
+        if (targetRun.project_id) {
+          review = await fetchJson(
+            `${base}/projects/${encodeURIComponent(targetRun.project_id)}/reviews`,
+            { token: this.token },
+          ).catch(() => null);
+        }
+        const args = buildHcLaunchArgs(targetRun, profile, review, options);
+        const res = await hc(args);
+        if (!res || res.code !== 0) {
+          throw new Error(res?.stderr?.trim() || `hc run failed (${res?.code ?? "?"})`);
+        }
+        let addr = "";
+        try {
+          const parsed = JSON.parse(res.stdout || "{}");
+          addr = parsed.address || parsed.id || "";
+        } catch {
+          // Leave addr empty if stdout wasn't JSON.
+        }
+        const where = addr ? ` in ${addr}` : "";
+        const labelText = profile?.label || targetRun.agent_name;
+        this.state = {
+          ...this.state,
+          error: null,
+          notice: `Launched ${labelText}${where} for ${targetRun.id}.`,
+        };
+      } catch (err) {
+        this.state = { ...this.state, error: String(err?.message || err), notice: null };
       } finally {
         spawnCx.notify();
       }
@@ -475,6 +537,20 @@ export default class InfiniteMonkeysMod extends View {
             : r.status === "completed"
               ? t.done
               : t.muted;
+      const canLaunch = r.status === "queued" || r.status === "failed";
+      const rightControls = h_flex().gap(6).items_center();
+      rightControls.child(label(r.status).text_xs().text_color(statusColor));
+      if (canLaunch) {
+        rightControls.child(
+          actionBtn()
+            .px(7)
+            .py(2)
+            .rounded(4)
+            .bg(t.accent)
+            .on_click((_, clickCx) => this.launchRun(clickCx, r))
+            .child(label("Launch").text_xs().text_color(t.accent_foreground)),
+        );
+      }
       runRows.child(
         div()
           .px(8)
@@ -492,7 +568,7 @@ export default class InfiniteMonkeysMod extends View {
                   .text_xs()
                   .text_color(t.foreground),
               )
-              .child(label(r.status).text_xs().text_color(statusColor)),
+              .child(rightControls),
           ),
       );
     }

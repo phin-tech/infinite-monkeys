@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  agentCliFlags,
   applySnapshot,
   approvalLabel,
+  buildAgentPrompt,
+  buildHcLaunchArgs,
   buildReviewRequest,
   createInitialState,
   demoSnapshot,
   findModBlockId,
+  findProfileForRun,
   formatProfileBadge,
   isRiskyProfile,
   normalizeServerUrl,
@@ -90,4 +94,47 @@ test("findModBlockId walks nested layout trees", () => {
   };
   assert.equal(findModBlockId(tree, "infinite-monkeys"), "right");
   assert.equal(findModBlockId(tree, "missing"), null);
+});
+
+test("agentCliFlags translates normalized profile modes for claude, codex, and gemini", () => {
+  assert.deepEqual(
+    agentCliFlags({ agent: "claude", model: "claude-opus-4-6", permission_mode: "auto_edit", effort: "high" }),
+    ["--model", "claude-opus-4-6", "--permission-mode", "acceptEdits", "--effort", "high"],
+  );
+  assert.deepEqual(
+    agentCliFlags({ agent: "codex", permission_mode: "yolo", sandbox: "off" }),
+    ["--dangerously-bypass-approvals-and-sandbox"],
+  );
+  assert.deepEqual(
+    agentCliFlags({ agent: "gemini", permission_mode: "yolo" }),
+    ["--yolo"],
+  );
+});
+
+test("buildHcLaunchArgs creates detached hc command with labels and review prompt", () => {
+  const snap = demoSnapshot();
+  const run = snap.runs[0];
+  const profile = findProfileForRun(run, snap.profiles);
+  const review = {
+    spec_version: 3,
+    approval_note: "Tighten rollout steps",
+    comments: [{ id: "SCM-1", status: "open" }],
+  };
+  const args = buildHcLaunchArgs(run, profile, review, { cwd: "/tmp/repo" });
+  assert.equal(args[0], "run");
+  assert.ok(args.includes("--bg"));
+  assert.ok(args.includes("--outlive-parent"));
+  assert.ok(args.includes("monkeys.run_id=RUN-DEMO1"));
+  assert.ok(args.includes("monkeys.project_id=PRJ-DEMO1"));
+  assert.ok(args.includes("/tmp/repo"));
+  const prompt = args[args.length - 1];
+  assert.match(prompt, /Tighten rollout steps/);
+  assert.match(prompt, /1 open inline spec comment/);
+});
+
+test("buildAgentPrompt falls back to run prompt for non-review runs", () => {
+  assert.equal(
+    buildAgentPrompt({ id: "RUN-9", trigger_kind: "cron", prompt: "Run nightly check" }, null),
+    "Run nightly check",
+  );
 });
