@@ -1776,20 +1776,32 @@ pub fn submit_review(
                     "Review feedback requested changes on project {project_id} (spec v{}).{note_part}",
                     project.spec_version
                 );
-                let run = automation::enqueue_run(
-                    store,
-                    &EnqueueRun {
-                        trigger_kind: "plan_review",
-                        trigger_id: Some(project_id),
-                        project_id: Some(project_id),
-                        issue_id: None,
-                        agent_name,
-                        prompt: &prompt,
-                        ..EnqueueRun::default()
-                    },
-                    now,
+                let existing = store.db().query_opt(
+                    "SELECT id FROM runs
+                     WHERE trigger_kind = 'plan_review'
+                       AND project_id = ?1
+                       AND agent_name = ?2
+                       AND status IN ('queued', 'running')
+                     LIMIT 1",
+                    &[project_id.into(), agent_name.into()],
+                    |row| row.get_string(0),
                 )?;
-                triggered.push((run, None));
+                if existing.is_none() {
+                    let run = automation::enqueue_run(
+                        store,
+                        &EnqueueRun {
+                            trigger_kind: "plan_review",
+                            trigger_id: Some(project_id),
+                            project_id: Some(project_id),
+                            issue_id: None,
+                            agent_name,
+                            prompt: &prompt,
+                            ..EnqueueRun::default()
+                        },
+                        now,
+                    )?;
+                    triggered.push((run, None));
+                }
             }
         }
         _ => {

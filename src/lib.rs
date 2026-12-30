@@ -777,13 +777,9 @@ fn spawn_plugin_worker(shared: SharedStore, loaded_plugins: Arc<Vec<plugins::Loa
                         }
                     }
                 };
-                if let Err(err) = automation::finish_run(
-                    &guard,
-                    &run.id,
-                    &plugin.manifest.id,
-                    &finish_input,
-                    now(),
-                ) {
+                let holder = run.claimed_by.as_deref().unwrap_or(&plugin.manifest.id);
+                if let Err(err) =
+                    automation::finish_run(&guard, &run.id, holder, &finish_input, now()) {
                     eprintln!("plugin worker failed to finish run {}: {err}", run.id);
                     mutated = false;
                 }

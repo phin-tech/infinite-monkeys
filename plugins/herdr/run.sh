@@ -75,13 +75,23 @@ prompt_parts.append(
 )
 prompt = " ".join(prompt_parts)
 
-if not shutil.which(herdr_cmd):
-    print(f"herdr binary '{herdr_cmd}' not found on PATH", file=sys.stderr)
+herdr_bin = shutil.which(herdr_cmd)
+if not herdr_bin and "/" not in herdr_cmd:
+    for candidate in (
+        os.path.expanduser(f"~/.local/bin/{herdr_cmd}"),
+        f"/opt/homebrew/bin/{herdr_cmd}",
+        f"/usr/local/bin/{herdr_cmd}",
+    ):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            herdr_bin = candidate
+            break
+if not herdr_bin:
+    print(f"herdr binary '{herdr_cmd}' not found on PATH or standard locations", file=sys.stderr)
     sys.exit(1)
 
 # Spawn detached in a persistent herdr-core terminal (`hc run --bg --outlive-parent`).
 cmd = [
-    herdr_cmd,
+    herdr_bin,
     "run",
     "--bg",
     "--outlive-parent",
