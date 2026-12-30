@@ -975,6 +975,18 @@ details.fold > summary:hover { color: var(--text); }
   border-color: var(--ok-text);
   box-shadow: 0 0 0 2px var(--ok-bg), var(--shadow-md);
 }
+.wf-node.subworkflow-step {
+  border-style: solid;
+  border-width: 1.5px;
+  border-color: var(--purple-border);
+  border-left: 3.5px solid var(--purple-text);
+  background: var(--purple-bg);
+}
+.wf-node.subworkflow-step:hover { border-color: var(--purple-text); }
+.wf-node.subworkflow-step.selected {
+  border-color: var(--purple-text);
+  box-shadow: 0 0 0 2px var(--purple-bg), var(--shadow-md);
+}
 .wf-node.completed-run-step {
   background: var(--dag-card-ok-bg);
   border-color: var(--dag-card-ok-border);

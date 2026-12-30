@@ -199,6 +199,7 @@ string_enum! {
         Agent => "agent",
         Wait => "wait",
         Check => "check",
+        SubWorkflow => "sub_workflow",
     }
 }
 
@@ -344,6 +345,7 @@ mod tests {
         assert_eq!(StepKind::Agent.as_str(), "agent");
         assert_eq!(StepKind::Wait.as_str(), "wait");
         assert_eq!(StepKind::Check.as_str(), "check");
+        assert_eq!(StepKind::SubWorkflow.as_str(), "sub_workflow");
         assert_eq!(StepKind::default(), StepKind::Agent);
         assert_eq!(BuiltinCheck::HasPr.as_str(), "has_pr");
         assert_eq!(BuiltinCheck::CriteriaComplete.as_str(), "criteria_complete");

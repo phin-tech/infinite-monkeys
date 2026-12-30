@@ -184,6 +184,7 @@ const POSTGRES_V2_SCHEMA: &str = "
         name TEXT NOT NULL,
         step_kind TEXT NOT NULL DEFAULT 'agent',
         check_kind TEXT,
+        sub_workflow_id TEXT REFERENCES workflows(id) ON DELETE SET NULL,
         agent_name TEXT NOT NULL,
         prompt_template TEXT NOT NULL DEFAULT '',
         enter_state TEXT,
@@ -206,6 +207,7 @@ const POSTGRES_V2_SCHEMA: &str = "
         id TEXT PRIMARY KEY,
         workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
         issue_id TEXT NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
+        parent_workflow_run_id TEXT REFERENCES workflow_runs(id) ON DELETE SET NULL,
         status TEXT NOT NULL,
         current_step TEXT,
         loop_count BIGINT NOT NULL DEFAULT 0,
@@ -820,7 +822,7 @@ impl Db {
         }
     }
 
-    /// Creates all v2 tables and indexes in Postgres if version 2 has not yet been applied, then applies v4 through v9 migrations.
+    /// Creates all v2 tables and indexes in Postgres if version 2 has not yet been applied, then applies v4 through v10 migrations.
     pub fn migrate_postgres(&self) -> Result<(), DbError> {
         self.execute_batch(POSTGRES_SCHEMA_MIGRATIONS)?;
         self.with_transaction(|tx| {
@@ -938,6 +940,21 @@ impl Db {
                 tx.execute(
                     "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
                     &[DbVal::Int(9)],
+                )?;
+            }
+            let v10_applied = tx.query_opt(
+                "SELECT version FROM schema_migrations WHERE version = ?1",
+                &[DbVal::Int(10)],
+                |row| row.get_i64(0),
+            )?;
+            if v10_applied.is_none() {
+                tx.execute_batch(
+                    "ALTER TABLE workflow_steps ADD COLUMN IF NOT EXISTS sub_workflow_id TEXT REFERENCES workflows(id) ON DELETE SET NULL;
+                     ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS parent_workflow_run_id TEXT REFERENCES workflow_runs(id) ON DELETE SET NULL;",
+                )?;
+                tx.execute(
+                    "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
+                    &[DbVal::Int(10)],
                 )?;
             }
             Ok::<(), DbError>(())

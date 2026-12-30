@@ -37,7 +37,7 @@ export type RunStatus =
   | "failed"
   | "canceled";
 
-export type StepKind = "agent" | "wait" | "check";
+export type StepKind = "agent" | "wait" | "check" | "sub_workflow";
 
 export type BuiltinCheck =
   | "has_pr"
@@ -275,6 +275,7 @@ export interface WorkflowStep {
   name: string;
   step_kind: StepKind;
   check_kind?: BuiltinCheck | null;
+  sub_workflow_id?: string | null;
   agent_name: string;
   prompt_template: string;
   enter_state: IssueState | null;
@@ -304,6 +305,7 @@ export interface WorkflowRun {
   id: string;
   workflow_id: string;
   issue_id: string;
+  parent_workflow_run_id?: string | null;
   status: WorkflowRunStatus;
   current_step: string | null;
   loop_count: number;

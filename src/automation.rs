@@ -32,15 +32,17 @@ const SCHEDULE_COLUMNS: &str = "id, name, enabled, kind, cron_expr, from_state, 
 const WORKFLOW_COLUMNS: &str = "id, name, description, enabled, project_id, trigger_state, \
     max_loops, budget_usd, created_by, created_at, updated_at";
 
-const WORKFLOW_STEP_COLUMNS: &str = "id, workflow_id, step_key, name, step_kind, check_kind, agent_name, \
+const WORKFLOW_STEP_COLUMNS: &str = "id, workflow_id, step_key, name, step_kind, check_kind, sub_workflow_id, agent_name, \
     prompt_template, enter_state, is_entry, pos_x, pos_y";
 
 const WORKFLOW_EDGE_COLUMNS: &str =
     "id, workflow_id, from_step, to_step, on_outcome, set_state, label, max_traversals";
 
-const WORKFLOW_RUN_COLUMNS: &str = "id, workflow_id, issue_id, status, current_step, loop_count, \
+const WORKFLOW_RUN_COLUMNS: &str = "id, workflow_id, issue_id, parent_workflow_run_id, status, current_step, loop_count, \
     total_input_tokens, total_output_tokens, total_cache_read_tokens, total_cost_usd, \
     started_by, started_at, finished_at";
+
+const MAX_SUB_WORKFLOW_DEPTH: usize = 5;
 
 fn default_true() -> bool {
     true
@@ -1414,6 +1416,8 @@ pub struct WorkflowStep {
     pub step_kind: StepKind,
     #[serde(default)]
     pub check_kind: Option<BuiltinCheck>,
+    #[serde(default)]
+    pub sub_workflow_id: Option<String>,
     pub agent_name: String,
     pub prompt_template: String,
     pub enter_state: Option<IssueState>,
@@ -1447,6 +1451,7 @@ pub struct WorkflowRun {
     pub id: String,
     pub workflow_id: String,
     pub issue_id: String,
+    pub parent_workflow_run_id: Option<String>,
     pub status: WorkflowRunStatus,
     pub current_step: Option<String>,
     pub loop_count: i64,
@@ -1473,6 +1478,8 @@ pub struct WorkflowStepInput {
     pub step_kind: StepKind,
     #[serde(default)]
     pub check_kind: Option<BuiltinCheck>,
+    #[serde(default)]
+    pub sub_workflow_id: Option<String>,
     #[serde(default)]
     pub agent_name: String,
     #[serde(default)]
@@ -1522,7 +1529,7 @@ pub fn create_workflow(
     actor: &str,
     now: i64,
 ) -> Result<WorkflowDetail, WorkError> {
-    let entry_index = validate_workflow_input(store, input)?;
+    let entry_index = validate_workflow_input(store, input, None)?;
     let id = new_id("WFL");
     store.db().with_transaction(|tx| {
         tx.execute(
@@ -1589,7 +1596,7 @@ pub fn replace_workflow(
     now: i64,
 ) -> Result<WorkflowDetail, WorkError> {
     get_workflow(store, id)?;
-    let entry_index = validate_workflow_input(store, input)?;
+    let entry_index = validate_workflow_input(store, input, Some(id))?;
     store.db().with_transaction(|tx| {
         tx.execute(
             "UPDATE workflows SET
@@ -1640,6 +1647,17 @@ pub fn start_workflow(
     actor: &str,
     now: i64,
 ) -> Result<(WorkflowRun, Run), WorkError> {
+    start_workflow_with_parent(store, workflow_id, issue_id, None, actor, now)
+}
+
+fn start_workflow_with_parent(
+    store: &Store,
+    workflow_id: &str,
+    issue_id: &str,
+    parent_workflow_run_id: Option<&str>,
+    actor: &str,
+    now: i64,
+) -> Result<(WorkflowRun, Run), WorkError> {
     let detail = get_workflow(store, workflow_id)?;
     let mut issue = store.issue(issue_id)?;
     let entry = detail
@@ -1654,17 +1672,26 @@ pub fn start_workflow(
             entry.step_key
         )));
     }
+    if let Some(parent_id) = parent_workflow_run_id {
+        let parent_depth = workflow_run_depth(store, parent_id)?;
+        if parent_depth + 1 > MAX_SUB_WORKFLOW_DEPTH {
+            return Err(WorkError::Conflict(format!(
+                "cannot start sub-workflow {workflow_id}: nesting depth would exceed {MAX_SUB_WORKFLOW_DEPTH}"
+            )));
+        }
+    }
 
     let wf_run_id = new_id("WFR");
     store.db().execute(
         "INSERT INTO workflow_runs (
-             id, workflow_id, issue_id, status, current_step, loop_count,
+             id, workflow_id, issue_id, parent_workflow_run_id, status, current_step, loop_count,
              started_by, started_at
-         ) VALUES (?1, ?2, ?3, 'running', ?4, 0, ?5, ?6)",
+         ) VALUES (?1, ?2, ?3, ?4, 'running', ?5, 0, ?6, ?7)",
         &[
             wf_run_id.as_str().into(),
             workflow_id.into(),
             issue_id.into(),
+            parent_workflow_run_id.into(),
             entry.step_key.as_str().into(),
             actor.into(),
             now.into(),
@@ -1694,6 +1721,7 @@ pub fn start_workflow(
             &serde_json::json!({
                 "workflow_id": workflow_id,
                 "workflow_run_id": wf_run_id,
+                "parent_workflow_run_id": parent_workflow_run_id,
                 "step_key": entry.step_key,
             }),
             now,
@@ -1701,6 +1729,25 @@ pub fn start_workflow(
         let (wf_run, next_run, check_run) =
             execute_check_step(store, &wf_run_id, entry, None, 0, now)?;
         return Ok((wf_run, next_run.unwrap_or(check_run)));
+    }
+
+    if entry.step_kind == StepKind::SubWorkflow {
+        store.record_event(
+            issue.project.as_deref(),
+            Some(issue_id),
+            actor,
+            "workflow_started",
+            &serde_json::json!({
+                "workflow_id": workflow_id,
+                "workflow_run_id": wf_run_id,
+                "parent_workflow_run_id": parent_workflow_run_id,
+                "step_key": entry.step_key,
+            }),
+            now,
+        )?;
+        let (wf_run, next_run, child_run) =
+            execute_sub_workflow_step(store, &wf_run_id, entry, None, 0, actor, now)?;
+        return Ok((wf_run, next_run.unwrap_or(child_run)));
     }
 
     let project = issue_project(store, &issue);
@@ -1841,6 +1888,24 @@ pub fn resume_workflow_run(
         return Ok((updated_wf_run, next_run.unwrap_or(check_run)));
     }
 
+    if step.step_kind == StepKind::SubWorkflow {
+        store.record_event(
+            issue.project.as_deref(),
+            Some(&issue.id),
+            actor,
+            "workflow_resumed",
+            &serde_json::json!({
+                "workflow_id": wf_run.workflow_id,
+                "workflow_run_id": id,
+                "step_key": step.step_key,
+            }),
+            now,
+        )?;
+        let (updated_wf_run, next_run, child_run) =
+            execute_sub_workflow_step(store, id, step, None, wf_run.loop_count, actor, now)?;
+        return Ok((updated_wf_run, next_run.unwrap_or(child_run)));
+    }
+
     let attempt = max_attempt_for_step(store, id, &step.step_key)? + 1;
     let project = issue_project(store, &issue);
     let prompt = render_prompt(&step.prompt_template, &issue, None, project.as_ref());
@@ -1931,7 +1996,15 @@ pub fn cancel_workflow_run(
         }),
         now,
     )?;
-    get_workflow_run_row(store, id)
+    let canceled_run = get_workflow_run_row(store, id)?;
+    propagate_to_parent_workflow(
+        store,
+        &canceled_run,
+        WorkflowRunStatus::Canceled,
+        actor,
+        now,
+    )?;
+    Ok(canceled_run)
 }
 
 /// Signals a `waiting` Workflow run with an external outcome and optional comment,
@@ -2126,7 +2199,9 @@ fn route_workflow_edge(
             }),
             now,
         )?;
-        return Ok((get_workflow_run_row(store, wf_run_id)?, None));
+        let finished_wf_run = get_workflow_run_row(store, wf_run_id)?;
+        propagate_to_parent_workflow(store, &finished_wf_run, terminal_status, "workflow", now)?;
+        return Ok((finished_wf_run, None));
     };
 
     let mut issue = store.issue(&wf_run.issue_id)?;
@@ -2211,7 +2286,9 @@ fn route_workflow_edge(
             }),
             now,
         )?;
-        return Ok((get_workflow_run_row(store, wf_run_id)?, None));
+        let finished_wf_run = get_workflow_run_row(store, wf_run_id)?;
+        propagate_to_parent_workflow(store, &finished_wf_run, completed_status, "workflow", now)?;
+        return Ok((finished_wf_run, None));
     };
 
     let next_step = detail
@@ -2323,6 +2400,21 @@ fn route_workflow_edge(
             next_step,
             Some(&edge.id),
             new_loop_count,
+            now,
+        )?;
+        return Ok((final_wf_run, next_run));
+    }
+
+    // Sub-workflow steps park the parent at Waiting, launch the child workflow on the same Issue,
+    // and propagate completion (or failure) back automatically when the child finishes.
+    if next_step.step_kind == StepKind::SubWorkflow {
+        let (final_wf_run, next_run, _child_run) = execute_sub_workflow_step(
+            store,
+            wf_run_id,
+            next_step,
+            Some(&edge.id),
+            new_loop_count,
+            feedback_author,
             now,
         )?;
         return Ok((final_wf_run, next_run));
@@ -2480,7 +2572,11 @@ fn matches_label_filter(schedule: &Schedule, labels: &[String]) -> bool {
     }
 }
 
-fn validate_workflow_input(store: &Store, input: &WorkflowInput) -> Result<usize, WorkError> {
+fn validate_workflow_input(
+    store: &Store,
+    input: &WorkflowInput,
+    self_workflow_id: Option<&str>,
+) -> Result<usize, WorkError> {
     if input.name.trim().is_empty() {
         return Err(WorkError::Invalid(
             "workflow name must not be empty".to_string(),
@@ -2539,6 +2635,26 @@ fn validate_workflow_input(store: &Store, input: &WorkflowInput) -> Result<usize
                 step.step_key
             )));
         }
+        if step.step_kind == StepKind::SubWorkflow {
+            let target_id = step
+                .sub_workflow_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    WorkError::Invalid(format!(
+                        "workflow step “{}” sub_workflow_id is required for sub_workflow steps",
+                        step.step_key
+                    ))
+                })?;
+            if self_workflow_id == Some(target_id) {
+                return Err(WorkError::Invalid(format!(
+                    "workflow step “{}” cannot invoke itself as a sub-workflow",
+                    step.step_key
+                )));
+            }
+            get_workflow(store, target_id)?;
+        }
         if step.is_entry {
             entry_indices.push(idx);
         }
@@ -2586,11 +2702,19 @@ fn insert_workflow_graph(
 ) -> Result<(), WorkError> {
     for (idx, step) in input.steps.iter().enumerate() {
         let step_id = new_id("WFS");
+        let sub_wf_id = if step.step_kind == StepKind::SubWorkflow {
+            step.sub_workflow_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        } else {
+            None
+        };
         tx.execute(
             "INSERT INTO workflow_steps (
-                 id, workflow_id, step_key, name, step_kind, check_kind, agent_name, prompt_template,
-                 enter_state, is_entry, pos_x, pos_y
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                 id, workflow_id, step_key, name, step_kind, check_kind, sub_workflow_id, agent_name,
+                 prompt_template, enter_state, is_entry, pos_x, pos_y
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             &[
                 step_id.as_str().into(),
                 workflow_id.into(),
@@ -2598,6 +2722,7 @@ fn insert_workflow_graph(
                 step.name.as_str().into(),
                 step.step_kind.into(),
                 step.check_kind.into(),
+                sub_wf_id.into(),
                 step.agent_name.as_str().into(),
                 step.prompt_template.as_str().into(),
                 step.enter_state.into(),
@@ -2944,6 +3069,199 @@ fn execute_check_step(
     Ok((final_wf_run, next_run, check_run))
 }
 
+fn workflow_run_depth(store: &Store, wf_run_id: &str) -> Result<usize, WorkError> {
+    let mut depth = 0usize;
+    let mut current = Some(wf_run_id.to_string());
+    let mut seen = HashSet::new();
+    while let Some(id) = current {
+        if !seen.insert(id.clone()) {
+            return Err(WorkError::Conflict(format!(
+                "sub-workflow cycle detected at workflow run {id}"
+            )));
+        }
+        let parent: Option<String> = store
+            .db()
+            .query_opt(
+                "SELECT parent_workflow_run_id FROM workflow_runs WHERE id = ?1",
+                &[id.as_str().into()],
+                |row| row.get_opt_string(0),
+            )?
+            .flatten();
+        if parent.is_some() {
+            depth += 1;
+            if depth > MAX_SUB_WORKFLOW_DEPTH {
+                return Err(WorkError::Conflict(format!(
+                    "sub-workflow nesting depth exceeds maximum of {MAX_SUB_WORKFLOW_DEPTH}"
+                )));
+            }
+        }
+        current = parent;
+    }
+    Ok(depth)
+}
+
+fn execute_sub_workflow_step(
+    store: &Store,
+    wf_run_id: &str,
+    step: &WorkflowStep,
+    via_edge_id: Option<&str>,
+    new_loop_count: i64,
+    actor: &str,
+    now: i64,
+) -> Result<(WorkflowRun, Option<Run>, Run), WorkError> {
+    let wf_run = get_workflow_run_row(store, wf_run_id)?;
+    let issue = store.issue(&wf_run.issue_id)?;
+    let sub_wf_id = step
+        .sub_workflow_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            WorkError::Invalid(format!(
+                "workflow step “{}” is a sub_workflow step without sub_workflow_id",
+                step.step_key
+            ))
+        })?;
+
+    // Check target existence and nesting depth before parking the parent run at Waiting.
+    get_workflow(store, sub_wf_id)?;
+    let parent_depth = workflow_run_depth(store, wf_run_id)?;
+    if parent_depth + 1 > MAX_SUB_WORKFLOW_DEPTH {
+        return Err(WorkError::Conflict(format!(
+            "cannot start sub-workflow {sub_wf_id}: nesting depth would exceed {MAX_SUB_WORKFLOW_DEPTH}"
+        )));
+    }
+
+    let waiting_status = wf_run.status.transition(WorkflowRunStatus::Waiting)?;
+    store.db().execute(
+        "UPDATE workflow_runs SET status = ?2, current_step = ?3, loop_count = ?4, finished_at = NULL WHERE id = ?1",
+        &[
+            wf_run_id.into(),
+            waiting_status.into(),
+            step.step_key.as_str().into(),
+            new_loop_count.into(),
+        ],
+    )?;
+    store.record_event(
+        issue.project.as_deref(),
+        Some(&issue.id),
+        "workflow",
+        "workflow_waiting",
+        &serde_json::json!({
+            "workflow_id": wf_run.workflow_id,
+            "workflow_run_id": wf_run_id,
+            "step_key": step.step_key,
+            "via_edge_id": via_edge_id,
+            "sub_workflow_id": sub_wf_id,
+        }),
+        now,
+    )?;
+
+    let (child_wf_run, child_run) =
+        start_workflow_with_parent(store, sub_wf_id, &issue.id, Some(wf_run_id), actor, now)?;
+
+    store.record_event(
+        issue.project.as_deref(),
+        Some(&issue.id),
+        actor,
+        "sub_workflow_started",
+        &serde_json::json!({
+            "parent_workflow_run_id": wf_run_id,
+            "child_workflow_run_id": child_wf_run.id,
+            "child_workflow_id": sub_wf_id,
+            "step_key": step.step_key,
+        }),
+        now,
+    )?;
+
+    let parent_after = get_workflow_run_row(store, wf_run_id)?;
+    let next_parent_run = if parent_after.status == WorkflowRunStatus::Running {
+        store.db().query_opt(
+            &format!(
+                "SELECT {RUN_COLUMNS} FROM runs
+                 WHERE workflow_run_id = ?1 AND status = 'queued'
+                 ORDER BY step_order DESC, created_at DESC, id DESC
+                 LIMIT 1"
+            ),
+            &[wf_run_id.into()],
+            run_from_row,
+        )?
+    } else {
+        None
+    };
+
+    Ok((parent_after, next_parent_run, child_run))
+}
+
+fn propagate_to_parent_workflow(
+    store: &Store,
+    child_wf_run: &WorkflowRun,
+    terminal_status: WorkflowRunStatus,
+    actor: &str,
+    now: i64,
+) -> Result<(), WorkError> {
+    let Some(ref parent_id) = child_wf_run.parent_workflow_run_id else {
+        return Ok(());
+    };
+    let status_word = match terminal_status {
+        WorkflowRunStatus::Completed => "completed",
+        WorkflowRunStatus::Failed => "failed",
+        WorkflowRunStatus::Canceled => "canceled",
+        _ => return Ok(()),
+    };
+    let parent_exists = store.db().query_opt(
+        "SELECT id FROM workflow_runs WHERE id = ?1",
+        &[parent_id.as_str().into()],
+        |row| row.get_string(0),
+    )?;
+    if parent_exists.is_none() {
+        return Ok(());
+    }
+
+    // Roll up child usage/cost onto the parent workflow run regardless of whether it is still waiting.
+    store.db().execute(
+        "UPDATE workflow_runs
+         SET total_input_tokens = total_input_tokens + ?2,
+             total_output_tokens = total_output_tokens + ?3,
+             total_cache_read_tokens = total_cache_read_tokens + ?4,
+             total_cost_usd = total_cost_usd + ?5
+         WHERE id = ?1",
+        &[
+            parent_id.as_str().into(),
+            child_wf_run.total_input_tokens.into(),
+            child_wf_run.total_output_tokens.into(),
+            child_wf_run.total_cache_read_tokens.into(),
+            child_wf_run.total_cost_usd.into(),
+        ],
+    )?;
+
+    let parent_after = get_workflow_run_row(store, parent_id)?;
+    if parent_after.status != WorkflowRunStatus::Waiting {
+        return Ok(());
+    }
+
+    let child_wf_name = store
+        .db()
+        .query_opt(
+            "SELECT name FROM workflows WHERE id = ?1",
+            &[child_wf_run.workflow_id.as_str().into()],
+            |row| row.get_string(0),
+        )?
+        .unwrap_or_else(|| child_wf_run.workflow_id.clone());
+
+    let outcome = if terminal_status == WorkflowRunStatus::Completed {
+        RunOutcome::Done
+    } else {
+        RunOutcome::Failed
+    };
+    let summary = format!(
+        "Sub-workflow {child_wf_name} ({}) {status_word}.",
+        child_wf_run.id
+    );
+    let _ = signal_workflow_run(store, parent_id, outcome, Some(&summary), actor, now)?;
+    Ok(())
+}
+
 fn workflow_step_from_row(row: &DbRow) -> Result<WorkflowStep, DbError> {
     Ok(WorkflowStep {
         id: row.get_string(0)?,
@@ -2952,12 +3270,13 @@ fn workflow_step_from_row(row: &DbRow) -> Result<WorkflowStep, DbError> {
         name: row.get_string(3)?,
         step_kind: parse_col(StepKind::parse(&row.get_string(4)?))?,
         check_kind: parse_opt_col(row.get_opt_string(5)?, BuiltinCheck::parse)?,
-        agent_name: row.get_string(6)?,
-        prompt_template: row.get_string(7)?,
-        enter_state: parse_opt_col(row.get_opt_string(8)?, IssueState::parse)?,
-        is_entry: row.get_bool(9)?,
-        pos_x: row.get_f64(10)?,
-        pos_y: row.get_f64(11)?,
+        sub_workflow_id: row.get_opt_string(6)?,
+        agent_name: row.get_string(7)?,
+        prompt_template: row.get_string(8)?,
+        enter_state: parse_opt_col(row.get_opt_string(9)?, IssueState::parse)?,
+        is_entry: row.get_bool(10)?,
+        pos_x: row.get_f64(11)?,
+        pos_y: row.get_f64(12)?,
     })
 }
 
@@ -2979,16 +3298,17 @@ fn workflow_run_from_row(row: &DbRow) -> Result<WorkflowRun, DbError> {
         id: row.get_string(0)?,
         workflow_id: row.get_string(1)?,
         issue_id: row.get_string(2)?,
-        status: parse_col(WorkflowRunStatus::parse(&row.get_string(3)?))?,
-        current_step: row.get_opt_string(4)?,
-        loop_count: row.get_i64(5)?,
-        total_input_tokens: row.get_i64(6)?,
-        total_output_tokens: row.get_i64(7)?,
-        total_cache_read_tokens: row.get_i64(8)?,
-        total_cost_usd: row.get_f64(9)?,
-        started_by: row.get_string(10)?,
-        started_at: row.get_i64(11)?,
-        finished_at: row.get_opt_i64(12)?,
+        parent_workflow_run_id: row.get_opt_string(3)?,
+        status: parse_col(WorkflowRunStatus::parse(&row.get_string(4)?))?,
+        current_step: row.get_opt_string(5)?,
+        loop_count: row.get_i64(6)?,
+        total_input_tokens: row.get_i64(7)?,
+        total_output_tokens: row.get_i64(8)?,
+        total_cache_read_tokens: row.get_i64(9)?,
+        total_cost_usd: row.get_f64(10)?,
+        started_by: row.get_string(11)?,
+        started_at: row.get_i64(12)?,
+        finished_at: row.get_opt_i64(13)?,
     })
 }
 
@@ -3021,6 +3341,7 @@ mod tests {
                     name: "Implement".to_string(),
                     step_kind: StepKind::Agent,
                     check_kind: None,
+                    sub_workflow_id: None,
                     agent_name: "builder".to_string(),
                     prompt_template: "Implement {{issue.id}}: {{issue.title}} ({{issue.state}})"
                         .to_string(),
@@ -3034,6 +3355,7 @@ mod tests {
                     name: "Review".to_string(),
                     step_kind: StepKind::Agent,
                     check_kind: None,
+                    sub_workflow_id: None,
                     agent_name: "reviewer".to_string(),
                     prompt_template: "Review {{issue.id}}: {{issue.title}}".to_string(),
                     enter_state: Some(IssueState::InReview),
@@ -3722,6 +4044,7 @@ mod tests {
                 name: "Only".to_string(),
                 step_kind: StepKind::Agent,
                 check_kind: None,
+                sub_workflow_id: None,
                 agent_name: "builder".to_string(),
                 prompt_template: String::new(),
                 enter_state: None,
@@ -4355,6 +4678,7 @@ mod tests {
                         name: "Implement".to_string(),
                         step_kind: StepKind::Agent,
                         check_kind: None,
+                        sub_workflow_id: None,
                         agent_name: "builder".to_string(),
                         prompt_template: "Open a PR".to_string(),
                         enter_state: Some(IssueState::InProgress),
@@ -4367,6 +4691,7 @@ mod tests {
                         name: "Wait for PR".to_string(),
                         step_kind: StepKind::Wait,
                         check_kind: None,
+                        sub_workflow_id: None,
                         agent_name: String::new(),
                         prompt_template: String::new(),
                         enter_state: Some(IssueState::InReview),
@@ -4452,6 +4777,7 @@ mod tests {
                         name: "Implement".to_string(),
                         step_kind: StepKind::Agent,
                         check_kind: None,
+                        sub_workflow_id: None,
                         agent_name: "builder".to_string(),
                         prompt_template: "Implement {{issue.id}}".to_string(),
                         enter_state: Some(IssueState::InProgress),
@@ -4464,6 +4790,7 @@ mod tests {
                         name: "Wait for PR".to_string(),
                         step_kind: StepKind::Wait,
                         check_kind: None,
+                        sub_workflow_id: None,
                         agent_name: String::new(),
                         prompt_template: String::new(),
                         enter_state: Some(IssueState::InReview),
@@ -4636,6 +4963,7 @@ mod tests {
                     name: "Has PR".to_string(),
                     step_kind: StepKind::Check,
                     check_kind: None,
+                    sub_workflow_id: None,
                     agent_name: String::new(),
                     prompt_template: String::new(),
                     enter_state: None,
@@ -4666,6 +4994,7 @@ mod tests {
                         name: "Implement".to_string(),
                         step_kind: StepKind::Agent,
                         check_kind: None,
+                        sub_workflow_id: None,
                         agent_name: "builder".to_string(),
                         prompt_template: "Implement {{issue.id}}".to_string(),
                         enter_state: Some(IssueState::InProgress),
@@ -4678,6 +5007,7 @@ mod tests {
                         name: "Has PR".to_string(),
                         step_kind: StepKind::Check,
                         check_kind: Some(BuiltinCheck::HasPr),
+                        sub_workflow_id: None,
                         agent_name: String::new(),
                         prompt_template: String::new(),
                         enter_state: Some(IssueState::InReview),
@@ -4690,6 +5020,7 @@ mod tests {
                         name: "Criteria complete".to_string(),
                         step_kind: StepKind::Check,
                         check_kind: Some(BuiltinCheck::CriteriaComplete),
+                        sub_workflow_id: None,
                         agent_name: String::new(),
                         prompt_template: String::new(),
                         enter_state: None,
@@ -4864,5 +5195,314 @@ mod tests {
             None,
         );
         assert_eq!(standalone, "repo= base= name=");
+    }
+
+    #[test]
+    fn sub_workflow_parks_parent_rolls_up_usage_and_advances_parent_on_completion() {
+        let store = Store::in_memory().unwrap();
+        let issue = store
+            .create_issue("Feature with CI sub-workflow", "Build it", 1_000)
+            .unwrap();
+
+        // Missing sub_workflow_id is rejected.
+        let missing_target = create_workflow(
+            &store,
+            &WorkflowInput {
+                name: "Bad Sub".to_string(),
+                description: String::new(),
+                enabled: true,
+                project_id: None,
+                trigger_state: None,
+                max_loops: 2,
+                budget_usd: None,
+                steps: vec![WorkflowStepInput {
+                    step_key: "sub".to_string(),
+                    name: "Sub".to_string(),
+                    step_kind: StepKind::SubWorkflow,
+                    check_kind: None,
+                    sub_workflow_id: None,
+                    agent_name: String::new(),
+                    prompt_template: String::new(),
+                    enter_state: None,
+                    is_entry: true,
+                    pos_x: 0.0,
+                    pos_y: 0.0,
+                }],
+                edges: vec![],
+            },
+            "sam",
+            1_000,
+        );
+        assert!(matches!(missing_target, Err(WorkError::Invalid(_))));
+
+        // Child workflow: check(has_pr) --changes_requested--> fix-ci -> check(has_pr) --done--> Finish.
+        let child_wf = create_workflow(
+            &store,
+            &WorkflowInput {
+                name: "CI Resolution".to_string(),
+                description: "Ensure PR exists and CI is green.".to_string(),
+                enabled: true,
+                project_id: None,
+                trigger_state: None,
+                max_loops: 3,
+                budget_usd: None,
+                steps: vec![
+                    WorkflowStepInput {
+                        step_key: "check-pr".to_string(),
+                        name: "Check PR".to_string(),
+                        step_kind: StepKind::Check,
+                        check_kind: Some(BuiltinCheck::HasPr),
+                        sub_workflow_id: None,
+                        agent_name: String::new(),
+                        prompt_template: String::new(),
+                        enter_state: None,
+                        is_entry: true,
+                        pos_x: 0.0,
+                        pos_y: 0.0,
+                    },
+                    WorkflowStepInput {
+                        step_key: "fix-ci".to_string(),
+                        name: "Fix CI".to_string(),
+                        step_kind: StepKind::Agent,
+                        check_kind: None,
+                        sub_workflow_id: None,
+                        agent_name: "ci-fixer".to_string(),
+                        prompt_template: "Fix CI for {{issue.id}}".to_string(),
+                        enter_state: None,
+                        is_entry: false,
+                        pos_x: 200.0,
+                        pos_y: 0.0,
+                    },
+                ],
+                edges: vec![
+                    WorkflowEdgeInput {
+                        from_step: "check-pr".to_string(),
+                        to_step: Some("fix-ci".to_string()),
+                        on_outcome: RunOutcome::ChangesRequested,
+                        set_state: None,
+                        label: "missing pr".to_string(),
+                        max_traversals: None,
+                    },
+                    WorkflowEdgeInput {
+                        from_step: "fix-ci".to_string(),
+                        to_step: Some("check-pr".to_string()),
+                        on_outcome: RunOutcome::Done,
+                        set_state: None,
+                        label: "recheck".to_string(),
+                        max_traversals: None,
+                    },
+                    WorkflowEdgeInput {
+                        from_step: "check-pr".to_string(),
+                        to_step: None,
+                        on_outcome: RunOutcome::Done,
+                        set_state: None,
+                        label: "ok".to_string(),
+                        max_traversals: None,
+                    },
+                ],
+            },
+            "sam",
+            1_000,
+        )
+        .unwrap();
+
+        // Direct self-recursion is rejected on replace_workflow.
+        let self_ref = replace_workflow(
+            &store,
+            &child_wf.workflow.id,
+            &WorkflowInput {
+                name: "CI Resolution".to_string(),
+                description: String::new(),
+                enabled: true,
+                project_id: None,
+                trigger_state: None,
+                max_loops: 3,
+                budget_usd: None,
+                steps: vec![WorkflowStepInput {
+                    step_key: "loop".to_string(),
+                    name: "Self".to_string(),
+                    step_kind: StepKind::SubWorkflow,
+                    check_kind: None,
+                    sub_workflow_id: Some(child_wf.workflow.id.clone()),
+                    agent_name: String::new(),
+                    prompt_template: String::new(),
+                    enter_state: None,
+                    is_entry: true,
+                    pos_x: 0.0,
+                    pos_y: 0.0,
+                }],
+                edges: vec![],
+            },
+            1_005,
+        );
+        assert!(matches!(self_ref, Err(WorkError::Invalid(_))));
+
+        // Parent workflow: implement -> ci-pipeline (sub_workflow) -> Finish (set_state: done).
+        let parent_wf = create_workflow(
+            &store,
+            &WorkflowInput {
+                name: "Feature Pipeline".to_string(),
+                description: "Implement then run CI Resolution sub-workflow.".to_string(),
+                enabled: true,
+                project_id: None,
+                trigger_state: None,
+                max_loops: 3,
+                budget_usd: None,
+                steps: vec![
+                    WorkflowStepInput {
+                        step_key: "implement".to_string(),
+                        name: "Implement".to_string(),
+                        step_kind: StepKind::Agent,
+                        check_kind: None,
+                        sub_workflow_id: None,
+                        agent_name: "builder".to_string(),
+                        prompt_template: "Implement {{issue.id}}".to_string(),
+                        enter_state: Some(IssueState::InProgress),
+                        is_entry: true,
+                        pos_x: 0.0,
+                        pos_y: 0.0,
+                    },
+                    WorkflowStepInput {
+                        step_key: "ci-pipeline".to_string(),
+                        name: "CI Pipeline".to_string(),
+                        step_kind: StepKind::SubWorkflow,
+                        check_kind: None,
+                        sub_workflow_id: Some(child_wf.workflow.id.clone()),
+                        agent_name: String::new(),
+                        prompt_template: String::new(),
+                        enter_state: Some(IssueState::InReview),
+                        is_entry: false,
+                        pos_x: 240.0,
+                        pos_y: 0.0,
+                    },
+                ],
+                edges: vec![
+                    WorkflowEdgeInput {
+                        from_step: "implement".to_string(),
+                        to_step: Some("ci-pipeline".to_string()),
+                        on_outcome: RunOutcome::Done,
+                        set_state: None,
+                        label: "run ci".to_string(),
+                        max_traversals: None,
+                    },
+                    WorkflowEdgeInput {
+                        from_step: "ci-pipeline".to_string(),
+                        to_step: None,
+                        on_outcome: RunOutcome::Done,
+                        set_state: Some(IssueState::Done),
+                        label: "ship".to_string(),
+                        max_traversals: None,
+                    },
+                ],
+            },
+            "sam",
+            1_010,
+        )
+        .unwrap();
+
+        let (parent_run, _) =
+            start_workflow(&store, &parent_wf.workflow.id, &issue.id, "sam", 1_020).unwrap();
+
+        // Finish implement step with token usage & cost.
+        let impl_run = claim_next_run(&store, "builder", LEASE, 1_030)
+            .unwrap()
+            .unwrap();
+        let impl_fin = finish_run(
+            &store,
+            &impl_run.id,
+            "builder",
+            &FinishRunInput {
+                outcome: RunOutcome::Done,
+                comment: Some("Implemented feature".to_string()),
+                error: None,
+                usage: Usage {
+                    model: Some("test-model".to_string()),
+                    input_tokens: 1_000,
+                    output_tokens: 200,
+                    cache_read_tokens: 50,
+                    cost_usd: Some(0.10),
+                },
+            },
+            1_040,
+        )
+        .unwrap();
+
+        // Parent parks at waiting on ci-pipeline.
+        let parked_parent = impl_fin.workflow_run.unwrap();
+        assert_eq!(parked_parent.id, parent_run.id);
+        assert_eq!(parked_parent.status, WorkflowRunStatus::Waiting);
+        assert_eq!(parked_parent.current_step.as_deref(), Some("ci-pipeline"));
+        assert_eq!(store.issue(&issue.id).unwrap().state, IssueState::InReview);
+
+        // Child workflow run was spawned with parent_workflow_run_id pointing to parent_run.
+        let child_runs =
+            list_workflow_runs(&store, Some(&child_wf.workflow.id), Some(&issue.id)).unwrap();
+        assert_eq!(child_runs.len(), 1);
+        let child_run = &child_runs[0];
+        assert_eq!(
+            child_run.parent_workflow_run_id.as_deref(),
+            Some(parent_run.id.as_str())
+        );
+        assert_eq!(child_run.status, WorkflowRunStatus::Running);
+        assert_eq!(child_run.current_step.as_deref(), Some("fix-ci"));
+
+        // fix-ci attaches a PR, reports token usage & cost, and finishes -> check-pr passes -> child completes
+        // -> parent rolls up usage & cost, auto-advances to completed, and sets Issue state to done.
+        store
+            .attach_url(
+                &issue.id,
+                "https://github.com/phin-tech/infinite-monkeys/pull/123",
+                "PR #123",
+                "ci-fixer",
+                1_050,
+            )
+            .unwrap();
+        let fix_run = claim_next_run(&store, "ci-fixer", LEASE, 1_060)
+            .unwrap()
+            .unwrap();
+        let fix_fin = finish_run(
+            &store,
+            &fix_run.id,
+            "ci-fixer",
+            &FinishRunInput {
+                outcome: RunOutcome::Done,
+                comment: Some("Attached PR #123 and fixed CI".to_string()),
+                error: None,
+                usage: Usage {
+                    model: Some("test-model".to_string()),
+                    input_tokens: 500,
+                    output_tokens: 300,
+                    cache_read_tokens: 25,
+                    cost_usd: Some(0.25),
+                },
+            },
+            1_070,
+        )
+        .unwrap();
+
+        let completed_child = fix_fin.workflow_run.unwrap();
+        assert_eq!(completed_child.id, child_run.id);
+        assert_eq!(completed_child.status, WorkflowRunStatus::Completed);
+        assert_eq!(completed_child.total_input_tokens, 500);
+        assert_eq!(completed_child.total_output_tokens, 300);
+        assert_eq!(completed_child.total_cache_read_tokens, 25);
+        assert_close(completed_child.total_cost_usd, 0.25);
+
+        let completed_parent = get_workflow_run(&store, &parent_run.id)
+            .unwrap()
+            .workflow_run;
+        assert_eq!(completed_parent.status, WorkflowRunStatus::Completed);
+        assert_eq!(completed_parent.current_step, None);
+        assert_eq!(completed_parent.total_input_tokens, 1_500);
+        assert_eq!(completed_parent.total_output_tokens, 500);
+        assert_eq!(completed_parent.total_cache_read_tokens, 75);
+        assert_close(completed_parent.total_cost_usd, 0.35);
+        assert_eq!(store.issue(&issue.id).unwrap().state, IssueState::Done);
+
+        let comments = store.comments(&issue.id).unwrap();
+        assert!(comments.iter().any(|c| c.body.contains(&format!(
+            "Sub-workflow CI Resolution ({}) completed.",
+            child_run.id
+        ))));
     }
 }

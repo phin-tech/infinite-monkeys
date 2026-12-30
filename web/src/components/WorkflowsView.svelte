@@ -72,6 +72,7 @@
     name: string;
     step_kind: StepKind;
     check_kind: BuiltinCheck | null;
+    sub_workflow_id: string;
     agent_name: string;
     prompt_template: string;
     enter_state: IssueState | "";
@@ -138,6 +139,7 @@
           name: "Implement",
           step_kind: "agent",
           check_kind: null,
+          sub_workflow_id: "",
           agent_name: "builder",
           prompt_template:
             "Implement issue {{issue.id}}: {{issue.title}}\n\n{{issue.body}}",
@@ -151,6 +153,7 @@
           name: "Review",
           step_kind: "agent",
           check_kind: null,
+          sub_workflow_id: "",
           agent_name: "reviewer",
           prompt_template:
             "Review issue {{issue.id}}: {{issue.title}}. Report approved or changes_requested.",
@@ -209,6 +212,7 @@
         name: s.name,
         step_kind: s.step_kind,
         check_kind: s.check_kind ?? null,
+        sub_workflow_id: s.sub_workflow_id ?? "",
         agent_name: s.agent_name,
         prompt_template: s.prompt_template,
         enter_state: s.enter_state ?? "",
@@ -254,6 +258,7 @@
         name: s.name,
         step_kind: s.step_kind,
         check_kind: s.step_kind === "check" ? (s.check_kind ?? "has_pr") : null,
+        sub_workflow_id: s.step_kind === "sub_workflow" ? s.sub_workflow_id : "",
         agent_name: s.agent_name,
         prompt_template: s.prompt_template,
         enter_state: s.enter_state,
@@ -718,6 +723,14 @@
     return findWorkflowDetail(id)?.workflow.max_loops ?? 3;
   }
 
+  function shortRunId(id: string): string {
+    return id.length > 10 ? id.slice(0, 10) : id;
+  }
+
+  const subWorkflowChoices = $derived(
+    workflows.filter((w) => w.workflow.id !== draft.id),
+  );
+
   function edgeLabelForId(edgeId: string | null): string {
     if (!edgeId) return "";
     const found =
@@ -949,7 +962,11 @@
       }
       keys.add(k);
       if (s.step_kind === "agent" && !s.agent_name.trim()) {
-        error = `Agent step "${k}" requires an agent name (or switch it to Built-in Check / Wait Gate).`;
+        error = `Agent step "${k}" requires an agent name (or switch it to Built-in Check / Wait Gate / Sub-Workflow).`;
+        return;
+      }
+      if (s.step_kind === "sub_workflow" && !s.sub_workflow_id) {
+        error = `Sub-workflow step "${k}" requires a target workflow.`;
         return;
       }
     }
@@ -976,6 +993,8 @@
         step_kind: s.step_kind,
         check_kind:
           s.step_kind === "check" ? (s.check_kind ?? "has_pr") : null,
+        sub_workflow_id:
+          s.step_kind === "sub_workflow" ? (s.sub_workflow_id || null) : null,
         agent_name: s.agent_name.trim(),
         prompt_template: s.prompt_template,
         enter_state: s.enter_state || null,
@@ -1145,6 +1164,7 @@
       name: `Step ${n}`,
       step_kind: "agent",
       check_kind: null,
+      sub_workflow_id: "",
       agent_name: "builder",
       prompt_template: "Process {{issue.id}}: {{issue.title}}",
       enter_state: "",
@@ -1169,6 +1189,7 @@
       name: "Check PR",
       step_kind: "check",
       check_kind: "has_pr",
+      sub_workflow_id: "",
       agent_name: "",
       prompt_template: "",
       enter_state: "",
@@ -1204,6 +1225,9 @@
     step.step_kind = kind;
     if (kind === "check" && !step.check_kind) {
       step.check_kind = "has_pr";
+    }
+    if (kind === "sub_workflow" && !step.sub_workflow_id) {
+      step.sub_workflow_id = subWorkflowChoices[0]?.workflow.id ?? "";
     }
   }
 
@@ -1282,6 +1306,11 @@
         label: "Switch to Wait / Gate ($0)",
         disabled: step.step_kind === "wait",
         action: () => setStepKind(step.step_key, "wait"),
+      },
+      {
+        label: "Switch to Sub-Workflow",
+        disabled: step.step_kind === "sub_workflow",
+        action: () => setStepKind(step.step_key, "sub_workflow"),
       },
       {
         label: "Set as Entry Step",
@@ -1804,6 +1833,7 @@
                 class:dragging={draggingKey === step.step_key}
                 class:gate-step={step.step_kind === "wait"}
                 class:check-step={step.step_kind === "check"}
+                class:subworkflow-step={step.step_kind === "sub_workflow"}
                 role="group"
                 aria-label={step.name || step.step_key}
                 style="left: {step.pos_x}px; top: {step.pos_y}px;"
@@ -1823,6 +1853,8 @@
                       <span class="pill warn">GATE</span>
                     {:else if step.step_kind === "check"}
                       <span class="pill ok">CHECK · $0</span>
+                    {:else if step.step_kind === "sub_workflow"}
+                      <span class="pill accent">SUB-WF</span>
                     {/if}
                     {#if runState}
                       <span class="pill {runState.badgeClass}">{runState.badge}</span>
@@ -1834,6 +1866,15 @@
                 {#if step.step_kind === "check"}
                   <div class="meta" style="color: var(--ok-text); font-weight: 500;">
                     {checkPresetLabel(step.check_kind)}
+                  </div>
+                  {#if step.enter_state}
+                    <div class="meta mono">→ {step.enter_state}</div>
+                  {/if}
+                {:else if step.step_kind === "sub_workflow"}
+                  <div class="meta" style="color: var(--purple-text); font-weight: 500;">
+                    {step.sub_workflow_id
+                      ? workflowName(step.sub_workflow_id)
+                      : "Select target workflow"}
                   </div>
                   {#if step.enter_state}
                     <div class="meta mono">→ {step.enter_state}</div>
@@ -1899,6 +1940,8 @@
                 (gate)
               {:else if step.step_kind === "check"}
                 (check)
+              {:else if step.step_kind === "sub_workflow"}
+                (sub-wf)
               {/if}
             </button>
           {/each}
@@ -1941,6 +1984,7 @@
                   <option value="agent">Agent step</option>
                   <option value="check">Built-in Check ($0)</option>
                   <option value="wait">Wait / Gate ($0)</option>
+                  <option value="sub_workflow">Sub-Workflow</option>
                 </select>
               </label>
             </div>
@@ -1960,13 +2004,24 @@
                   {/each}
                 </select>
               </label>
+            {:else if selectedStep.step_kind === "sub_workflow"}
+              <label class="field">
+                <span>Target Workflow</span>
+                <select bind:value={selectedStep.sub_workflow_id}>
+                  <option value="">Choose a workflow…</option>
+                  {#each subWorkflowChoices as wf (wf.workflow.id)}
+                    <option value={wf.workflow.id}>{wf.workflow.name}</option>
+                  {/each}
+                </select>
+              </label>
             {/if}
 
             <div class="grid-3">
               <label class="field">
                 <span>
                   {selectedStep.step_kind === "wait" ||
-                  selectedStep.step_kind === "check"
+                  selectedStep.step_kind === "check" ||
+                  selectedStep.step_kind === "sub_workflow"
                     ? "Agent name (optional)"
                     : "Agent name"}
                 </span>
@@ -1978,7 +2033,9 @@
                     ? "Built-in ($0)"
                     : selectedStep.step_kind === "wait"
                       ? "optional (wait gate)"
-                      : "builder"}
+                      : selectedStep.step_kind === "sub_workflow"
+                        ? "optional (sub-workflow)"
+                        : "builder"}
                 />
               </label>
               <label class="field">
@@ -2228,8 +2285,21 @@
                 {/if}
               </div>
 
-              <div class="meta mono">
-                {formatTokens(totalTok)} tok · {formatCost(run.total_cost_usd)}
+              <div class="meta mono row" style="gap: 6px;">
+                <span>{formatTokens(totalTok)} tok · {formatCost(run.total_cost_usd)}</span>
+                {#if run.parent_workflow_run_id}
+                  <button
+                    class="pill accent dag-jump-pill"
+                    title="Jump to parent run {run.parent_workflow_run_id}"
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      run.parent_workflow_run_id &&
+                        void selectWorkflowRun(run.parent_workflow_run_id);
+                    }}
+                  >
+                    ↳ child of {shortRunId(run.parent_workflow_run_id)}
+                  </button>
+                {/if}
               </div>
             </div>
           {/each}

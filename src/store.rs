@@ -175,6 +175,7 @@ const V2_TABLES: &str = "
         name TEXT NOT NULL,
         step_kind TEXT NOT NULL DEFAULT 'agent',
         check_kind TEXT,
+        sub_workflow_id TEXT REFERENCES workflows(id) ON DELETE SET NULL,
         agent_name TEXT NOT NULL,
         prompt_template TEXT NOT NULL DEFAULT '',
         enter_state TEXT,
@@ -197,6 +198,7 @@ const V2_TABLES: &str = "
         id TEXT PRIMARY KEY,
         workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
         issue_id TEXT NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
+        parent_workflow_run_id TEXT REFERENCES workflow_runs(id) ON DELETE SET NULL,
         status TEXT NOT NULL,
         current_step TEXT,
         loop_count INTEGER NOT NULL DEFAULT 0,
@@ -479,6 +481,9 @@ impl Store {
         }
         if version < 9 {
             migrate_v9(&mut connection)?;
+        }
+        if version < 10 {
+            migrate_v10(&mut connection)?;
         }
         Ok(Store {
             db: Db::Sqlite(connection),
@@ -1615,6 +1620,33 @@ fn migrate_v9(connection: &mut Connection) -> Result<(), WorkError> {
     Ok(())
 }
 
+fn migrate_v10(connection: &mut Connection) -> Result<(), WorkError> {
+    let tx = connection.transaction()?;
+    let step_cols: HashSet<String> = {
+        let mut statement = tx.prepare("PRAGMA table_info(workflow_steps)")?;
+        let mapped = statement.query_map([], |row| row.get::<_, String>(1))?;
+        mapped.collect::<Result<HashSet<_>, _>>()?
+    };
+    if !step_cols.contains("sub_workflow_id") {
+        tx.execute_batch(
+            "ALTER TABLE workflow_steps ADD COLUMN sub_workflow_id TEXT REFERENCES workflows(id) ON DELETE SET NULL;",
+        )?;
+    }
+    let wf_run_cols: HashSet<String> = {
+        let mut statement = tx.prepare("PRAGMA table_info(workflow_runs)")?;
+        let mapped = statement.query_map([], |row| row.get::<_, String>(1))?;
+        mapped.collect::<Result<HashSet<_>, _>>()?
+    };
+    if !wf_run_cols.contains("parent_workflow_run_id") {
+        tx.execute_batch(
+            "ALTER TABLE workflow_runs ADD COLUMN parent_workflow_run_id TEXT REFERENCES workflow_runs(id) ON DELETE SET NULL;",
+        )?;
+    }
+    tx.pragma_update(None, "user_version", 10)?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn normalize_repo(raw: Option<&str>) -> Option<String> {
     raw.map(str::trim)
         .filter(|value| !value.is_empty())
@@ -1944,8 +1976,9 @@ mod tests {
         // v3 adds runs.step_order, v4 adds workflow_edges.max_traversals and runs.via_edge_id,
         // v5 adds schedules.{workflow_id, event_kind, mention_filter} and webhooks,
         // v6 adds workflow_steps.step_kind, v7 adds archived_at to projects and issues,
-        // v8 adds workflow_steps.check_kind, and v9 adds repo and default_branch to projects.
-        assert_eq!(v, 9);
+        // v8 adds workflow_steps.check_kind, v9 adds repo and default_branch to projects,
+        // and v10 adds workflow_steps.sub_workflow_id and workflow_runs.parent_workflow_run_id.
+        assert_eq!(v, 10);
         store.health_check().unwrap();
 
         let issue = store.issue("WORK-old1").unwrap();
@@ -2041,6 +2074,19 @@ mod tests {
             .unwrap();
         assert!(step_cols.iter().any(|name| name == "step_kind"));
         assert!(step_cols.iter().any(|name| name == "check_kind"));
+        assert!(step_cols.iter().any(|name| name == "sub_workflow_id"));
+
+        let wf_run_cols = store
+            .db()
+            .query_all("PRAGMA table_info(workflow_runs)", &[], |row| {
+                row.get_string(1)
+            })
+            .unwrap();
+        assert!(
+            wf_run_cols
+                .iter()
+                .any(|name| name == "parent_workflow_run_id")
+        );
 
         let project_cols = store
             .db()

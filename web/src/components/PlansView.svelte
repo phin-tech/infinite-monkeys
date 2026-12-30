@@ -1061,7 +1061,7 @@
         {#each milestoneGroups as group (group.milestone?.id ?? "__none__")}
           <section class="milestone-block">
             <div class="milestone-head">
-              <h3>{group.milestone ? group.milestone.name : "Unassigned"}</h3>
+              <h3>{group.milestone ? group.milestone.name : "No milestone"}</h3>
               <span class="meta mono">
                 {group.items.filter((i) => i.state === "done").length}/{group.items.length} done
                 {#if group.milestone?.target_date}
