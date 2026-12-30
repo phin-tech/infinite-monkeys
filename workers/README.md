@@ -4,6 +4,8 @@ External pull-based runners that claim and execute queued `runs` from an Infinit
 
 ## Worker Contract
 
+See [`worker.schema.json`](worker.schema.json) for the JSON Schema (Draft 2020-12) covering every request/response payload below.
+
 1. **Heartbeat** — Periodically `POST /workers/heartbeat` with `{ name, kind, repos, status }` so the server tracks online workers and which repositories each can provision.
 2. **Claim** — Claim queued runs atomically via `POST /runs/:id/claim` (or long-poll `POST /runs/next`).
 3. **Provision workspace** — Plans must have `repo` (and `default_branch`) set before starting a build. Each worker decides how to provide a clean workspace for that repo (matching local checkout, git worktree, clone, or container).

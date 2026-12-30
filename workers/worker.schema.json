@@ -1,0 +1,164 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/phin-tech/infinite-monkeys/workers/worker.schema.json",
+  "title": "Infinite Monkeys Pull-Based Worker Contract",
+  "description": "Shared JSON schemas for external pull-based workers integrating with the Infinite Monkeys server HTTP API.",
+  "type": "object",
+  "$defs": {
+    "WorkerHeartbeatRequest": {
+      "title": "POST /workers/heartbeat request",
+      "description": "Owner is derived strictly from the authenticated bearer token or session cookie — never sent in the body.",
+      "type": "object",
+      "required": ["name"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Unique worker name per owner (e.g. 'herdr-macbook', 'mac-mini')."
+        },
+        "kind": {
+          "type": "string",
+          "default": "herdr",
+          "description": "Worker runtime kind (e.g. 'herdr', 'cli', 'docker')."
+        },
+        "repos": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "uniqueItems": true,
+          "default": [],
+          "description": "Repositories this worker can provision (e.g. 'owner/repo')."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["online", "idle", "busy", "offline"],
+          "default": "online"
+        }
+      }
+    },
+    "Worker": {
+      "title": "GET /workers item / POST /workers/heartbeat response",
+      "type": "object",
+      "required": ["id", "owner", "name", "kind", "repos", "status", "online", "last_seen_at", "created_at"],
+      "properties": {
+        "id": { "type": "string" },
+        "owner": { "type": "string" },
+        "name": { "type": "string" },
+        "kind": { "type": "string" },
+        "repos": { "type": "array", "items": { "type": "string" } },
+        "status": { "type": "string" },
+        "online": { "type": "boolean" },
+        "last_seen_at": { "type": "integer" },
+        "created_at": { "type": "integer" }
+      }
+    },
+    "AgentType": {
+      "title": "GET /agent-types item",
+      "description": "Server-authoritative CLI definition. Workers translate normalized AgentProfile fields into CLI arguments using these fields and must not hardcode flags.",
+      "type": "object",
+      "required": [
+        "id",
+        "label",
+        "bin",
+        "subcommand",
+        "ask_args",
+        "auto_edit_args",
+        "yolo_args",
+        "sandbox_off_args",
+        "mcp_approve_args",
+        "extra_args"
+      ],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_-]+$" },
+        "label": { "type": "string" },
+        "bin": { "type": "string" },
+        "subcommand": { "type": "array", "items": { "type": "string" } },
+        "model_flag": { "type": ["string", "null"] },
+        "prompt_flag": { "type": ["string", "null"], "description": "Interactive prompt flag (e.g. '-i' for plan_review)." },
+        "print_prompt_flag": { "type": ["string", "null"], "description": "Non-interactive prompt flag (e.g. '-p' for plan_build)." },
+        "ask_args": { "type": "array", "items": { "type": "string" } },
+        "auto_edit_args": { "type": "array", "items": { "type": "string" } },
+        "yolo_args": { "type": "array", "items": { "type": "string" } },
+        "sandbox_off_args": { "type": "array", "items": { "type": "string" } },
+        "effort_flag": { "type": ["string", "null"] },
+        "mcp_approve_args": { "type": "array", "items": { "type": "string" } },
+        "extra_args": { "type": "array", "items": { "type": "string" } },
+        "created_at": { "type": "integer" },
+        "updated_at": { "type": "integer" }
+      }
+    },
+    "AgentProfile": {
+      "title": "GET /agent-profiles item",
+      "type": "object",
+      "required": ["id", "label", "agent", "permission_mode", "sandbox", "default_roles"],
+      "properties": {
+        "id": { "type": "string" },
+        "label": { "type": "string" },
+        "plugin_id": { "type": ["string", "null"] },
+        "agent": { "type": "string", "description": "Matches an AgentType.id from GET /agent-types." },
+        "model": { "type": ["string", "null"] },
+        "permission_mode": { "type": "string", "enum": ["ask", "auto_edit", "yolo"] },
+        "sandbox": { "type": "string", "enum": ["default", "off"] },
+        "effort": { "type": ["string", "null"], "enum": ["low", "medium", "high", null] },
+        "is_default_review": { "type": "boolean" },
+        "is_default_build": { "type": "boolean" },
+        "default_roles": { "type": "array", "items": { "type": "string" } },
+        "created_at": { "type": "integer" },
+        "updated_at": { "type": "integer" }
+      }
+    },
+    "RunClaimRequest": {
+      "title": "POST /runs/:id/claim or POST /runs/next request",
+      "type": "object",
+      "properties": {
+        "lease_seconds": { "type": "integer", "minimum": 1, "maximum": 86400 },
+        "wait_seconds": { "type": "integer", "minimum": 0, "maximum": 30 }
+      }
+    },
+    "Run": {
+      "title": "Durable queue Run",
+      "type": "object",
+      "required": ["id", "trigger_kind", "agent_name", "prompt", "status", "attempt", "created_at"],
+      "properties": {
+        "id": { "type": "string" },
+        "trigger_kind": { "type": "string", "description": "e.g. 'plan_review', 'plan_build', 'workflow', 'cron', 'state_transition'." },
+        "trigger_id": { "type": ["string", "null"] },
+        "project_id": { "type": ["string", "null"] },
+        "issue_id": { "type": ["string", "null"] },
+        "workflow_run_id": { "type": ["string", "null"] },
+        "step_key": { "type": ["string", "null"] },
+        "attempt": { "type": "integer", "minimum": 1 },
+        "agent_name": { "type": "string" },
+        "prompt": { "type": "string" },
+        "status": { "type": "string", "enum": ["queued", "running", "completed", "failed", "canceled"] },
+        "outcome": { "type": ["string", "null"], "enum": ["done", "approved", "changes_requested", "failed", null] },
+        "claimed_by": { "type": ["string", "null"] },
+        "lease_until": { "type": ["integer", "null"] },
+        "error": { "type": ["string", "null"] },
+        "created_at": { "type": "integer" },
+        "started_at": { "type": ["integer", "null"] },
+        "finished_at": { "type": ["integer", "null"] }
+      }
+    },
+    "FinishRunRequest": {
+      "title": "POST /runs/:id/finish request",
+      "type": "object",
+      "required": ["outcome"],
+      "properties": {
+        "outcome": { "type": "string", "enum": ["done", "approved", "changes_requested", "failed"] },
+        "comment": { "type": ["string", "null"] },
+        "error": { "type": ["string", "null"] },
+        "usage": {
+          "type": "object",
+          "properties": {
+            "model": { "type": ["string", "null"] },
+            "input_tokens": { "type": "integer", "minimum": 0 },
+            "output_tokens": { "type": "integer", "minimum": 0 },
+            "cache_read_tokens": { "type": "integer", "minimum": 0 },
+            "cost_usd": { "type": "number", "minimum": 0 }
+          }
+        }
+      }
+    }
+  }
+}
