@@ -1,6 +1,7 @@
 <script lang="ts">
   import { api, formatCost, formatTime, formatTokens } from "../lib/api";
   import { openContextMenu } from "../lib/contextMenu.svelte";
+  import { routeUrl } from "../lib/router";
   import type {
     BuiltinCheck,
     Comment,
@@ -18,8 +19,10 @@
   interface Props {
     projects: ProjectSummary[];
     issues: Issue[];
-    initialWorkflowRunId?: string | null;
-    onWorkflowRunHandled?: () => void;
+    selectedWorkflowId?: string | null;
+    selectedWorkflowRunId?: string | null;
+    onSelectWorkflow?: (workflowId: string | null, replace?: boolean) => void;
+    onSelectWorkflowRun?: (workflowRunId: string | null, replace?: boolean) => void;
     onOpenIssue: (issueId: string) => void;
     onWorkflowsChanged: () => void;
   }
@@ -27,8 +30,10 @@
   let {
     projects,
     issues,
-    initialWorkflowRunId = null,
-    onWorkflowRunHandled,
+    selectedWorkflowId = null,
+    selectedWorkflowRunId = null,
+    onSelectWorkflow,
+    onSelectWorkflowRun,
     onOpenIssue,
     onWorkflowsChanged,
   }: Props = $props();
@@ -769,11 +774,15 @@
     notice = "";
     if (id === "__new__") {
       applyDraft(makeNewWorkflow());
+      lastSyncedWfId = null;
+      onSelectWorkflow?.(null);
       return;
     }
     const found = findWorkflowDetail(id);
     if (found) {
       applyDraft(detailToDraft(found));
+      lastSyncedWfId = found.workflow.id;
+      onSelectWorkflow?.(found.workflow.id);
     }
   }
 
@@ -785,14 +794,38 @@
     selectedStepKey = "implement";
     newEdgeFrom = "implement";
     newEdgeTo = "";
+    lastSyncedWfId = null;
+    onSelectWorkflow?.(null);
   }
 
-  function clearInspectedRun(): void {
+  function resetInspectedRunState(): void {
     wfRunDetail = null;
     fetchedRunWorkflow = null;
     issueComments = {};
     signalComment = "";
     confirmSwitchWorkflow = false;
+  }
+
+  function clearInspectedRun(): void {
+    resetInspectedRunState();
+    lastSyncedRunId = null;
+    onSelectWorkflowRun?.(null);
+  }
+
+  async function copyRunLink(runId: string): Promise<void> {
+    const url = routeUrl({
+      tab: "workflows",
+      projectId: null,
+      issueId: null,
+      workflowId: null,
+      workflowRunId: runId,
+    });
+    try {
+      await navigator.clipboard.writeText(url);
+      notice = `Copied link: ${url}`;
+    } catch {
+      error = "Could not copy link to clipboard.";
+    }
   }
 
   function switchEditorToRunWorkflow(): void {
@@ -801,6 +834,7 @@
       workflows = [...workflows, inspectedWorkflowDetail];
     }
     applyDraft(detailToDraft(inspectedWorkflowDetail));
+    lastSyncedWfId = inspectedWorkflowDetail.workflow.id;
     confirmDelete = false;
     confirmSwitchWorkflow = false;
     notice = `Loaded workflow "${inspectedWorkflowDetail.workflow.name}".`;
@@ -841,6 +875,8 @@
         }
       } else if (wfList.length > 0 && draft.id === null && preferredWfId === undefined) {
         applyDraft(detailToDraft(wfList[0]));
+        lastSyncedWfId = wfList[0].workflow.id;
+        onSelectWorkflow?.(wfList[0].workflow.id, true);
       }
       if (!startIssueId && activeIssues.length > 0) {
         startIssueId = activeIssues[0].id;
@@ -860,7 +896,7 @@
           (r) => r.id === wfRunDetail?.workflow_run.id,
         );
         if (stillExists) {
-          await selectWorkflowRun(wfRunDetail.workflow_run.id);
+          await loadWorkflowRun(wfRunDetail.workflow_run.id);
         }
       }
     } catch (err) {
@@ -868,7 +904,7 @@
     }
   }
 
-  async function selectWorkflowRun(runId: string): Promise<void> {
+  async function loadWorkflowRun(runId: string): Promise<void> {
     error = "";
     confirmSwitchWorkflow = false;
     try {
@@ -904,34 +940,72 @@
     }
   }
 
+  async function selectWorkflowRun(runId: string): Promise<void> {
+    lastSyncedRunId = runId;
+    onSelectWorkflowRun?.(runId);
+    await loadWorkflowRun(runId);
+  }
+
   let initialized = false;
-  let lastHandledRunId: string | null = null;
+  let lastSyncedWfId: string | null = null;
+  let lastSyncedRunId: string | null = null;
 
   $effect(() => {
-    const targetRunId = initialWorkflowRunId ?? null;
+    const targetWfId = selectedWorkflowId ?? null;
+    const targetRunId = selectedWorkflowRunId ?? null;
     if (!initialized) {
       initialized = true;
-      lastHandledRunId = targetRunId;
+      lastSyncedWfId = targetWfId;
+      lastSyncedRunId = targetRunId;
       void (async () => {
-        await loadAll(targetRunId ? null : undefined);
+        // When deep-linking to a run, avoid auto-selecting workflows[0] before the run loads.
+        await loadAll(targetRunId ? null : targetWfId !== null ? targetWfId : undefined);
         if (targetRunId) {
-          await selectWorkflowRun(targetRunId);
+          await loadWorkflowRun(targetRunId);
           if (!wfRunDetail && draft.id === null && workflows.length > 0) {
             applyDraft(detailToDraft(workflows[0]));
           }
-          onWorkflowRunHandled?.();
+        } else if (targetWfId && draft.id !== targetWfId) {
+          const fetched = await ensureWorkflowDetail(targetWfId);
+          if (fetched && lastSyncedWfId === targetWfId) {
+            applyDraft(detailToDraft(fetched));
+          }
         }
       })();
       return;
     }
-    if (targetRunId && targetRunId !== lastHandledRunId) {
-      lastHandledRunId = targetRunId;
-      void (async () => {
-        await selectWorkflowRun(targetRunId);
-        onWorkflowRunHandled?.();
-      })();
-    } else if (!targetRunId) {
-      lastHandledRunId = null;
+
+    if (targetRunId !== lastSyncedRunId) {
+      lastSyncedRunId = targetRunId;
+      if (targetRunId) {
+        if (wfRunDetail?.workflow_run.id !== targetRunId) {
+          void loadWorkflowRun(targetRunId);
+        }
+      } else if (wfRunDetail !== null) {
+        resetInspectedRunState();
+      }
+    }
+
+    if (targetWfId !== lastSyncedWfId) {
+      lastSyncedWfId = targetWfId;
+      if (!targetRunId) {
+        if (targetWfId === null) {
+          if (draft.id !== null) {
+            applyDraft(makeNewWorkflow());
+          }
+        } else if (draft.id !== targetWfId) {
+          const match = findWorkflowDetail(targetWfId);
+          if (match) {
+            applyDraft(detailToDraft(match));
+          } else {
+            void ensureWorkflowDetail(targetWfId).then((fetched) => {
+              if (fetched && lastSyncedWfId === targetWfId && draft.id !== targetWfId) {
+                applyDraft(detailToDraft(fetched));
+              }
+            });
+          }
+        }
+      }
     }
   });
 
@@ -1015,6 +1089,7 @@
     saving = true;
     error = "";
     notice = "";
+    const wasNew = draft.id === null;
     try {
       const saved = draft.id
         ? await api<WorkflowDetail>("PUT", `/workflows/${draft.id}`, payload)
@@ -1023,6 +1098,10 @@
       workflows = workflows.some((w) => w.workflow.id === saved.workflow.id)
         ? workflows.map((w) => (w.workflow.id === saved.workflow.id ? saved : w))
         : [...workflows, saved];
+      if (wasNew && !wfRunDetail) {
+        lastSyncedWfId = saved.workflow.id;
+        onSelectWorkflow?.(saved.workflow.id);
+      }
       notice = `Saved workflow "${saved.workflow.name}".`;
       onWorkflowsChanged();
     } catch (err) {
@@ -1044,12 +1123,17 @@
       confirmDelete = false;
       if (workflows.length > 0) {
         applyDraft(detailToDraft(workflows[0]));
+        lastSyncedWfId = workflows[0].workflow.id;
+        onSelectWorkflow?.(workflows[0].workflow.id);
       } else {
         applyDraft(makeNewWorkflow());
         selectedStepKey = "implement";
+        lastSyncedWfId = null;
+        onSelectWorkflow?.(null);
       }
       if (wfRunDetail?.workflow_run.workflow_id === removedId) {
-        clearInspectedRun();
+        resetInspectedRunState();
+        lastSyncedRunId = null;
       }
       notice = `Deleted workflow "${removedName}".`;
       onWorkflowsChanged();
@@ -1104,7 +1188,7 @@
       workflowRuns = workflowRuns.map((r) =>
         r.id === res.workflow_run.id ? res.workflow_run : r,
       );
-      await selectWorkflowRun(res.workflow_run.id);
+      await loadWorkflowRun(res.workflow_run.id);
       notice = `Signaled gate with "${outcome}".`;
     } catch (err) {
       error = err instanceof Error ? err.message : String(err);
@@ -1124,7 +1208,7 @@
       workflowRuns = workflowRuns.map((r) =>
         r.id === res.workflow_run.id ? res.workflow_run : r,
       );
-      await selectWorkflowRun(res.workflow_run.id);
+      await loadWorkflowRun(res.workflow_run.id);
       notice = "Resumed workflow run.";
     } catch (err) {
       error = err instanceof Error ? err.message : String(err);
@@ -1140,7 +1224,7 @@
         `/workflow-runs/${runId}/cancel`,
       );
       workflowRuns = workflowRuns.map((r) => (r.id === updated.id ? updated : r));
-      await selectWorkflowRun(updated.id);
+      await loadWorkflowRun(updated.id);
       notice = "Canceled workflow run.";
     } catch (err) {
       error = err instanceof Error ? err.message : String(err);
@@ -1575,6 +1659,12 @@
                     Cancel
                   </button>
                 {/if}
+                <button
+                  class="small"
+                  onclick={() => copyRunLink(wr.id)}
+                >
+                  Copy Link
+                </button>
                 <button class="small ghost" onclick={clearInspectedRun}>
                   Clear run
                 </button>

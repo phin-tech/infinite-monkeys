@@ -21,14 +21,17 @@
     parseCheckboxes,
   } from "../lib/api";
   import { openContextMenu } from "../lib/contextMenu.svelte";
+  import { routeUrl } from "../lib/router";
 
   let {
     projects,
     issues,
     workflows,
     showArchived,
+    selectedProjectId,
     selectedIssueId,
     onToggleShowArchived,
+    onSelectProject,
     onSelectIssue,
     onOpenWorkflowRun,
     onRefresh,
@@ -37,8 +40,10 @@
     issues: Issue[];
     workflows: WorkflowDetail[];
     showArchived: boolean;
+    selectedProjectId: string | null;
     selectedIssueId: string | null;
     onToggleShowArchived: (v: boolean) => void;
+    onSelectProject: (id: string | null) => void;
     onSelectIssue: (id: string | null) => void;
     onOpenWorkflowRun: (workflowRunId: string) => void;
     onRefresh: () => Promise<void>;
@@ -119,7 +124,6 @@
     }
   }
 
-  let selectedProjectId = $state<string | null>(null);
   let projectDetail = $state<ProjectDetail | null>(null);
   let projectStatus = $state<PlanStatus | null>(null);
   let loadingProject = $state(false);
@@ -243,14 +247,19 @@
     }
   });
 
-  // Keep selectedProjectId valid if the project disappears when hiding archived plans.
+  // Clear archived selection only when the user turns off "Show archived",
+  // never during initial load before `projects` arrives (so deep links survive cold reload).
+  let lastShowArchived: boolean | undefined = undefined;
   $effect(() => {
-    if (selectedProjectId && !projects.some((p) => p.id === selectedProjectId)) {
-      selectedProjectId = null;
-      projectDetail = null;
-      projectStatus = null;
-      allWorkflowRuns = [];
+    const arch = showArchived;
+    if (lastShowArchived === true && !arch && selectedProjectId) {
+      const proj =
+        projects.find((p) => p.id === selectedProjectId) ?? projectDetail?.project;
+      if (proj?.archived_at) {
+        onSelectProject(null);
+      }
     }
+    lastShowArchived = arch;
   });
 
   async function loadProject(projectId: string, includeArchived: boolean) {
@@ -278,9 +287,20 @@
     }
   }
 
+  let lastLoadedProjectId: string | null = null;
   $effect(() => {
     const pid = selectedProjectId;
     const arch = showArchived;
+    if (pid !== lastLoadedProjectId) {
+      lastLoadedProjectId = pid;
+      showChangesBox = false;
+      changesNote = "";
+      showEditRepo = false;
+      editRepo = "";
+      editDefaultBranch = "";
+      newIssueMilestone = "";
+      error = "";
+    }
     if (!pid) {
       projectDetail = null;
       projectStatus = null;
@@ -410,7 +430,7 @@
   );
 
   function selectProject(id: string | null) {
-    selectedProjectId = id;
+    onSelectProject(id);
     showChangesBox = false;
     changesNote = "";
     showEditRepo = false;
@@ -459,7 +479,7 @@
       newPlanDefaultBranch = "";
       showNewPlan = false;
       await onRefresh();
-      selectedProjectId = created.project.id;
+      onSelectProject(created.project.id);
       showNotice(`Created plan “${name}”.`);
     });
     creatingPlan = false;
@@ -734,6 +754,20 @@
         action: () => toggleProjectArchived(project),
       },
       {
+        label: "Copy Link",
+        action: () =>
+          copyText(
+            routeUrl({
+              tab: "plans",
+              projectId: project.id,
+              issueId: null,
+              workflowId: null,
+              workflowRunId: null,
+            }),
+            "link",
+          ),
+      },
+      {
         label: "Copy Plan ID",
         hint: project.id.slice(0, 8),
         action: () => copyText(project.id, "Plan ID"),
@@ -781,6 +815,20 @@
         label: issue.archived_at ? "Unarchive issue" : "Archive issue",
         danger: !issue.archived_at,
         action: () => toggleIssueArchived(issue),
+      },
+      {
+        label: "Copy Link",
+        action: () =>
+          copyText(
+            routeUrl({
+              tab: "plans",
+              projectId: issue.project ?? null,
+              issueId: issue.id,
+              workflowId: null,
+              workflowRunId: null,
+            }),
+            "link",
+          ),
       },
       {
         label: "Copy Issue ID",

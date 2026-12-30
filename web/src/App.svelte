@@ -1,20 +1,25 @@
 <script lang="ts">
   import type { Identity, Issue, ProjectSummary, WorkflowDetail } from "./lib/types";
   import { api, getToken, setToken } from "./lib/api";
+  import { navigate, parseRoute, type RouteState, type TabId } from "./lib/router";
   import TopBar from "./components/TopBar.svelte";
   import ContextMenu from "./components/ContextMenu.svelte";
   import PlansView from "./components/PlansView.svelte";
   import SchedulesView from "./components/SchedulesView.svelte";
   import WorkflowsView from "./components/WorkflowsView.svelte";
 
-  type TabId = "plans" | "schedules" | "workflows";
+  const initialRoute = parseRoute(
+    typeof window !== "undefined" ? window.location.pathname : "/",
+  );
 
   let authChecked = $state(false);
   let me = $state<Identity | null>(null);
-  let activeTab = $state<TabId>("plans");
+  let activeTab = $state<TabId>(initialRoute.tab);
   let showArchived = $state(false);
-  let selectedIssueId = $state<string | null>(null);
-  let selectedWorkflowRunId = $state<string | null>(null);
+  let selectedProjectId = $state<string | null>(initialRoute.projectId);
+  let selectedIssueId = $state<string | null>(initialRoute.issueId);
+  let selectedWorkflowId = $state<string | null>(initialRoute.workflowId);
+  let selectedWorkflowRunId = $state<string | null>(initialRoute.workflowRunId);
 
   let projects = $state<ProjectSummary[]>([]);
   let issues = $state<Issue[]>([]);
@@ -59,8 +64,38 @@
     }
   }
 
+  function currentRoute(): RouteState {
+    return {
+      tab: activeTab,
+      projectId: selectedProjectId,
+      issueId: selectedIssueId,
+      workflowId: selectedWorkflowId,
+      workflowRunId: selectedWorkflowRunId,
+    };
+  }
+
+  function applyRoute(route: RouteState) {
+    activeTab = route.tab;
+    selectedProjectId = route.projectId;
+    selectedIssueId = route.issueId;
+    selectedWorkflowId = route.workflowId;
+    selectedWorkflowRunId = route.workflowRunId;
+  }
+
   $effect(() => {
     void checkMe();
+  });
+
+  // Canonicalize `/` or `/app` on load and sync browser Back / Forward.
+  $effect(() => {
+    if (window.location.pathname === "/" || window.location.pathname === "/app") {
+      navigate(currentRoute(), true);
+    }
+    const handlePopState = () => {
+      applyRoute(parseRoute(window.location.pathname));
+    };
+    window.addEventListener("popstate", handlePopState);
+    return () => window.removeEventListener("popstate", handlePopState);
   });
 
   // Load data and refresh every 10s while signed in.
@@ -104,9 +139,42 @@
     }
     setToken("");
     me = null;
+    activeTab = "plans";
+    selectedProjectId = null;
     selectedIssueId = null;
+    selectedWorkflowId = null;
     selectedWorkflowRunId = null;
+    navigate(currentRoute(), true);
     bannerError = "";
+  }
+
+  function handleTab(t: TabId) {
+    if (t !== "workflows") selectedWorkflowRunId = null;
+    activeTab = t;
+    navigate(currentRoute());
+  }
+
+  function handleSelectProject(id: string | null) {
+    selectedProjectId = id;
+    navigate(currentRoute());
+  }
+
+  function handleSelectIssue(id: string | null) {
+    selectedIssueId = id;
+    navigate(currentRoute());
+  }
+
+  function handleSelectWorkflow(id: string | null, replace = false) {
+    selectedWorkflowId = id;
+    if (!replace) {
+      selectedWorkflowRunId = null;
+    }
+    navigate(currentRoute(), replace);
+  }
+
+  function handleSelectWorkflowRun(id: string | null, replace = false) {
+    selectedWorkflowRunId = id;
+    navigate(currentRoute(), replace);
   }
 
   function handleToggleShowArchived(v: boolean) {
@@ -119,22 +187,24 @@
   }
 
   function openIssueFromElsewhere(issueId: string) {
+    const match = issues.find((i) => i.id === issueId);
+    selectedProjectId = match?.project ?? null;
     selectedIssueId = issueId;
+    selectedWorkflowRunId = null;
     activeTab = "plans";
+    navigate(currentRoute());
   }
 
   function openWorkflowRunFromElsewhere(workflowRunId: string) {
     selectedWorkflowRunId = workflowRunId;
     activeTab = "workflows";
+    navigate(currentRoute());
   }
 </script>
 
 <TopBar
   {activeTab}
-  onTab={(t) => {
-    if (t !== "workflows") selectedWorkflowRunId = null;
-    activeTab = t;
-  }}
+  onTab={handleTab}
   {me}
   onConnectToken={handleConnectToken}
   onLogout={handleLogout}
@@ -168,9 +238,11 @@
     {issues}
     {workflows}
     {showArchived}
+    {selectedProjectId}
     {selectedIssueId}
     onToggleShowArchived={handleToggleShowArchived}
-    onSelectIssue={(id) => (selectedIssueId = id)}
+    onSelectProject={handleSelectProject}
+    onSelectIssue={handleSelectIssue}
     onOpenWorkflowRun={openWorkflowRunFromElsewhere}
     onRefresh={refreshAll}
   />
@@ -185,10 +257,10 @@
   <WorkflowsView
     {projects}
     {issues}
-    initialWorkflowRunId={selectedWorkflowRunId}
-    onWorkflowRunHandled={() => {
-      selectedWorkflowRunId = null;
-    }}
+    {selectedWorkflowId}
+    {selectedWorkflowRunId}
+    onSelectWorkflow={handleSelectWorkflow}
+    onSelectWorkflowRun={handleSelectWorkflowRun}
     onOpenIssue={openIssueFromElsewhere}
     onWorkflowsChanged={loadWorkflows}
   />

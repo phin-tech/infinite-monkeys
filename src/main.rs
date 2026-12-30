@@ -204,6 +204,11 @@ fn allowed_cors_origin(origin: Option<&str>) -> Option<&'static str> {
         .find(|allowed| *allowed == origin)
 }
 
+/// Returns whether `path` serves the embedded SPA shell rather than an API or auth route.
+fn is_spa_path(path: &str) -> bool {
+    path == "/" || path == "/app" || path.starts_with("/app/")
+}
+
 fn handle_request(mut request: tiny_http::Request, shared: &SharedStore, sign_in: &SignIn) {
     let method = request.method().as_str().to_string();
     let url = request.url().to_string();
@@ -227,7 +232,7 @@ fn handle_request(mut request: tiny_http::Request, shared: &SharedStore, sign_in
     if request.as_reader().read_to_string(&mut body).is_err() {
         body.clear();
     }
-    let mut response = if method == "GET" && path == "/" {
+    let mut response = if method == "GET" && is_spa_path(&path) {
         // The page is served without a token: it holds no Issues, only the script that asks for them.
         html(http::PAGE)
     } else if method == "GET" && path == "/healthz" {
@@ -620,5 +625,17 @@ mod tests {
         assert_eq!(allowed_cors_origin(Some("https://evil.example")), None);
         assert_eq!(allowed_cors_origin(Some("http://localhost:3000")), None);
         assert_eq!(allowed_cors_origin(None), None);
+    }
+
+    #[test]
+    fn spa_paths_match_root_and_app_without_api_collisions() {
+        assert!(is_spa_path("/"));
+        assert!(is_spa_path("/app"));
+        assert!(is_spa_path("/app/runs/WFR-123"));
+        assert!(!is_spa_path("/projects"));
+        assert!(!is_spa_path("/issues/WORK-1"));
+        assert!(!is_spa_path("/login"));
+        assert!(!is_spa_path("/api"));
+        assert!(!is_spa_path("/application"));
     }
 }
