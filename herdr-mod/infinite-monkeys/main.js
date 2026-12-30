@@ -10,7 +10,8 @@ import {
   theme,
   window as herdrWindow,
 } from "herdr";
-import { button, div, h_flex, text, v_flex } from "gpui-kit";
+import { div } from "gpui-kit";
+import { h_flex, v_flex } from "gpui-base";
 import {
   applySnapshot,
   approvalLabel,
@@ -27,6 +28,14 @@ import {
 const MOD_NAME = "infinite-monkeys";
 const POLL_MS = 5000;
 const RENDER_BUDGET_MS = 28;
+
+function label(value) {
+  return div().child(String(value));
+}
+
+function actionBtn() {
+  return div().cursor_pointer();
+}
 
 function closeSelf() {
   const p = props() ?? {};
@@ -244,9 +253,9 @@ export default class InfiniteMonkeysMod {
       .child(
         v_flex()
           .gap(1)
-          .child(text("Infinite Monkeys").text_color(t.foreground).text_sm().font_semibold())
+          .child(label("Infinite Monkeys").text_color(t.foreground).text_sm().font_semibold())
           .child(
-            text(
+            label(
               `${counts.plans} plans · ${counts.waitingReview} review · ${counts.running} running · ${counts.queued} queued`,
             )
               .text_color(t.muted)
@@ -257,8 +266,8 @@ export default class InfiniteMonkeysMod {
         h_flex()
           .gap(6)
           .child(
-            button()
-              .child(text("Refresh").text_xs().text_color(t.foreground))
+            actionBtn()
+              .child(label("Refresh").text_xs().text_color(t.foreground))
               .px(8)
               .py(3)
               .rounded(5)
@@ -268,8 +277,8 @@ export default class InfiniteMonkeysMod {
               .on_click((_, clickCx) => this.poll(clickCx)),
           )
           .child(
-            button()
-              .child(text(p.expanded ? "Collapse" : "Expand").text_xs().text_color(t.foreground))
+            actionBtn()
+              .child(label(p.expanded ? "Collapse" : "Expand").text_xs().text_color(t.foreground))
               .px(8)
               .py(3)
               .rounded(5)
@@ -279,8 +288,8 @@ export default class InfiniteMonkeysMod {
               .on_click(() => toggleExpand()),
           )
           .child(
-            button()
-              .child(text("Close").text_xs().text_color(t.muted))
+            actionBtn()
+              .child(label("Close").text_xs().text_color(t.muted))
               .px(8)
               .py(3)
               .rounded(5)
@@ -301,7 +310,7 @@ export default class InfiniteMonkeysMod {
           .bg(t.surface)
           .border(1)
           .border_color(t.blocked)
-          .child(text(this.state.error).text_xs().text_color(t.blocked)),
+          .child(label(this.state.error).text_xs().text_color(t.blocked)),
       );
     }
     if (this.state.notice) {
@@ -313,7 +322,7 @@ export default class InfiniteMonkeysMod {
           .bg(t.surface)
           .border(1)
           .border_color(t.done)
-          .child(text(this.state.notice).text_xs().text_color(t.done)),
+          .child(label(this.state.notice).text_xs().text_color(t.done)),
       );
     }
 
@@ -346,15 +355,15 @@ export default class InfiniteMonkeysMod {
                 h_flex()
                   .justify_between()
                   .items_center()
-                  .child(text(proj.name).text_sm().text_color(t.foreground).font_medium())
-                  .child(text(`v${proj.spec_version ?? 1}`).text_xs().text_color(t.dim)),
+                  .child(label(proj.name).text_sm().text_color(t.foreground).font_medium())
+                  .child(label(`v${proj.spec_version ?? 1}`).text_xs().text_color(t.dim)),
               )
               .child(
                 h_flex()
                   .justify_between()
                   .items_center()
-                  .child(text(approvalLabel(proj.approval_status)).text_xs().text_color(badgeColor))
-                  .child(text(proj.review_agent || "no profile").text_xs().text_color(t.muted)),
+                  .child(label(approvalLabel(proj.approval_status)).text_xs().text_color(badgeColor))
+                  .child(label(proj.review_agent || "no profile").text_xs().text_color(t.muted)),
               ),
           ),
       );
@@ -373,7 +382,7 @@ export default class InfiniteMonkeysMod {
             v_flex()
               .gap(8)
               .child(
-                text(`Selected: ${activeProject.name} (${activeProject.id})`)
+                label(`Selected: ${activeProject.name} (${activeProject.id})`)
                   .text_xs()
                   .text_color(t.foreground)
                   .font_semibold(),
@@ -382,8 +391,8 @@ export default class InfiniteMonkeysMod {
                 h_flex()
                   .gap(6)
                   .child(
-                    button()
-                      .child(text("Approve").text_xs().text_color(t.accent_foreground))
+                    actionBtn()
+                      .child(label("Approve").text_xs().text_color(t.accent_foreground))
                       .px(10)
                       .py(4)
                       .rounded(5)
@@ -393,8 +402,8 @@ export default class InfiniteMonkeysMod {
                       ),
                   )
                   .child(
-                    button()
-                      .child(text("Request Changes").text_xs().text_color(t.accent_foreground))
+                    actionBtn()
+                      .child(label("Request Changes").text_xs().text_color(t.accent_foreground))
                       .px(10)
                       .py(4)
                       .rounded(5)
@@ -409,13 +418,13 @@ export default class InfiniteMonkeysMod {
 
       if (this.state.profiles.length > 0 && Date.now() - t0 <= RENDER_BUDGET_MS) {
         const profileList = v_flex().gap(4);
-        profileList.child(text("Agent Profiles").text_xs().text_color(t.muted).font_semibold());
+        profileList.child(label("Agent Profiles").text_xs().text_color(t.muted).font_semibold());
         for (const profile of this.state.profiles) {
           if (Date.now() - t0 > RENDER_BUDGET_MS) break;
           const assigned = activeProject.review_agent === profile.id;
           const risky = isRiskyProfile(profile);
           profileList.child(
-            button()
+            actionBtn()
               .px(8)
               .py(6)
               .rounded(5)
@@ -428,12 +437,12 @@ export default class InfiniteMonkeysMod {
                   .justify_between()
                   .items_center()
                   .child(
-                    text(formatProfileBadge(profile))
+                    label(formatProfileBadge(profile))
                       .text_xs()
                       .text_color(risky ? t.blocked : t.foreground),
                   )
                   .child(
-                    text(assigned ? "assigned" : "assign")
+                    label(assigned ? "assigned" : "assign")
                       .text_xs()
                       .text_color(assigned ? t.accent : t.dim),
                   ),
@@ -445,7 +454,7 @@ export default class InfiniteMonkeysMod {
     }
 
     const runRows = v_flex().gap(4);
-    runRows.child(text("Recent Runs").text_xs().text_color(t.muted).font_semibold());
+    runRows.child(label("Recent Runs").text_xs().text_color(t.muted).font_semibold());
     for (const r of this.state.runs.slice(0, 8)) {
       if (Date.now() - t0 > RENDER_BUDGET_MS) break;
       const statusColor =
@@ -469,11 +478,11 @@ export default class InfiniteMonkeysMod {
               .justify_between()
               .items_center()
               .child(
-                text(`${r.agent_name} · ${r.trigger_kind}`)
+                label(`${r.agent_name} · ${r.trigger_kind}`)
                   .text_xs()
                   .text_color(t.foreground),
               )
-              .child(text(r.status).text_xs().text_color(statusColor)),
+              .child(label(r.status).text_xs().text_color(statusColor)),
           ),
       );
     }

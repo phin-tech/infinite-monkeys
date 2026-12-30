@@ -79,19 +79,37 @@ if not shutil.which(herdr_cmd):
     print(f"herdr binary '{herdr_cmd}' not found on PATH", file=sys.stderr)
     sys.exit(1)
 
-# NOTE: Adjust this command line to match your installed `hc` CLI syntax if needed.
-cmd = [herdr_cmd, "run", agent, *agent_flags, prompt]
-subprocess.Popen(
-    cmd,
-    stdin=subprocess.DEVNULL,
-    stdout=subprocess.DEVNULL,
-    stderr=subprocess.DEVNULL,
-    start_new_session=True,
-)
+# Spawn detached in a persistent herdr-core terminal (`hc run --bg --outlive-parent`).
+cmd = [
+    herdr_cmd,
+    "run",
+    "--bg",
+    "--outlive-parent",
+    "--json",
+    "--label", f"monkeys.project_id={project_id}",
+    "--label", f"monkeys.run_id={run_id}",
+    "--label", f"monkeys.agent={agent}",
+    "--",
+    agent,
+    *agent_flags,
+    prompt,
+]
+proc = subprocess.run(cmd, capture_output=True, text=True)
+if proc.returncode != 0:
+    print(proc.stderr.strip() or f"hc run exited with {proc.returncode}", file=sys.stderr)
+    sys.exit(proc.returncode)
+
+terminal_addr = ""
+try:
+    info = json.loads(proc.stdout)
+    terminal_addr = info.get("address") or info.get("id") or ""
+except Exception:
+    pass
 
 label = profile.get("label") or agent
+where = f" in {terminal_addr}" if terminal_addr else ""
 print(json.dumps({
     "status": "accepted",
-    "note": f"Spawned {label} via {herdr_cmd} for {project_id} (spec v{spec_version})."
+    "note": f"Spawned {label} via {herdr_cmd}{where} for {project_id} (spec v{spec_version})."
 }))
 PY
