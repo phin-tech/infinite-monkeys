@@ -10,7 +10,7 @@ import {
   theme,
   window as herdrWindow,
 } from "herdr";
-import { div } from "gpui-kit";
+import { View, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import {
   applySnapshot,
@@ -86,8 +86,9 @@ async function fetchJson(url, options = {}) {
   return res.stdout ? JSON.parse(res.stdout) : null;
 }
 
-export default class InfiniteMonkeysMod {
+export default class InfiniteMonkeysMod extends View {
   constructor() {
+    super();
     const p = props() ?? {};
     this.demo = Boolean(p.demo);
     this.token = p.token || "";
@@ -96,7 +97,7 @@ export default class InfiniteMonkeysMod {
     this.timerStarted = false;
   }
 
-  init(cx) {
+  init(_props, cx) {
     if (checking()) return;
     if (this.demo) {
       this.state = applySnapshot(
@@ -113,7 +114,7 @@ export default class InfiniteMonkeysMod {
   startTimer(cx) {
     if (this.timerStarted || this.demo) return;
     this.timerStarted = true;
-    cx.timer(POLL_MS, (tickCx) => {
+    cx.timer.every(POLL_MS, (tickCx) => {
       if (herdrWindow() && !herdrWindow().visible) return;
       this.poll(tickCx);
     });
