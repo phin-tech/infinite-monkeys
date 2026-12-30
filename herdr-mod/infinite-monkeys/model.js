@@ -51,12 +51,46 @@ export function buildReviewRequest({ status, note, baseSpecVersion }) {
   return body;
 }
 
-export function agentCliFlags(profile) {
+export function findAgentType(agentId, agentTypes = []) {
+  if (!agentId || !Array.isArray(agentTypes)) return null;
+  return agentTypes.find((t) => t && t.id === agentId) ?? null;
+}
+
+export function agentCliFlags(profile, agentTypes = []) {
   const agent = (profile?.agent || "claude").trim();
   const model = (profile?.model || "").trim();
   const permissionMode = (profile?.permission_mode || "ask").trim();
   const sandbox = (profile?.sandbox || "default").trim();
   const effort = (profile?.effort || "").trim();
+
+  const custom = findAgentType(agent, agentTypes);
+  if (custom) {
+    const flags = [];
+    if (model && custom.model_flag) flags.push(custom.model_flag, model);
+    if (permissionMode === "yolo" && Array.isArray(custom.yolo_args)) {
+      flags.push(...custom.yolo_args);
+    } else if (permissionMode === "auto_edit" && Array.isArray(custom.auto_edit_args)) {
+      flags.push(...custom.auto_edit_args);
+    } else if (permissionMode === "ask" && Array.isArray(custom.ask_args)) {
+      flags.push(...custom.ask_args);
+    }
+    if (sandbox === "off" && Array.isArray(custom.sandbox_off_args)) {
+      flags.push(...custom.sandbox_off_args);
+    }
+    if (
+      (effort === "low" || effort === "medium" || effort === "high") &&
+      custom.effort_flag
+    ) {
+      flags.push(custom.effort_flag, effort);
+    }
+    if (permissionMode === "yolo" && Array.isArray(custom.mcp_approve_args)) {
+      flags.push(...custom.mcp_approve_args);
+    }
+    if (Array.isArray(custom.extra_args)) {
+      flags.push(...custom.extra_args);
+    }
+    return flags;
+  }
 
   const flags = [];
   if (model) flags.push("--model", model);
@@ -135,7 +169,11 @@ export function buildAgentPrompt(run, review) {
 
 export function buildHcLaunchArgs(run, profile, review = null, options = {}) {
   const agent = (profile?.agent || "claude").trim();
-  const flags = agentCliFlags(profile);
+  const agentTypes = options.agentTypes ?? [];
+  const custom = findAgentType(agent, agentTypes);
+  const bin = custom?.bin || agent;
+  const subcommand = Array.isArray(custom?.subcommand) ? custom.subcommand : [];
+  const flags = agentCliFlags(profile, agentTypes);
   const prompt = buildAgentPrompt(run, review);
   const args = [
     "run",
@@ -156,7 +194,14 @@ export function buildHcLaunchArgs(run, profile, review = null, options = {}) {
   if (options.machine) {
     args.push("--on", options.machine);
   }
-  if (agent === "opencode") {
+  if (custom) {
+    args.push("--", bin, ...subcommand, ...flags);
+    if (custom.prompt_flag) {
+      args.push(custom.prompt_flag, prompt);
+    } else {
+      args.push(prompt);
+    }
+  } else if (agent === "opencode") {
     args.push("--", agent, "run", ...flags, prompt);
   } else if (agent === "agy") {
     args.push("--", agent, ...flags, "-i", prompt);
@@ -237,6 +282,7 @@ export function createInitialState(serverUrl = DEFAULT_SERVER_URL) {
     runs: [],
     profiles: [],
     plugins: [],
+    agentTypes: [],
     selectedProjectId: null,
     selectedProfileId: null,
     error: null,
@@ -255,6 +301,7 @@ export function applySnapshot(state, snapshot, { seq, startedAtMutation, now = D
   const runs = Array.isArray(snapshot?.runs) ? snapshot.runs : [];
   const profiles = Array.isArray(snapshot?.profiles) ? snapshot.profiles : [];
   const plugins = Array.isArray(snapshot?.plugins) ? snapshot.plugins : [];
+  const agentTypes = Array.isArray(snapshot?.agentTypes) ? snapshot.agentTypes : [];
 
   const stillHasProject = projects.some((p) => p.id === state.selectedProjectId);
   const selectedProjectId = stillHasProject
@@ -273,6 +320,7 @@ export function applySnapshot(state, snapshot, { seq, startedAtMutation, now = D
     runs,
     profiles,
     plugins,
+    agentTypes,
     selectedProjectId,
     selectedProfileId,
     error: null,

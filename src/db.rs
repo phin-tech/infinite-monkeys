@@ -90,6 +90,23 @@ const POSTGRES_V2_SCHEMA: &str = "
         created_at BIGINT NOT NULL,
         updated_at BIGINT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS agent_types (
+        id TEXT PRIMARY KEY,
+        label TEXT NOT NULL,
+        bin TEXT NOT NULL,
+        subcommand_json TEXT NOT NULL DEFAULT '[]',
+        model_flag TEXT,
+        prompt_flag TEXT,
+        ask_args_json TEXT NOT NULL DEFAULT '[]',
+        auto_edit_args_json TEXT NOT NULL DEFAULT '[]',
+        yolo_args_json TEXT NOT NULL DEFAULT '[]',
+        sandbox_off_args_json TEXT NOT NULL DEFAULT '[]',
+        effort_flag TEXT,
+        mcp_approve_args_json TEXT NOT NULL DEFAULT '[]',
+        extra_args_json TEXT NOT NULL DEFAULT '[]',
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS milestones (
         id TEXT PRIMARY KEY,
         project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -860,7 +877,7 @@ impl Db {
         }
     }
 
-    /// Creates all v2 tables and indexes in Postgres if version 2 has not yet been applied, then applies v4 through v12 migrations.
+    /// Creates all v2 tables and indexes in Postgres if version 2 has not yet been applied, then applies v4 through v13 migrations.
     pub fn migrate_postgres(&self) -> Result<(), DbError> {
         self.execute_batch(POSTGRES_SCHEMA_MIGRATIONS)?;
         self.with_transaction(|tx| {
@@ -871,6 +888,7 @@ impl Db {
             )?;
             if applied.is_none() {
                 tx.execute_batch(POSTGRES_V2_SCHEMA)?;
+                tx.execute_batch(crate::store::AGENT_TYPES_TABLE_AND_SEED_SQL)?;
                 tx.execute(
                     "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
                     &[DbVal::Int(2)],
@@ -1060,6 +1078,18 @@ impl Db {
                 tx.execute(
                     "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
                     &[DbVal::Int(12)],
+                )?;
+            }
+            let v13_applied = tx.query_opt(
+                "SELECT version FROM schema_migrations WHERE version = ?1",
+                &[DbVal::Int(13)],
+                |row| row.get_i64(0),
+            )?;
+            if v13_applied.is_none() {
+                tx.execute_batch(crate::store::AGENT_TYPES_TABLE_AND_SEED_SQL)?;
+                tx.execute(
+                    "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
+                    &[DbVal::Int(13)],
                 )?;
             }
             Ok::<(), DbError>(())

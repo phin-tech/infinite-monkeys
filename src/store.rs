@@ -30,6 +30,44 @@ const PROJECT_COLUMNS: &str = "id, name, summary, spec, status, approval_status,
 const MILESTONE_COLUMNS: &str =
     "id, project, name, description, position, target_date, created_at, updated_at";
 
+const AGENT_TYPE_COLUMNS: &str = "id, label, bin, subcommand_json, model_flag, prompt_flag, \
+    ask_args_json, auto_edit_args_json, yolo_args_json, sandbox_off_args_json, effort_flag, \
+    mcp_approve_args_json, extra_args_json, created_at, updated_at";
+
+pub(crate) const AGENT_TYPES_TABLE_AND_SEED_SQL: &str = r#"
+    CREATE TABLE IF NOT EXISTS agent_types (
+        id TEXT PRIMARY KEY,
+        label TEXT NOT NULL,
+        bin TEXT NOT NULL,
+        subcommand_json TEXT NOT NULL DEFAULT '[]',
+        model_flag TEXT,
+        prompt_flag TEXT,
+        ask_args_json TEXT NOT NULL DEFAULT '[]',
+        auto_edit_args_json TEXT NOT NULL DEFAULT '[]',
+        yolo_args_json TEXT NOT NULL DEFAULT '[]',
+        sandbox_off_args_json TEXT NOT NULL DEFAULT '[]',
+        effort_flag TEXT,
+        mcp_approve_args_json TEXT NOT NULL DEFAULT '[]',
+        extra_args_json TEXT NOT NULL DEFAULT '[]',
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL
+    );
+    INSERT INTO agent_types (
+        id, label, bin, subcommand_json, model_flag, prompt_flag,
+        ask_args_json, auto_edit_args_json, yolo_args_json, sandbox_off_args_json,
+        effort_flag, mcp_approve_args_json, extra_args_json, created_at, updated_at
+    ) VALUES
+        ('claude', 'Claude Code', 'claude', '[]', '--model', NULL, '[]', '["--permission-mode","acceptEdits"]', '["--dangerously-skip-permissions"]', '[]', '--effort', '[]', '[]', 0, 0),
+        ('codex', 'Codex', 'codex', '[]', '--model', NULL, '[]', '["--full-auto"]', '["--dangerously-bypass-approvals-and-sandbox"]', '["--sandbox","danger-full-access"]', NULL, '[]', '[]', 0, 0),
+        ('gemini', 'Gemini CLI', 'gemini', '[]', '--model', NULL, '[]', '["--approval-mode","auto_edit"]', '["--yolo"]', '[]', NULL, '[]', '[]', 0, 0),
+        ('opencode', 'OpenCode', 'opencode', '["run"]', '--model', NULL, '[]', '["--auto"]', '["--auto"]', '[]', '--variant', '[]', '[]', 0, 0),
+        ('agy', 'Antigravity (agy)', 'agy', '[]', '--model', '-i', '[]', '["--mode","accept-edits"]', '["--dangerously-skip-permissions"]', '[]', '--effort', '[]', '[]', 0, 0),
+        ('pi', 'Pi', 'pi', '[]', '--model', NULL, '["--no-approve"]', '[]', '[]', '[]', '--thinking', '[]', '[]', 0, 0),
+        ('omp', 'Oh My Pi (omp)', 'omp', '[]', '--model', NULL, '["--approval-mode","always-ask"]', '["--approval-mode","write"]', '["--approval-mode","yolo"]', '[]', '--thinking', '[]', '[]', 0, 0),
+        ('cursor-agent', 'Cursor Agent', 'cursor-agent', '[]', '--model', NULL, '[]', '["--trust"]', '["--yolo"]', '["--sandbox","disabled"]', NULL, '["--approve-mcps"]', '[]', 0, 0)
+    ON CONFLICT (id) DO NOTHING;
+"#;
+
 const BASELINE_SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS issues (
         id TEXT PRIMARY KEY,
@@ -123,6 +161,37 @@ const V2_TABLES: &str = "
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS agent_types (
+        id TEXT PRIMARY KEY,
+        label TEXT NOT NULL,
+        bin TEXT NOT NULL,
+        subcommand_json TEXT NOT NULL DEFAULT '[]',
+        model_flag TEXT,
+        prompt_flag TEXT,
+        ask_args_json TEXT NOT NULL DEFAULT '[]',
+        auto_edit_args_json TEXT NOT NULL DEFAULT '[]',
+        yolo_args_json TEXT NOT NULL DEFAULT '[]',
+        sandbox_off_args_json TEXT NOT NULL DEFAULT '[]',
+        effort_flag TEXT,
+        mcp_approve_args_json TEXT NOT NULL DEFAULT '[]',
+        extra_args_json TEXT NOT NULL DEFAULT '[]',
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL
+    );
+    INSERT INTO agent_types (
+        id, label, bin, subcommand_json, model_flag, prompt_flag,
+        ask_args_json, auto_edit_args_json, yolo_args_json, sandbox_off_args_json,
+        effort_flag, mcp_approve_args_json, extra_args_json, created_at, updated_at
+    ) VALUES
+        ('claude', 'Claude Code', 'claude', '[]', '--model', NULL, '[]', '[\"--permission-mode\",\"acceptEdits\"]', '[\"--dangerously-skip-permissions\"]', '[]', '--effort', '[]', '[]', 0, 0),
+        ('codex', 'Codex', 'codex', '[]', '--model', NULL, '[]', '[\"--full-auto\"]', '[\"--dangerously-bypass-approvals-and-sandbox\"]', '[\"--sandbox\",\"danger-full-access\"]', NULL, '[]', '[]', 0, 0),
+        ('gemini', 'Gemini CLI', 'gemini', '[]', '--model', NULL, '[]', '[\"--approval-mode\",\"auto_edit\"]', '[\"--yolo\"]', '[]', NULL, '[]', '[]', 0, 0),
+        ('opencode', 'OpenCode', 'opencode', '[\"run\"]', '--model', NULL, '[]', '[\"--auto\"]', '[\"--auto\"]', '[]', '--variant', '[]', '[]', 0, 0),
+        ('agy', 'Antigravity (agy)', 'agy', '[]', '--model', '-i', '[]', '[\"--mode\",\"accept-edits\"]', '[\"--dangerously-skip-permissions\"]', '[]', '--effort', '[]', '[]', 0, 0),
+        ('pi', 'Pi', 'pi', '[]', '--model', NULL, '[\"--no-approve\"]', '[]', '[]', '[]', '--thinking', '[]', '[]', 0, 0),
+        ('omp', 'Oh My Pi (omp)', 'omp', '[]', '--model', NULL, '[\"--approval-mode\",\"always-ask\"]', '[\"--approval-mode\",\"write\"]', '[\"--approval-mode\",\"yolo\"]', '[]', '--thinking', '[]', '[]', 0, 0),
+        ('cursor-agent', 'Cursor Agent', 'cursor-agent', '[]', '--model', NULL, '[]', '[\"--trust\"]', '[\"--yolo\"]', '[\"--sandbox\",\"disabled\"]', NULL, '[\"--approve-mcps\"]', '[]', 0, 0)
+    ON CONFLICT (id) DO NOTHING;
     CREATE TABLE IF NOT EXISTS milestones (
         id TEXT PRIMARY KEY,
         project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -422,6 +491,71 @@ pub struct AgentProfilePatch {
     pub is_default_review: Option<bool>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentType {
+    pub id: String,
+    pub label: String,
+    pub bin: String,
+    pub subcommand: Vec<String>,
+    pub model_flag: Option<String>,
+    pub prompt_flag: Option<String>,
+    pub ask_args: Vec<String>,
+    pub auto_edit_args: Vec<String>,
+    pub yolo_args: Vec<String>,
+    pub sandbox_off_args: Vec<String>,
+    pub effort_flag: Option<String>,
+    pub mcp_approve_args: Vec<String>,
+    pub extra_args: Vec<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NewAgentType {
+    pub id: String,
+    pub label: String,
+    pub bin: String,
+    #[serde(default)]
+    pub subcommand: Vec<String>,
+    #[serde(default)]
+    pub model_flag: Option<String>,
+    #[serde(default)]
+    pub prompt_flag: Option<String>,
+    #[serde(default)]
+    pub ask_args: Vec<String>,
+    #[serde(default)]
+    pub auto_edit_args: Vec<String>,
+    #[serde(default)]
+    pub yolo_args: Vec<String>,
+    #[serde(default)]
+    pub sandbox_off_args: Vec<String>,
+    #[serde(default)]
+    pub effort_flag: Option<String>,
+    #[serde(default)]
+    pub mcp_approve_args: Vec<String>,
+    #[serde(default)]
+    pub extra_args: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AgentTypePatch {
+    pub label: Option<String>,
+    pub bin: Option<String>,
+    pub subcommand: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub model_flag: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub prompt_flag: Option<Option<String>>,
+    pub ask_args: Option<Vec<String>>,
+    pub auto_edit_args: Option<Vec<String>>,
+    pub yolo_args: Option<Vec<String>>,
+    pub sandbox_off_args: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub effort_flag: Option<Option<String>>,
+    pub mcp_approve_args: Option<Vec<String>>,
+    pub extra_args: Option<Vec<String>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Milestone {
     pub id: String,
@@ -583,6 +717,9 @@ impl Store {
         }
         if version < 12 {
             migrate_v12(&mut connection)?;
+        }
+        if version < 13 {
+            migrate_v13(&mut connection)?;
         }
         Ok(Store {
             db: Db::Sqlite(connection),
@@ -1753,6 +1890,171 @@ impl Store {
         }
         Ok(())
     }
+
+    /// Lists all declarative agent types ordered by id.
+    pub fn list_agent_types(&self) -> Result<Vec<AgentType>, WorkError> {
+        let rows = self.db.query_all(
+            &format!("SELECT {AGENT_TYPE_COLUMNS} FROM agent_types ORDER BY id ASC"),
+            &[],
+            agent_type_from_row,
+        )?;
+        Ok(rows)
+    }
+
+    /// Returns a single agent type by id.
+    pub fn agent_type(&self, id: &str) -> Result<AgentType, WorkError> {
+        self.db
+            .query_opt(
+                &format!("SELECT {AGENT_TYPE_COLUMNS} FROM agent_types WHERE id = ?1"),
+                &[id.into()],
+                agent_type_from_row,
+            )?
+            .ok_or_else(|| WorkError::NotFound(format!("agent type {id}")))
+    }
+
+    /// Creates a new declarative agent type.
+    pub fn create_agent_type(
+        &self,
+        input: &NewAgentType,
+        now: i64,
+    ) -> Result<AgentType, WorkError> {
+        let id = validate_agent_type_id(&input.id)?;
+        let label = require_non_empty(&input.label, "label")?;
+        let bin = require_non_empty(&input.bin, "bin")?;
+        let subcommand_json = encode_string_vec(&input.subcommand, "subcommand")?;
+        let model_flag = normalize_opt_string(input.model_flag.as_deref());
+        let prompt_flag = normalize_opt_string(input.prompt_flag.as_deref());
+        let ask_args_json = encode_string_vec(&input.ask_args, "ask_args")?;
+        let auto_edit_args_json = encode_string_vec(&input.auto_edit_args, "auto_edit_args")?;
+        let yolo_args_json = encode_string_vec(&input.yolo_args, "yolo_args")?;
+        let sandbox_off_args_json = encode_string_vec(&input.sandbox_off_args, "sandbox_off_args")?;
+        let effort_flag = normalize_opt_string(input.effort_flag.as_deref());
+        let mcp_approve_args_json = encode_string_vec(&input.mcp_approve_args, "mcp_approve_args")?;
+        let extra_args_json = encode_string_vec(&input.extra_args, "extra_args")?;
+
+        match self.db.execute(
+            "INSERT INTO agent_types (
+                id, label, bin, subcommand_json, model_flag, prompt_flag,
+                ask_args_json, auto_edit_args_json, yolo_args_json, sandbox_off_args_json,
+                effort_flag, mcp_approve_args_json, extra_args_json, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)",
+            &[
+                id.as_str().into(),
+                label.as_str().into(),
+                bin.as_str().into(),
+                subcommand_json.as_str().into(),
+                model_flag.as_deref().into(),
+                prompt_flag.as_deref().into(),
+                ask_args_json.as_str().into(),
+                auto_edit_args_json.as_str().into(),
+                yolo_args_json.as_str().into(),
+                sandbox_off_args_json.as_str().into(),
+                effort_flag.as_deref().into(),
+                mcp_approve_args_json.as_str().into(),
+                extra_args_json.as_str().into(),
+                now.into(),
+            ],
+        ) {
+            Ok(_) => self.agent_type(&id),
+            Err(error) if error.is_unique_violation() => {
+                Err(WorkError::Conflict(format!("agent type {id} already exists")))
+            }
+            Err(error) => Err(WorkError::Database(error)),
+        }
+    }
+
+    /// Updates an existing declarative agent type.
+    pub fn update_agent_type(
+        &self,
+        id: &str,
+        patch: &AgentTypePatch,
+        now: i64,
+    ) -> Result<AgentType, WorkError> {
+        let mut agent_type = self.agent_type(id)?;
+        if let Some(raw) = &patch.label {
+            agent_type.label = require_non_empty(raw, "label")?;
+        }
+        if let Some(raw) = &patch.bin {
+            agent_type.bin = require_non_empty(raw, "bin")?;
+        }
+        if let Some(values) = &patch.subcommand {
+            agent_type.subcommand = values.clone();
+        }
+        if let Some(raw) = &patch.model_flag {
+            agent_type.model_flag = normalize_opt_string(raw.as_deref());
+        }
+        if let Some(raw) = &patch.prompt_flag {
+            agent_type.prompt_flag = normalize_opt_string(raw.as_deref());
+        }
+        if let Some(values) = &patch.ask_args {
+            agent_type.ask_args = values.clone();
+        }
+        if let Some(values) = &patch.auto_edit_args {
+            agent_type.auto_edit_args = values.clone();
+        }
+        if let Some(values) = &patch.yolo_args {
+            agent_type.yolo_args = values.clone();
+        }
+        if let Some(values) = &patch.sandbox_off_args {
+            agent_type.sandbox_off_args = values.clone();
+        }
+        if let Some(raw) = &patch.effort_flag {
+            agent_type.effort_flag = normalize_opt_string(raw.as_deref());
+        }
+        if let Some(values) = &patch.mcp_approve_args {
+            agent_type.mcp_approve_args = values.clone();
+        }
+        if let Some(values) = &patch.extra_args {
+            agent_type.extra_args = values.clone();
+        }
+
+        let subcommand_json = encode_string_vec(&agent_type.subcommand, "subcommand")?;
+        let ask_args_json = encode_string_vec(&agent_type.ask_args, "ask_args")?;
+        let auto_edit_args_json = encode_string_vec(&agent_type.auto_edit_args, "auto_edit_args")?;
+        let yolo_args_json = encode_string_vec(&agent_type.yolo_args, "yolo_args")?;
+        let sandbox_off_args_json =
+            encode_string_vec(&agent_type.sandbox_off_args, "sandbox_off_args")?;
+        let mcp_approve_args_json =
+            encode_string_vec(&agent_type.mcp_approve_args, "mcp_approve_args")?;
+        let extra_args_json = encode_string_vec(&agent_type.extra_args, "extra_args")?;
+
+        self.db.execute(
+            "UPDATE agent_types SET
+                label = ?1, bin = ?2, subcommand_json = ?3, model_flag = ?4, prompt_flag = ?5,
+                ask_args_json = ?6, auto_edit_args_json = ?7, yolo_args_json = ?8,
+                sandbox_off_args_json = ?9, effort_flag = ?10, mcp_approve_args_json = ?11,
+                extra_args_json = ?12, updated_at = ?13
+             WHERE id = ?14",
+            &[
+                agent_type.label.as_str().into(),
+                agent_type.bin.as_str().into(),
+                subcommand_json.as_str().into(),
+                agent_type.model_flag.as_deref().into(),
+                agent_type.prompt_flag.as_deref().into(),
+                ask_args_json.as_str().into(),
+                auto_edit_args_json.as_str().into(),
+                yolo_args_json.as_str().into(),
+                sandbox_off_args_json.as_str().into(),
+                agent_type.effort_flag.as_deref().into(),
+                mcp_approve_args_json.as_str().into(),
+                extra_args_json.as_str().into(),
+                now.into(),
+                id.into(),
+            ],
+        )?;
+        self.agent_type(id)
+    }
+
+    /// Deletes a declarative agent type by id.
+    pub fn delete_agent_type(&self, id: &str) -> Result<(), WorkError> {
+        let deleted = self
+            .db
+            .execute("DELETE FROM agent_types WHERE id = ?1", &[id.into()])?;
+        if deleted == 0 {
+            return Err(WorkError::NotFound(format!("agent type {id}")));
+        }
+        Ok(())
+    }
 }
 
 fn migrate_v2(connection: &mut Connection) -> Result<(), WorkError> {
@@ -2028,6 +2330,37 @@ fn migrate_v12(connection: &mut Connection) -> Result<(), WorkError> {
     Ok(())
 }
 
+fn migrate_v13(connection: &mut Connection) -> Result<(), WorkError> {
+    let tx = connection.transaction()?;
+    tx.execute_batch(AGENT_TYPES_TABLE_AND_SEED_SQL)?;
+    tx.pragma_update(None, "user_version", 13)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn validate_agent_type_id(raw: &str) -> Result<String, WorkError> {
+    let id = require_non_empty(raw, "id")?;
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(WorkError::Invalid(format!(
+            "invalid id '{id}': must match [a-zA-Z0-9_-]+"
+        )));
+    }
+    Ok(id)
+}
+
+fn encode_string_vec(values: &[String], field: &str) -> Result<String, WorkError> {
+    serde_json::to_string(values)
+        .map_err(|error| WorkError::Invalid(format!("{field} could not be encoded: {error}")))
+}
+
+fn decode_string_vec(raw: String, field: &str) -> Result<Vec<String>, DbError> {
+    serde_json::from_str(&raw)
+        .map_err(|error| DbError::Message(format!("{field} could not be decoded: {error}")))
+}
+
 fn require_non_empty(raw: &str, field: &str) -> Result<String, WorkError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -2083,6 +2416,26 @@ fn agent_profile_from_row(row: &DbRow) -> Result<AgentProfile, DbError> {
         is_default_review: row.get_i64(8)? != 0,
         created_at: row.get_i64(9)?,
         updated_at: row.get_i64(10)?,
+    })
+}
+
+fn agent_type_from_row(row: &DbRow) -> Result<AgentType, DbError> {
+    Ok(AgentType {
+        id: row.get_string(0)?,
+        label: row.get_string(1)?,
+        bin: row.get_string(2)?,
+        subcommand: decode_string_vec(row.get_string(3)?, "subcommand_json")?,
+        model_flag: row.get_opt_string(4)?,
+        prompt_flag: row.get_opt_string(5)?,
+        ask_args: decode_string_vec(row.get_string(6)?, "ask_args_json")?,
+        auto_edit_args: decode_string_vec(row.get_string(7)?, "auto_edit_args_json")?,
+        yolo_args: decode_string_vec(row.get_string(8)?, "yolo_args_json")?,
+        sandbox_off_args: decode_string_vec(row.get_string(9)?, "sandbox_off_args_json")?,
+        effort_flag: row.get_opt_string(10)?,
+        mcp_approve_args: decode_string_vec(row.get_string(11)?, "mcp_approve_args_json")?,
+        extra_args: decode_string_vec(row.get_string(12)?, "extra_args_json")?,
+        created_at: row.get_i64(13)?,
+        updated_at: row.get_i64(14)?,
     })
 }
 
@@ -2420,8 +2773,9 @@ mod tests {
         // v8 adds workflow_steps.check_kind, v9 adds repo and default_branch to projects,
         // and v10 adds workflow_steps.sub_workflow_id and workflow_runs.parent_workflow_run_id,
         // and v11 adds projects.{spec_version, review_agent}, project_spec_revisions, and spec_comments,
-        // and v12 adds agent_profiles.
-        assert_eq!(v, 12);
+        // and v12 adds agent_profiles,
+        // and v13 adds agent_types with seeded built-in defaults.
+        assert_eq!(v, 13);
         store.health_check().unwrap();
 
         let issue = store.issue("WORK-old1").unwrap();
@@ -3215,6 +3569,150 @@ mod tests {
         ));
         assert!(matches!(
             store.delete_agent_profile(&p2.id),
+            Err(WorkError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn agent_type_seeds_crud_and_validation() {
+        let store = Store::in_memory().unwrap();
+
+        let seeded = store.list_agent_types().unwrap();
+        let seeded_ids: Vec<&str> = seeded.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(
+            seeded_ids,
+            vec![
+                "agy",
+                "claude",
+                "codex",
+                "cursor-agent",
+                "gemini",
+                "omp",
+                "opencode",
+                "pi",
+            ]
+        );
+
+        let opencode = store.agent_type("opencode").unwrap();
+        assert_eq!(opencode.label, "OpenCode");
+        assert_eq!(opencode.subcommand, vec!["run"]);
+        assert_eq!(opencode.effort_flag.as_deref(), Some("--variant"));
+
+        let cursor = store.agent_type("cursor-agent").unwrap();
+        assert_eq!(cursor.sandbox_off_args, vec!["--sandbox", "disabled"]);
+        assert_eq!(cursor.mcp_approve_args, vec!["--approve-mcps"]);
+
+        let agy = store.agent_type("agy").unwrap();
+        assert_eq!(agy.prompt_flag.as_deref(), Some("-i"));
+        assert_eq!(agy.auto_edit_args, vec!["--mode", "accept-edits"]);
+
+        // Create.
+        let created = store
+            .create_agent_type(
+                &NewAgentType {
+                    id: "custom_agent-1".to_string(),
+                    label: "Custom Agent".to_string(),
+                    bin: "custom-cli".to_string(),
+                    subcommand: vec!["chat".to_string()],
+                    model_flag: Some("-m".to_string()),
+                    prompt_flag: Some("-p".to_string()),
+                    ask_args: vec!["--ask".to_string()],
+                    auto_edit_args: vec!["--auto".to_string()],
+                    yolo_args: vec!["--yolo".to_string()],
+                    sandbox_off_args: vec!["--no-sandbox".to_string()],
+                    effort_flag: Some("--effort".to_string()),
+                    mcp_approve_args: vec!["--yes-mcp".to_string()],
+                    extra_args: vec!["--verbose".to_string()],
+                },
+                100,
+            )
+            .unwrap();
+        assert_eq!(created.id, "custom_agent-1");
+        assert_eq!(created.created_at, 100);
+        assert_eq!(created.updated_at, 100);
+
+        // Duplicate id returns Conflict.
+        assert!(matches!(
+            store.create_agent_type(
+                &NewAgentType {
+                    id: "custom_agent-1".to_string(),
+                    label: "Dup".to_string(),
+                    bin: "dup".to_string(),
+                    ..NewAgentType::default()
+                },
+                150,
+            ),
+            Err(WorkError::Conflict(_))
+        ));
+
+        // Update with double_option clearing nullable fields.
+        let updated = store
+            .update_agent_type(
+                "custom_agent-1",
+                &AgentTypePatch {
+                    label: Some("Updated Agent".to_string()),
+                    model_flag: Some(None),
+                    prompt_flag: Some(Some("--prompt".to_string())),
+                    extra_args: Some(vec![]),
+                    ..AgentTypePatch::default()
+                },
+                200,
+            )
+            .unwrap();
+        assert_eq!(updated.label, "Updated Agent");
+        assert_eq!(updated.model_flag, None);
+        assert_eq!(updated.prompt_flag.as_deref(), Some("--prompt"));
+        assert_eq!(updated.extra_args, Vec::<String>::new());
+        assert_eq!(updated.updated_at, 200);
+
+        // Validation errors.
+        for bad_id in ["", "   ", "has space", "bad/id", "dot.id"] {
+            assert!(matches!(
+                store.create_agent_type(
+                    &NewAgentType {
+                        id: bad_id.to_string(),
+                        label: "Bad".to_string(),
+                        bin: "bad".to_string(),
+                        ..NewAgentType::default()
+                    },
+                    300,
+                ),
+                Err(WorkError::Invalid(_))
+            ));
+        }
+        assert!(matches!(
+            store.create_agent_type(
+                &NewAgentType {
+                    id: "ok-id".to_string(),
+                    label: "   ".to_string(),
+                    bin: "ok".to_string(),
+                    ..NewAgentType::default()
+                },
+                300,
+            ),
+            Err(WorkError::Invalid(_))
+        ));
+        assert!(matches!(
+            store.create_agent_type(
+                &NewAgentType {
+                    id: "ok-id".to_string(),
+                    label: "Ok".to_string(),
+                    bin: " ".to_string(),
+                    ..NewAgentType::default()
+                },
+                300,
+            ),
+            Err(WorkError::Invalid(_))
+        ));
+
+        // Delete.
+        store.delete_agent_type("custom_agent-1").unwrap();
+        assert!(matches!(
+            store.agent_type("custom_agent-1"),
+            Err(WorkError::NotFound(_))
+        ));
+        assert!(matches!(
+            store.delete_agent_type("custom_agent-1"),
             Err(WorkError::NotFound(_))
         ));
     }

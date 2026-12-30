@@ -3,20 +3,184 @@
   import type {
     AgentProfile,
     AgentProfilePatch,
+    AgentType,
+    AgentTypePatch,
     EffortLevel,
     NewAgentProfile,
+    NewAgentType,
     PermissionMode,
     PluginInfo,
     SandboxMode,
   } from "../lib/types";
 
+  const DEFAULT_AGENT_TYPES: AgentType[] = [
+    {
+      id: "claude",
+      label: "Claude Code",
+      bin: "claude",
+      subcommand: [],
+      model_flag: null,
+      prompt_flag: null,
+      ask_args: [],
+      auto_edit_args: [],
+      yolo_args: [],
+      sandbox_off_args: [],
+      effort_flag: null,
+      mcp_approve_args: [],
+      extra_args: [],
+      created_at: 0,
+      updated_at: 0,
+    },
+    {
+      id: "codex",
+      label: "Codex",
+      bin: "codex",
+      subcommand: [],
+      model_flag: null,
+      prompt_flag: null,
+      ask_args: [],
+      auto_edit_args: [],
+      yolo_args: [],
+      sandbox_off_args: [],
+      effort_flag: null,
+      mcp_approve_args: [],
+      extra_args: [],
+      created_at: 0,
+      updated_at: 0,
+    },
+    {
+      id: "gemini",
+      label: "Gemini CLI",
+      bin: "gemini",
+      subcommand: [],
+      model_flag: null,
+      prompt_flag: null,
+      ask_args: [],
+      auto_edit_args: [],
+      yolo_args: [],
+      sandbox_off_args: [],
+      effort_flag: null,
+      mcp_approve_args: [],
+      extra_args: [],
+      created_at: 0,
+      updated_at: 0,
+    },
+    {
+      id: "opencode",
+      label: "OpenCode",
+      bin: "opencode",
+      subcommand: [],
+      model_flag: null,
+      prompt_flag: null,
+      ask_args: [],
+      auto_edit_args: [],
+      yolo_args: [],
+      sandbox_off_args: [],
+      effort_flag: null,
+      mcp_approve_args: [],
+      extra_args: [],
+      created_at: 0,
+      updated_at: 0,
+    },
+    {
+      id: "agy",
+      label: "Antigravity (agy)",
+      bin: "agy",
+      subcommand: [],
+      model_flag: null,
+      prompt_flag: null,
+      ask_args: [],
+      auto_edit_args: [],
+      yolo_args: [],
+      sandbox_off_args: [],
+      effort_flag: null,
+      mcp_approve_args: [],
+      extra_args: [],
+      created_at: 0,
+      updated_at: 0,
+    },
+    {
+      id: "pi",
+      label: "Pi",
+      bin: "pi",
+      subcommand: [],
+      model_flag: null,
+      prompt_flag: null,
+      ask_args: [],
+      auto_edit_args: [],
+      yolo_args: [],
+      sandbox_off_args: [],
+      effort_flag: null,
+      mcp_approve_args: [],
+      extra_args: [],
+      created_at: 0,
+      updated_at: 0,
+    },
+    {
+      id: "omp",
+      label: "Oh My Pi (omp)",
+      bin: "omp",
+      subcommand: [],
+      model_flag: null,
+      prompt_flag: null,
+      ask_args: [],
+      auto_edit_args: [],
+      yolo_args: [],
+      sandbox_off_args: [],
+      effort_flag: null,
+      mcp_approve_args: [],
+      extra_args: [],
+      created_at: 0,
+      updated_at: 0,
+    },
+    {
+      id: "cursor-agent",
+      label: "Cursor Agent",
+      bin: "cursor-agent",
+      subcommand: [],
+      model_flag: null,
+      prompt_flag: null,
+      ask_args: [],
+      auto_edit_args: [],
+      yolo_args: [],
+      sandbox_off_args: [],
+      effort_flag: null,
+      mcp_approve_args: [],
+      extra_args: [],
+      created_at: 0,
+      updated_at: 0,
+    },
+  ];
+
   let profiles = $state<AgentProfile[]>([]);
+  let agentTypes = $state<AgentType[]>(DEFAULT_AGENT_TYPES);
+  let usingFallbackAgentTypes = $state(false);
   let plugins = $state<PluginInfo[]>([]);
   let loading = $state(false);
   let saving = $state(false);
   let deletingId = $state<string | null>(null);
   let error = $state("");
   let notice = $state("");
+
+  // Agent Type form state
+  let showAgentTypeForm = $state(false);
+  let editingAgentTypeId = $state<string | null>(null);
+  let savingAgentType = $state(false);
+  let deletingAgentTypeId = $state<string | null>(null);
+  let agentTypeError = $state("");
+  let atId = $state("");
+  let atLabel = $state("");
+  let atBin = $state("");
+  let atSubcommand = $state("");
+  let atModelFlag = $state("");
+  let atPromptFlag = $state("");
+  let atEffortFlag = $state("");
+  let atMcpApproveArgs = $state("");
+  let atAskArgs = $state("");
+  let atAutoEditArgs = $state("");
+  let atYoloArgs = $state("");
+  let atSandboxOffArgs = $state("");
+  let atExtraArgs = $state("");
 
   // Create / Edit form state
   let editingId = $state<string | null>(null);
@@ -89,13 +253,63 @@
     error = "";
   }
 
+  function parseArgs(raw: string): string[] {
+    return raw
+      .split(/[\s,]+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+  }
+
+  function formatArgs(args: string[]): string {
+    return args.join(" ");
+  }
+
+  function resetAgentTypeForm(close = false) {
+    editingAgentTypeId = null;
+    atId = "";
+    atLabel = "";
+    atBin = "";
+    atSubcommand = "";
+    atModelFlag = "";
+    atPromptFlag = "";
+    atEffortFlag = "";
+    atMcpApproveArgs = "";
+    atAskArgs = "";
+    atAutoEditArgs = "";
+    atYoloArgs = "";
+    atSandboxOffArgs = "";
+    atExtraArgs = "";
+    agentTypeError = "";
+    if (close) showAgentTypeForm = false;
+  }
+
+  function startEditAgentType(at: AgentType) {
+    editingAgentTypeId = at.id;
+    atId = at.id;
+    atLabel = at.label;
+    atBin = at.bin;
+    atSubcommand = formatArgs(at.subcommand);
+    atModelFlag = at.model_flag ?? "";
+    atPromptFlag = at.prompt_flag ?? "";
+    atEffortFlag = at.effort_flag ?? "";
+    atMcpApproveArgs = formatArgs(at.mcp_approve_args);
+    atAskArgs = formatArgs(at.ask_args);
+    atAutoEditArgs = formatArgs(at.auto_edit_args);
+    atYoloArgs = formatArgs(at.yolo_args);
+    atSandboxOffArgs = formatArgs(at.sandbox_off_args);
+    atExtraArgs = formatArgs(at.extra_args);
+    agentTypeError = "";
+    showAgentTypeForm = true;
+  }
+
   async function loadAll() {
     loading = true;
     error = "";
     try {
-      const [profilesRes, pluginsRes] = await Promise.allSettled([
+      const [profilesRes, pluginsRes, agentTypesRes] = await Promise.allSettled([
         api<AgentProfile[]>("GET", "/agent-profiles"),
         api<PluginInfo[]>("GET", "/plugins"),
+        api<AgentType[]>("GET", "/agent-types"),
       ]);
       if (profilesRes.status === "fulfilled") {
         profiles = Array.isArray(profilesRes.value) ? profilesRes.value : [];
@@ -106,10 +320,93 @@
         pluginsRes.status === "fulfilled" && Array.isArray(pluginsRes.value)
           ? pluginsRes.value
           : [];
+      if (
+        agentTypesRes.status === "fulfilled" &&
+        Array.isArray(agentTypesRes.value) &&
+        agentTypesRes.value.length > 0
+      ) {
+        agentTypes = agentTypesRes.value;
+        usingFallbackAgentTypes = false;
+      } else {
+        agentTypes = DEFAULT_AGENT_TYPES;
+        usingFallbackAgentTypes = true;
+      }
     } catch (err) {
       error = err instanceof Error ? err.message : String(err);
     } finally {
       loading = false;
+    }
+  }
+
+  async function handleAgentTypeSubmit(event: SubmitEvent) {
+    event.preventDefault();
+    const trimmedId = atId.trim();
+    const trimmedLabel = atLabel.trim();
+    const trimmedBin = atBin.trim();
+    if (!trimmedId || !trimmedLabel || !trimmedBin) {
+      agentTypeError = "ID, label, and binary are required.";
+      return;
+    }
+
+    savingAgentType = true;
+    agentTypeError = "";
+    try {
+      const common = {
+        label: trimmedLabel,
+        bin: trimmedBin,
+        subcommand: parseArgs(atSubcommand),
+        model_flag: atModelFlag.trim() || null,
+        prompt_flag: atPromptFlag.trim() || null,
+        effort_flag: atEffortFlag.trim() || null,
+        mcp_approve_args: parseArgs(atMcpApproveArgs),
+        ask_args: parseArgs(atAskArgs),
+        auto_edit_args: parseArgs(atAutoEditArgs),
+        yolo_args: parseArgs(atYoloArgs),
+        sandbox_off_args: parseArgs(atSandboxOffArgs),
+        extra_args: parseArgs(atExtraArgs),
+      };
+
+      if (editingAgentTypeId) {
+        const patch: AgentTypePatch = common;
+        await api<AgentType>(
+          "PATCH",
+          `/agent-types/${encodeURIComponent(editingAgentTypeId)}`,
+          patch,
+        );
+        showNotice(`Updated agent type "${trimmedId}".`);
+      } else {
+        const payload: NewAgentType = { id: trimmedId, ...common };
+        await api<AgentType>("POST", "/agent-types", payload);
+        showNotice(`Created agent type "${trimmedId}".`);
+      }
+      resetAgentTypeForm(true);
+      await loadAll();
+    } catch (err) {
+      agentTypeError = err instanceof Error ? err.message : String(err);
+    } finally {
+      savingAgentType = false;
+    }
+  }
+
+  async function handleDeleteAgentType(at: AgentType) {
+    const confirmed = window.confirm(
+      `Delete agent type "${at.label}" (${at.id})? Profiles using this agent name will lose its CLI definition.`,
+    );
+    if (!confirmed) return;
+
+    deletingAgentTypeId = at.id;
+    agentTypeError = "";
+    try {
+      await api("DELETE", `/agent-types/${encodeURIComponent(at.id)}`);
+      if (editingAgentTypeId === at.id) {
+        resetAgentTypeForm(true);
+      }
+      showNotice(`Deleted agent type "${at.id}".`);
+      await loadAll();
+    } catch (err) {
+      agentTypeError = err instanceof Error ? err.message : String(err);
+    } finally {
+      deletingAgentTypeId = null;
     }
   }
 
@@ -196,7 +493,8 @@
   }
 </script>
 
-<div class="view settings-layout">
+<div class="view stack" style="gap: 28px;">
+  <div class="settings-layout">
   <section class="stack" style="gap: 12px; min-width: 0;">
     <div class="between">
       <div>
@@ -332,14 +630,9 @@
             bind:value={agent}
           />
           <datalist id="imk-agent-names">
-            <option value="claude">Claude Code</option>
-            <option value="codex">Codex</option>
-            <option value="gemini">Gemini CLI</option>
-            <option value="opencode">OpenCode</option>
-            <option value="agy">Antigravity (agy)</option>
-            <option value="pi">Pi</option>
-            <option value="omp">Oh My Pi (omp)</option>
-            <option value="cursor-agent">Cursor Agent</option>
+            {#each agentTypes as at (at.id)}
+              <option value={at.id}>{at.label}</option>
+            {/each}
           </datalist>
         </label>
 
@@ -418,6 +711,266 @@
       </div>
     </form>
   </aside>
+  </div>
+
+  <section class="stack agent-types-section" style="gap: 12px; min-width: 0;">
+    <div class="between">
+      <div>
+        <h3 style="font-size: 16px;">Agent Types (CLI definitions)</h3>
+        <p class="meta" style="margin: 2px 0 0;">
+          Server-backed CLI binaries and flag templates used by runner plugins and profile suggestions.
+          {#if usingFallbackAgentTypes}
+            <span>Showing built-in defaults (no server definitions returned).</span>
+          {/if}
+        </p>
+      </div>
+      <div class="row" style="gap: 6px;">
+        <button
+          type="button"
+          class="small"
+          onclick={() => {
+            if (showAgentTypeForm && !editingAgentTypeId) {
+              resetAgentTypeForm(true);
+            } else {
+              resetAgentTypeForm(false);
+              showAgentTypeForm = true;
+            }
+          }}
+        >
+          {showAgentTypeForm && !editingAgentTypeId ? "Close form" : "+ New agent type"}
+        </button>
+      </div>
+    </div>
+
+    {#if agentTypeError}
+      <div class="error" role="alert" style="margin: 0;">{agentTypeError}</div>
+    {/if}
+
+    {#if showAgentTypeForm}
+      <form class="panel stack" style="gap: 10px;" onsubmit={handleAgentTypeSubmit}>
+        <div class="between">
+          <strong style="font-size: 14px;">
+            {editingAgentTypeId ? `Edit Agent Type: ${editingAgentTypeId}` : "New Agent Type"}
+          </strong>
+          <button
+            type="button"
+            class="small ghost"
+            onclick={() => resetAgentTypeForm(true)}
+          >
+            Cancel
+          </button>
+        </div>
+
+        <div class="grid-3">
+          <label class="field">
+            ID
+            <input
+              type="text"
+              required
+              disabled={editingAgentTypeId !== null}
+              placeholder="claude"
+              bind:value={atId}
+            />
+          </label>
+          <label class="field">
+            Label
+            <input
+              type="text"
+              required
+              placeholder="Claude Code"
+              bind:value={atLabel}
+            />
+          </label>
+          <label class="field">
+            Binary
+            <input
+              type="text"
+              required
+              placeholder="claude"
+              bind:value={atBin}
+            />
+          </label>
+        </div>
+
+        <div class="grid-3">
+          <label class="field">
+            Subcommand
+            <input
+              type="text"
+              placeholder="exec (space or comma separated)"
+              bind:value={atSubcommand}
+            />
+          </label>
+          <label class="field">
+            Model flag
+            <input
+              type="text"
+              placeholder="--model"
+              bind:value={atModelFlag}
+            />
+          </label>
+          <label class="field">
+            Prompt flag
+            <input
+              type="text"
+              placeholder="-p"
+              bind:value={atPromptFlag}
+            />
+          </label>
+        </div>
+
+        <div class="grid-3">
+          <label class="field">
+            Effort flag
+            <input
+              type="text"
+              placeholder="--effort"
+              bind:value={atEffortFlag}
+            />
+          </label>
+          <label class="field">
+            MCP approve args
+            <input
+              type="text"
+              placeholder="--allowedTools mcp__imk"
+              bind:value={atMcpApproveArgs}
+            />
+          </label>
+          <label class="field">
+            Extra args
+            <input
+              type="text"
+              placeholder="--verbose"
+              bind:value={atExtraArgs}
+            />
+          </label>
+        </div>
+
+        <div class="grid-2">
+          <label class="field">
+            Ask mode args
+            <input
+              type="text"
+              placeholder="space or comma separated"
+              bind:value={atAskArgs}
+            />
+          </label>
+          <label class="field">
+            Auto-edit mode args
+            <input
+              type="text"
+              placeholder="--permission-mode acceptEdits"
+              bind:value={atAutoEditArgs}
+            />
+          </label>
+          <label class="field">
+            Yolo mode args
+            <input
+              type="text"
+              placeholder="--dangerously-skip-permissions"
+              bind:value={atYoloArgs}
+            />
+          </label>
+          <label class="field">
+            Sandbox off args
+            <input
+              type="text"
+              placeholder="--no-sandbox"
+              bind:value={atSandboxOffArgs}
+            />
+          </label>
+        </div>
+
+        <div class="row" style="gap: 8px; margin-top: 2px;">
+          <button type="submit" class="primary small" disabled={savingAgentType}>
+            {#if savingAgentType}
+              Saving…
+            {:else if editingAgentTypeId}
+              Save agent type
+            {:else}
+              Create agent type
+            {/if}
+          </button>
+          <button
+            type="button"
+            class="small"
+            disabled={savingAgentType}
+            onclick={() => resetAgentTypeForm(true)}
+          >
+            Cancel
+          </button>
+        </div>
+      </form>
+    {/if}
+
+    <div class="agent-types-grid">
+      {#each agentTypes as at (at.id)}
+        <div class="panel profile-card" class:editing={editingAgentTypeId === at.id}>
+          <div class="between" style="align-items: flex-start; gap: 10px;">
+            <div style="min-width: 0;">
+              <div class="row" style="gap: 6px;">
+                <strong class="profile-label">{at.label}</strong>
+                <span class="pill mono">{at.id}</span>
+              </div>
+              <div class="meta mono" style="margin-top: 2px;">
+                bin: {at.bin}{#if at.subcommand.length > 0} {at.subcommand.join(" ")}{/if}{#if at.updated_at > 0} · updated {formatTime(at.updated_at)}{/if}
+              </div>
+            </div>
+            <div class="row" style="gap: 6px; flex: none;">
+              <button
+                type="button"
+                class="small"
+                onclick={() => startEditAgentType(at)}
+              >
+                Edit
+              </button>
+              <button
+                type="button"
+                class="small danger"
+                disabled={deletingAgentTypeId === at.id}
+                onclick={() => void handleDeleteAgentType(at)}
+              >
+                {deletingAgentTypeId === at.id ? "Deleting…" : "Delete"}
+              </button>
+            </div>
+          </div>
+
+          <div class="row profile-badges">
+            {#if at.model_flag}
+              <span class="pill mono">model: {at.model_flag}</span>
+            {/if}
+            {#if at.prompt_flag}
+              <span class="pill mono">prompt: {at.prompt_flag}</span>
+            {/if}
+            {#if at.effort_flag}
+              <span class="pill mono">effort: {at.effort_flag}</span>
+            {/if}
+            {#if at.mcp_approve_args.length > 0}
+              <span class="pill info mono">mcp: {at.mcp_approve_args.join(" ")}</span>
+            {/if}
+            {#if at.ask_args.length > 0}
+              <span class="pill mono">ask: {at.ask_args.join(" ")}</span>
+            {/if}
+            {#if at.auto_edit_args.length > 0}
+              <span class="pill accent mono">auto_edit: {at.auto_edit_args.join(" ")}</span>
+            {/if}
+            {#if at.yolo_args.length > 0}
+              <span class="pill warn mono">yolo: {at.yolo_args.join(" ")}</span>
+            {/if}
+            {#if at.sandbox_off_args.length > 0}
+              <span class="pill warn mono">sandbox_off: {at.sandbox_off_args.join(" ")}</span>
+            {/if}
+            {#if at.extra_args.length > 0}
+              <span class="pill mono">extra: {at.extra_args.join(" ")}</span>
+            {/if}
+            {#if !at.model_flag && !at.prompt_flag && !at.effort_flag && at.mcp_approve_args.length === 0 && at.ask_args.length === 0 && at.auto_edit_args.length === 0 && at.yolo_args.length === 0 && at.sandbox_off_args.length === 0 && at.extra_args.length === 0}
+              <span class="meta" style="font-size: 12px;">No custom CLI flags configured.</span>
+            {/if}
+          </div>
+        </div>
+      {/each}
+    </div>
+  </section>
 </div>
 
 <style>
@@ -458,8 +1011,25 @@
     font-size: 12.5px;
     line-height: 1.4;
   }
+  .agent-types-section {
+    border-top: 1px solid var(--border);
+    padding-top: 20px;
+  }
+  .agent-types-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+    gap: 10px;
+  }
+  .grid-3 {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+  }
   @media (max-width: 900px) {
     .settings-layout {
+      grid-template-columns: 1fr;
+    }
+    .grid-3 {
       grid-template-columns: 1fr;
     }
   }

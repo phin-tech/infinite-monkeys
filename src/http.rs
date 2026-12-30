@@ -8,8 +8,8 @@ use crate::automation::{self, FinishRunInput, Run, ScheduleInput, SchedulePatch,
 use crate::plan::{self, AddStepsInput, CompleteStepInput, CreatePlanInput, PlanCounts};
 use crate::state::{ApprovalStatus, IssueState, LinkKind, RunOutcome, RunStatus};
 use crate::store::{
-    AgentProfilePatch, IssueDraft, IssuePatch, NewAgentProfile, Project, ProjectPatch, Store,
-    WorkError,
+    AgentProfilePatch, AgentTypePatch, IssueDraft, IssuePatch, NewAgentProfile, NewAgentType,
+    Project, ProjectPatch, Store, WorkError,
 };
 use crate::webhooks::{self, WebhookHeaders, WebhookInput, WebhookPatch};
 
@@ -797,6 +797,34 @@ pub fn handle_with_query_with_auth(
         }),
         ("DELETE", ["agent-profiles", id]) => store
             .delete_agent_profile(id)
+            .map(|()| (204, json!(null)))
+            .map_err(Failure::Work),
+
+        // ---------------------------------------------------------------------
+        // Agent Types
+        // ---------------------------------------------------------------------
+        ("GET", ["agent-types"]) => store
+            .list_agent_types()
+            .map(|types| (200, json!(types)))
+            .map_err(Failure::Work),
+        ("POST", ["agent-types"]) => parse::<NewAgentType>(body).and_then(|input| {
+            store
+                .create_agent_type(&input, now)
+                .map(|agent_type| (201, json!(agent_type)))
+                .map_err(Failure::Work)
+        }),
+        ("GET", ["agent-types", id]) => store
+            .agent_type(id)
+            .map(|agent_type| (200, json!(agent_type)))
+            .map_err(Failure::Work),
+        ("PATCH", ["agent-types", id]) => parse::<AgentTypePatch>(body).and_then(|patch| {
+            store
+                .update_agent_type(id, &patch, now)
+                .map(|agent_type| (200, json!(agent_type)))
+                .map_err(Failure::Work)
+        }),
+        ("DELETE", ["agent-types", id]) => store
+            .delete_agent_type(id)
             .map(|()| (204, json!(null)))
             .map_err(Failure::Work),
 
@@ -2122,6 +2150,59 @@ mod tests {
         assert_eq!(deleted.status, 204);
 
         let missing = call(&store, "GET", &format!("/agent-profiles/{id}"), &token, "");
+        assert_eq!(missing.status, 404);
+    }
+
+    #[test]
+    fn agent_types_http_crud_and_seeded_defaults() {
+        let (store, token, _) = setup();
+
+        let listed = call(&store, "GET", "/agent-types", &token, "");
+        assert_eq!(listed.status, 200);
+        let items = listed.body.as_array().unwrap();
+        assert_eq!(items.len(), 8);
+
+        let created = call(
+            &store,
+            "POST",
+            "/agent-types",
+            &token,
+            r#"{"id":"my-agent","label":"My Agent","bin":"my-agent","subcommand":["run"],"model_flag":"--model","auto_edit_args":["--auto"]}"#,
+        );
+        assert_eq!(created.status, 201);
+        assert_eq!(created.body["id"], "my-agent");
+        assert_eq!(created.body["subcommand"], json!(["run"]));
+        assert_eq!(created.body["auto_edit_args"], json!(["--auto"]));
+
+        let fetched = call(&store, "GET", "/agent-types/my-agent", &token, "");
+        assert_eq!(fetched.status, 200);
+        assert_eq!(fetched.body["label"], "My Agent");
+
+        let patched = call(
+            &store,
+            "PATCH",
+            "/agent-types/my-agent",
+            &token,
+            r#"{"label":"My Renamed Agent","model_flag":null,"effort_flag":"--effort"}"#,
+        );
+        assert_eq!(patched.status, 200);
+        assert_eq!(patched.body["label"], "My Renamed Agent");
+        assert!(patched.body["model_flag"].is_null());
+        assert_eq!(patched.body["effort_flag"], "--effort");
+
+        let invalid = call(
+            &store,
+            "POST",
+            "/agent-types",
+            &token,
+            r#"{"id":"bad id!","label":"Bad","bin":"bad"}"#,
+        );
+        assert_eq!(invalid.status, 400);
+
+        let deleted = call(&store, "DELETE", "/agent-types/my-agent", &token, "");
+        assert_eq!(deleted.status, 204);
+
+        let missing = call(&store, "GET", "/agent-types/my-agent", &token, "");
         assert_eq!(missing.status, 404);
     }
 }

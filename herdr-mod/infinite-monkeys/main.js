@@ -143,15 +143,16 @@ export default class InfiniteMonkeysMod extends View {
     cx.spawn(async (spawnCx) => {
       try {
         const opts = { token: this.token };
-        const [projects, runs, profiles, plugins] = await Promise.all([
+        const [projects, runs, profiles, plugins, agentTypes] = await Promise.all([
           fetchJson(`${base}/projects`, opts),
           fetchJson(`${base}/runs?limit=40`, opts),
           fetchJson(`${base}/agent-profiles`, opts).catch(() => []),
           fetchJson(`${base}/plugins`, opts).catch(() => []),
+          fetchJson(`${base}/agent-types`, opts).catch(() => []),
         ]);
         this.state = applySnapshot(
           this.state,
-          { projects, runs, profiles, plugins },
+          { projects, runs, profiles, plugins, agentTypes },
           { seq, startedAtMutation },
         );
       } catch (err) {
@@ -254,6 +255,7 @@ export default class InfiniteMonkeysMod extends View {
     const options = {
       cwd: activeSpace?.folder || undefined,
       machine: activeSpace?.machine || undefined,
+      agentTypes: this.state.agentTypes,
     };
 
     if (this.demo) {

@@ -180,3 +180,61 @@ test("describeRun and profileLabel return human-readable titles and labels", () 
   assert.equal(info.title, "Spec review & plugin runner");
   assert.equal(info.subtitle, "Plan review · Claude Opus (Herdr)");
 });
+
+test("server-defined agentTypes override flags including mcp_approve_args and prompt_flag", () => {
+  const customTypes = [
+    {
+      id: "amp",
+      label: "Amp",
+      bin: "amp-cli",
+      subcommand: ["exec"],
+      model_flag: "-m",
+      prompt_flag: "-p",
+      ask_args: ["--ask"],
+      auto_edit_args: ["--auto-edit"],
+      yolo_args: ["--dangerously-allow-all"],
+      sandbox_off_args: ["--no-sandbox"],
+      effort_flag: "--effort",
+      mcp_approve_args: ["--approve-mcps"],
+      extra_args: ["--no-banner"],
+    },
+  ];
+  const profile = {
+    agent: "amp",
+    model: "amp-fast",
+    permission_mode: "yolo",
+    sandbox: "off",
+    effort: "high",
+  };
+  assert.deepEqual(agentCliFlags(profile, customTypes), [
+    "-m",
+    "amp-fast",
+    "--dangerously-allow-all",
+    "--no-sandbox",
+    "--effort",
+    "high",
+    "--approve-mcps",
+    "--no-banner",
+  ]);
+  const args = buildHcLaunchArgs(
+    { id: "RUN-7", trigger_kind: "cron", prompt: "Do work" },
+    profile,
+    null,
+    { agentTypes: customTypes },
+  );
+  const sep = args.indexOf("--");
+  assert.deepEqual(args.slice(sep + 1), [
+    "amp-cli",
+    "exec",
+    "-m",
+    "amp-fast",
+    "--dangerously-allow-all",
+    "--no-sandbox",
+    "--effort",
+    "high",
+    "--approve-mcps",
+    "--no-banner",
+    "-p",
+    "Do work",
+  ]);
+});

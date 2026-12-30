@@ -28,6 +28,7 @@ export default defineConfig({
       "/webhooks": apiTarget,
       "/plugins": apiTarget,
       "/agent-profiles": apiTarget,
+      "/agent-types": apiTarget,
       "/mcp": apiTarget,
     },
   },

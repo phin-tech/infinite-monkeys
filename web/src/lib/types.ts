@@ -433,6 +433,55 @@ export interface AgentProfilePatch {
   is_default_review?: boolean;
 }
 
+export interface AgentType {
+  id: string;
+  label: string;
+  bin: string;
+  subcommand: string[];
+  model_flag: string | null;
+  prompt_flag: string | null;
+  ask_args: string[];
+  auto_edit_args: string[];
+  yolo_args: string[];
+  sandbox_off_args: string[];
+  effort_flag: string | null;
+  mcp_approve_args: string[];
+  extra_args: string[];
+  created_at: number;
+  updated_at: number;
+}
+
+export interface NewAgentType {
+  id: string;
+  label: string;
+  bin: string;
+  subcommand?: string[];
+  model_flag?: string | null;
+  prompt_flag?: string | null;
+  ask_args?: string[];
+  auto_edit_args?: string[];
+  yolo_args?: string[];
+  sandbox_off_args?: string[];
+  effort_flag?: string | null;
+  mcp_approve_args?: string[];
+  extra_args?: string[];
+}
+
+export interface AgentTypePatch {
+  label?: string;
+  bin?: string;
+  subcommand?: string[];
+  model_flag?: string | null;
+  prompt_flag?: string | null;
+  ask_args?: string[];
+  auto_edit_args?: string[];
+  yolo_args?: string[];
+  sandbox_off_args?: string[];
+  effort_flag?: string | null;
+  mcp_approve_args?: string[];
+  extra_args?: string[];
+}
+
 export interface CheckboxItem {
   index: number;
   ticked: boolean;
