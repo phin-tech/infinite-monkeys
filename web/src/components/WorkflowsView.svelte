@@ -333,6 +333,7 @@
   // Server state
   let workflows = $state<WorkflowDetail[]>([]);
   let workflowRuns = $state<WorkflowRun[]>([]);
+  let editMode = $state(false);
   let wfRunDetail = $state<WorkflowRunDetail | null>(null);
   let fetchedRunWorkflow = $state<WorkflowDetail | null>(null);
   let issueComments = $state<Record<number, Comment>>({});
@@ -518,6 +519,22 @@
         wfRunDetail.workflow_run.workflow_id !== draft.id &&
         inspectedWorkflowDetail,
     ),
+  );
+
+  const activeRunsForDraft = $derived(
+    draft.id
+      ? workflowRuns.filter(
+          (r) =>
+            r.workflow_id === draft.id &&
+            (r.status === "running" ||
+              r.status === "waiting" ||
+              r.status.startsWith("paused")),
+        ).length
+      : 0,
+  );
+
+  const isReadOnlyCanvas = $derived(
+    showingReadOnlyRunPreview || (draft.id !== null && !editMode),
   );
 
   const previewDraft = $derived.by((): DraftWorkflow | null => {
@@ -2247,46 +2264,79 @@
 
         <span class="subnav-sep" aria-hidden="true"></span>
 
-        {#if dirty}
-          <button type="button" class="small ghost" onclick={revertDraft}>
-            Revert
-          </button>
-        {/if}
-
-        <button
-          type="button"
-          class="small primary"
-          onclick={saveWorkflow}
-          disabled={saving}
-        >
-          {saving ? "Saving…" : "Save Workflow"}
-        </button>
-
         {#if draft.id}
-          {#if confirmDelete}
-            <span class="meta" style="color: var(--danger-text);">Delete?</span>
-            <button type="button" class="small danger" onclick={deleteWorkflow}>
-              Confirm
-            </button>
+          {#if editMode}
             <button
               type="button"
-              class="small"
+              class="small ghost"
               onclick={() => {
-                confirmDelete = false;
+                if (dirty) revertDraft();
+                editMode = false;
               }}
             >
-              Cancel
+              Done Editing
             </button>
           {:else}
             <button
               type="button"
-              class="small danger"
+              class="small"
+              disabled={activeRunsForDraft > 0}
+              title={activeRunsForDraft > 0
+                ? `Locked while ${activeRunsForDraft} active run(s) are using this workflow`
+                : "Edit this workflow graph"}
               onclick={() => {
-                confirmDelete = true;
+                editMode = true;
+              }}
+            >
+              {activeRunsForDraft > 0
+                ? `Locked (${activeRunsForDraft} active)`
+                : "Edit Workflow"}
+            </button>
+          {/if}
+        {/if}
+
+        {#if !isReadOnlyCanvas}
+          {#if dirty}
+            <button type="button" class="small ghost" onclick={revertDraft}>
+              Revert
+            </button>
+          {/if}
+
+          <button
+            type="button"
+            class="small primary"
+            onclick={saveWorkflow}
+            disabled={saving}
+          >
+            {saving ? "Saving…" : "Save Workflow"}
+          </button>
+
+          {#if draft.id}
+            {#if confirmDelete}
+              <span class="meta" style="color: var(--danger-text);">Delete?</span>
+              <button type="button" class="small danger" onclick={deleteWorkflow}>
+                Confirm
+              </button>
+              <button
+                type="button"
+                class="small"
+                onclick={() => {
+                  confirmDelete = false;
+                }}
+              >
+                Cancel
+              </button>
+            {:else}
+              <button
+                type="button"
+                class="small danger"
+                onclick={() => {
+                  confirmDelete = true;
               }}
             >
               Delete
             </button>
+          {/if}
           {/if}
         {/if}
       </div>
@@ -2456,7 +2506,7 @@
 
     <!-- Full-Width & Full-Height DAG Canvas Stage -->
     <div class="wf-canvas-stage">
-      {#if !showingReadOnlyRunPreview}
+      {#if !isReadOnlyCanvas}
         <div class="wf-canvas-floating-bar">
           <button type="button" class="small" onclick={addStep}>
             + Step
@@ -2468,16 +2518,24 @@
             Drag nodes · Right-click for actions
           </span>
         </div>
+      {:else if !showingReadOnlyRunPreview}
+        <div class="wf-canvas-floating-bar">
+          <span class="wf-canvas-hint meta">
+            {activeRunsForDraft > 0
+              ? `Read-only — ${activeRunsForDraft} active run(s) using this workflow`
+              : "View mode — click Edit Workflow to modify"}
+          </span>
+        </div>
       {/if}
 
       <section
         class={[
           "wf-flow-shell",
           "wf-canvas-fill",
-          { "wf-canvas-readonly": showingReadOnlyRunPreview },
+          { "wf-canvas-readonly": isReadOnlyCanvas },
         ]}
-        aria-label={showingReadOnlyRunPreview
-          ? "Read-only workflow run graph preview"
+        aria-label={isReadOnlyCanvas
+          ? "Read-only workflow graph view"
           : "Workflow graph canvas"}
       >
         {#key canvasViewKey}
@@ -2492,8 +2550,8 @@
             fitViewOptions={{ padding: 0.26, maxZoom: 1 }}
             minZoom={0.35}
             maxZoom={1.75}
-            nodesDraggable={!showingReadOnlyRunPreview}
-            nodesConnectable={!showingReadOnlyRunPreview}
+            nodesDraggable={!isReadOnlyCanvas}
+            nodesConnectable={!isReadOnlyCanvas}
             elementsSelectable={true}
             clickConnect={false}
             zoomOnDoubleClick={false}
