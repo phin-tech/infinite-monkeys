@@ -63,6 +63,7 @@ client commands:
   issue comment <id> <body...>
   issue attach <id> <url> [--label <l>]
   issue link <id> <blocks|related|duplicate> <other-id>
+  issue unlink <id> <blocks|related|duplicate> <other-id>
   issue archive <id> [--unarchive]
   issue archive-done [--project <id>]
   run list [--agent <a>] [--status <s>] [--limit <n>]
@@ -205,6 +206,11 @@ enum Command {
         label: Option<String>,
     },
     IssueLink {
+        id: String,
+        kind: String,
+        other: String,
+    },
+    IssueUnlink {
         id: String,
         kind: String,
         other: String,
@@ -1101,6 +1107,19 @@ fn parse_issue(args: &[String]) -> anyhow::Result<Command> {
                 other: other.clone(),
             })
         }
+        "unlink" => {
+            let [id, kind, other] = tail else {
+                bail!("usage: monkeys issue unlink <id> <blocks|related|duplicate> <other-id>");
+            };
+            if !matches!(kind.as_str(), "blocks" | "related" | "duplicate") {
+                bail!("link kind must be 'blocks', 'related', or 'duplicate', got '{kind}'");
+            }
+            Ok(Command::IssueUnlink {
+                id: id.clone(),
+                kind: kind.clone(),
+                other: other.clone(),
+            })
+        }
         "archive" => {
             let Some(id) = tail.first() else {
                 bail!("usage: monkeys issue archive <id> [--unarchive]");
@@ -1771,6 +1790,12 @@ fn execute(client: &Client, command: &Command) -> anyhow::Result<Value> {
             &format!("/issues/{}/links", encode_segment(id)),
             Some(json!({ "kind": kind, "other": other })),
         ),
+        Command::IssueUnlink { id, kind, other } => client.delete(&format!(
+            "/issues/{}/links?kind={}&other={}",
+            encode_segment(id),
+            encode_segment(kind),
+            encode_segment(other)
+        )),
         Command::IssueArchive { id, archived } => {
             let action = if *archived { "archive" } else { "unarchive" };
             client.post(&format!("/issues/{}/{action}", encode_segment(id)), None)
@@ -2324,6 +2349,9 @@ fn format_human(command: &Command, value: &Value) -> String {
             s(value, "kind"),
             s(value, "other"),
         ),
+        Command::IssueUnlink { id, kind, other } => {
+            format!("unlinked {id} {kind} {other}\n")
+        }
         Command::IssueArchiveDone { .. } => {
             let count = n(value, "archived");
             if count == 0 {
@@ -3074,6 +3102,22 @@ mod tests {
         assert_eq!(
             link.command,
             Command::IssueLink {
+                id: "ISS-1".to_string(),
+                kind: "blocks".to_string(),
+                other: "ISS-2".to_string(),
+            }
+        );
+
+        let unlink = parse_invocation(
+            &args(&["issue", "unlink", "ISS-1", "blocks", "ISS-2"]),
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            unlink.command,
+            Command::IssueUnlink {
                 id: "ISS-1".to_string(),
                 kind: "blocks".to_string(),
                 other: "ISS-2".to_string(),

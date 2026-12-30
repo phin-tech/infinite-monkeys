@@ -9,6 +9,7 @@
     Comment,
     Issue,
     IssueState,
+    Link,
     Milestone,
     PlanReviewResponse,
     PlanStatus,
@@ -264,6 +265,9 @@
   // Issue detail state
   let comments = $state<Comment[]>([]);
   let attachments = $state<Attachment[]>([]);
+  let issueLinks = $state<Link[]>([]);
+  let selectedBlockerId = $state("");
+  let busyLink = $state(false);
   let allWorkflowRuns = $state<WorkflowRun[]>([]);
   let issueWorkflowRuns = $state<WorkflowRun[]>([]);
   let selectedWorkflowId = $state("");
@@ -465,14 +469,17 @@
     loadingDetail = true;
     try {
       const encoded = encodeURIComponent(issueId);
-      const [loadedComments, loadedAttachments, loadedRuns] = await Promise.all([
-        api<Comment[]>("GET", `/issues/${encoded}/comments`),
-        api<Attachment[]>("GET", `/issues/${encoded}/attachments`),
-        api<WorkflowRun[]>("GET", `/workflow-runs?issue_id=${encoded}`),
-      ]);
+      const [loadedComments, loadedAttachments, loadedLinks, loadedRuns] =
+        await Promise.all([
+          api<Comment[]>("GET", `/issues/${encoded}/comments`),
+          api<Attachment[]>("GET", `/issues/${encoded}/attachments`),
+          api<Link[]>("GET", `/issues/${encoded}/links`),
+          api<WorkflowRun[]>("GET", `/workflow-runs?issue_id=${encoded}`),
+        ]);
       if (seq !== detailLoadSeq) return;
       comments = loadedComments;
       attachments = loadedAttachments;
+      issueLinks = Array.isArray(loadedLinks) ? loadedLinks : [];
       issueWorkflowRuns = loadedRuns;
     } catch (err) {
       if (seq !== detailLoadSeq) return;
@@ -485,9 +492,11 @@
   $effect(() => {
     const id = selectedIssueId;
     lastStartedRun = null;
+    selectedBlockerId = "";
     if (!id) {
       comments = [];
       attachments = [];
+      issueLinks = [];
       issueWorkflowRuns = [];
       return;
     }
@@ -577,6 +586,85 @@
   let selectedIssueCheckboxes = $derived(
     selectedIssue ? parseCheckboxes(selectedIssue.body) : [],
   );
+
+  function lookupIssue(id: string): Issue | null {
+    return (
+      projectDetail?.issues.find((i) => i.id === id) ??
+      issues.find((i) => i.id === id) ??
+      null
+    );
+  }
+
+  let blockedByLinks = $derived.by(() => {
+    if (!selectedIssue) return [];
+    return issueLinks.filter(
+      (l) => l.kind === "blocks" && l.other === selectedIssue.id,
+    );
+  });
+
+  let blocksLinks = $derived.by(() => {
+    if (!selectedIssue) return [];
+    return issueLinks.filter(
+      (l) => l.kind === "blocks" && l.issue === selectedIssue.id,
+    );
+  });
+
+  let eligibleBlockers = $derived.by(() => {
+    if (!selectedIssue) return [];
+    const excluded = new Set<string>([
+      selectedIssue.id,
+      ...blockedByLinks.map((l) => l.issue),
+    ]);
+    const seen = new Set<string>();
+    const sameProject: Issue[] = [];
+    const otherProjects: Issue[] = [];
+    const candidates = [
+      ...(projectDetail?.issues ?? []),
+      ...issues,
+    ];
+    for (const candidate of candidates) {
+      if (candidate.archived_at) continue;
+      if (excluded.has(candidate.id) || seen.has(candidate.id)) continue;
+      seen.add(candidate.id);
+      if (selectedIssue.project && candidate.project === selectedIssue.project) {
+        sameProject.push(candidate);
+      } else {
+        otherProjects.push(candidate);
+      }
+    }
+    return [...sameProject, ...otherProjects];
+  });
+
+  async function addBlocker(event: SubmitEvent) {
+    event.preventDefault();
+    if (!selectedIssue || !selectedBlockerId) return;
+    const blockerId = selectedBlockerId;
+    const targetId = selectedIssue.id;
+    busyLink = true;
+    await runAction(async () => {
+      await api("POST", `/issues/${encodeURIComponent(blockerId)}/links`, {
+        kind: "blocks",
+        other: targetId,
+      });
+      selectedBlockerId = "";
+      toast(`Added blocker ${blockerId.slice(0, 8)}.`);
+      await refreshAll();
+    }, true);
+    busyLink = false;
+  }
+
+  async function removeBlocksLink(fromId: string, toId: string) {
+    busyLink = true;
+    await runAction(async () => {
+      await api(
+        "DELETE",
+        `/issues/${encodeURIComponent(fromId)}/links?kind=blocks&other=${encodeURIComponent(toId)}`,
+      );
+      toast("Removed dependency.");
+      await refreshAll();
+    }, true);
+    busyLink = false;
+  }
 
   function selectProject(id: string | null) {
     onSelectProject(id);
@@ -2080,6 +2168,107 @@
             </div>
           {/if}
 
+          <!-- Dependencies (Blocked by / Blocks) -->
+          <div class="section-divider">
+            <h2>
+              Dependencies ({blockedByLinks.length + blocksLinks.length})
+            </h2>
+            {#if loadingDetail && issueLinks.length === 0}
+              <p class="meta">Loading…</p>
+            {:else}
+              <div class="stack" style="gap: 8px; margin-bottom: 8px;">
+                <div class="dep-group">
+                  <div class="dep-label">Blocked by</div>
+                  {#if blockedByLinks.length === 0}
+                    <span class="meta">None</span>
+                  {:else}
+                    <div class="dep-chips">
+                      {#each blockedByLinks as link (`${link.issue}:${link.other}`)}
+                        {@const dep = lookupIssue(link.issue)}
+                        <span class="dep-chip blocked">
+                          <button
+                            type="button"
+                            class="dep-chip-link"
+                            title={dep ? `${dep.title} (${dep.id})` : link.issue}
+                            onclick={() => onSelectIssue(link.issue)}
+                          >
+                            {dep ? dep.title : link.issue.slice(0, 8)}
+                          </button>
+                          <button
+                            type="button"
+                            class="dep-chip-remove"
+                            aria-label="Remove blocker {dep ? dep.title : link.issue}"
+                            disabled={busyLink}
+                            onclick={() =>
+                              void removeBlocksLink(link.issue, selectedIssue!.id)}
+                          >
+                            ×
+                          </button>
+                        </span>
+                      {/each}
+                    </div>
+                  {/if}
+                </div>
+
+                <div class="dep-group">
+                  <div class="dep-label">Blocks</div>
+                  {#if blocksLinks.length === 0}
+                    <span class="meta">None</span>
+                  {:else}
+                    <div class="dep-chips">
+                      {#each blocksLinks as link (`${link.issue}:${link.other}`)}
+                        {@const dep = lookupIssue(link.other)}
+                        <span class="dep-chip">
+                          <button
+                            type="button"
+                            class="dep-chip-link"
+                            title={dep ? `${dep.title} (${dep.id})` : link.other}
+                            onclick={() => onSelectIssue(link.other)}
+                          >
+                            {dep ? dep.title : link.other.slice(0, 8)}
+                          </button>
+                          <button
+                            type="button"
+                            class="dep-chip-remove"
+                            aria-label="Remove dependent {dep ? dep.title : link.other}"
+                            disabled={busyLink}
+                            onclick={() =>
+                              void removeBlocksLink(selectedIssue!.id, link.other)}
+                          >
+                            ×
+                          </button>
+                        </span>
+                      {/each}
+                    </div>
+                  {/if}
+                </div>
+              </div>
+            {/if}
+
+            <form class="row" style="gap: 6px;" onsubmit={addBlocker}>
+              <select
+                aria-label="Add blocker task"
+                bind:value={selectedBlockerId}
+                disabled={busyLink || eligibleBlockers.length === 0}
+                style="flex: 1; min-width: 140px;"
+              >
+                <option value="">+ Add blocker…</option>
+                {#each eligibleBlockers as candidate (candidate.id)}
+                  <option value={candidate.id}>
+                    {candidate.title} ({candidate.id.slice(0, 8)})
+                  </option>
+                {/each}
+              </select>
+              <button
+                type="submit"
+                class="small"
+                disabled={busyLink || !selectedBlockerId}
+              >
+                Add
+              </button>
+            </form>
+          </div>
+
           <!-- Attachments -->
           <div class="section-divider">
             <h2>Attachments ({attachments.length})</h2>
@@ -2261,5 +2450,75 @@
   }
   .auto-advance-toggle.active .auto-advance-dot {
     opacity: 1;
+  }
+  .dep-group {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .dep-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-muted);
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+  }
+  .dep-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+  .dep-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    max-width: 100%;
+    padding: 1px 4px 1px 7px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    font-size: 12px;
+    line-height: 1.4;
+  }
+  .dep-chip.blocked {
+    background: var(--bad-bg);
+    border-color: var(--bad-border);
+    color: var(--bad-text);
+  }
+  .dep-chip-link {
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+    padding: 0;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 190px;
+  }
+  .dep-chip-link:hover:not(:disabled) {
+    text-decoration: underline;
+    background: transparent;
+    border-color: transparent;
+  }
+  .dep-chip-remove {
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+    padding: 0 3px;
+    color: inherit;
+    opacity: 0.65;
+    font-size: 13px;
+    line-height: 1;
+    cursor: pointer;
+    border-radius: 4px;
+  }
+  .dep-chip-remove:hover:not(:disabled) {
+    opacity: 1;
+    background: var(--surface-hover);
+    border-color: transparent;
   }
 </style>

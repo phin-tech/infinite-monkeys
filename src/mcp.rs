@@ -791,6 +791,23 @@ fn handle_tools_list() -> Value {
             }),
         ),
         tool_def(
+            "unlink_issues",
+            "Remove a link between two issues (`id` blocks/related/duplicate `other`).",
+            false,
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Source issue id (e.g. blocker)." },
+                    "other": { "type": "string", "description": "Target issue id (e.g. blocked)." },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["blocks", "related", "duplicate"],
+                    },
+                },
+                "required": ["id", "other", "kind"],
+            }),
+        ),
+        tool_def(
             "attach_url",
             "Attach a URL (e.g. PR, commit, artifact) to an issue.",
             false,
@@ -1447,6 +1464,13 @@ fn dispatch_tool(
             let kind = LinkKind::parse(req_str(args, "kind")?).map_err(err_text)?;
             let link = store.add_link(issue, other, kind).map_err(err_text)?;
             serde_json::to_value(link).map_err(err_text)
+        }
+        "unlink_issues" => {
+            let id = req_str(args, "id")?;
+            let other = req_str(args, "other")?;
+            let kind = LinkKind::parse(req_str(args, "kind")?).map_err(err_text)?;
+            store.remove_link(id, other, kind).map_err(err_text)?;
+            Ok(json!({ "ok": true }))
         }
         "attach_url" => {
             let issue = req_str(args, "issue")?;
@@ -2370,6 +2394,7 @@ mod tests {
             "release_issue",
             "comment_issue",
             "link_issues",
+            "unlink_issues",
             "attach_url",
             "create_schedule",
             "trigger_schedule",
@@ -2392,7 +2417,7 @@ mod tests {
         ] {
             assert!(names.contains(expected), "missing tool {expected}");
         }
-        assert_eq!(tools.len(), 43);
+        assert_eq!(tools.len(), 44);
 
         // create_plan
         let (is_err, created) = call_tool(
@@ -3021,5 +3046,61 @@ mod tests {
         let second_res = &second_body["result"]["structuredContent"];
         assert_eq!(second_res["already_queued"], true);
         assert_eq!(second_res["run"]["id"], first_res["run"]["id"]);
+    }
+
+    #[test]
+    fn link_and_unlink_issues_round_trip() {
+        let store = Store::in_memory().unwrap();
+
+        let (is_err, a) = call_tool(
+            &store,
+            "planner",
+            "create_issue",
+            json!({ "title": "Issue A" }),
+        );
+        assert!(!is_err, "create_issue A failed: {a}");
+        let a_id = a["id"].as_str().unwrap().to_string();
+
+        let (is_err, b) = call_tool(
+            &store,
+            "planner",
+            "create_issue",
+            json!({ "title": "Issue B" }),
+        );
+        assert!(!is_err, "create_issue B failed: {b}");
+        let b_id = b["id"].as_str().unwrap().to_string();
+
+        let (is_err, linked) = call_tool(
+            &store,
+            "planner",
+            "link_issues",
+            json!({ "issue": a_id, "other": b_id, "kind": "blocks" }),
+        );
+        assert!(!is_err, "link_issues failed: {linked}");
+        assert_eq!(linked["issue"], a_id);
+        assert_eq!(linked["other"], b_id);
+        assert_eq!(linked["kind"], "blocks");
+
+        let links = store.links_for_issue(&a_id).unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].other, b_id);
+        assert_eq!(links[0].kind, LinkKind::Blocks);
+
+        let unlink_req = json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "tools/call",
+            "params": {
+                "name": "unlink_issues",
+                "arguments": { "id": a_id, "other": b_id, "kind": "blocks" },
+            },
+        })
+        .to_string();
+        let (status, body, _, mutated) = handle_with_webhooks(&store, "planner", &unlink_req, NOW);
+        assert_eq!(status, 200);
+        assert!(mutated, "unlink_issues should mark mutated=true");
+        assert_ne!(body["result"]["isError"], json!(true));
+        assert_eq!(body["result"]["structuredContent"]["ok"], true);
+        assert!(store.links_for_issue(&a_id).unwrap().is_empty());
     }
 }
