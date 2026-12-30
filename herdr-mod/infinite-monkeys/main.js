@@ -16,6 +16,7 @@ import {
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import {
+  ALL_PROFILES,
   applySnapshot,
   buildHcLaunchArgs,
   createInitialState,
@@ -26,11 +27,14 @@ import {
   findTerminalForRun,
   formatClaimConflict,
   formatHttpError,
+  formatProfileFilterLabel,
   groupRuns,
   isLiveTerminalForRun,
+  nextProfileFilter,
   normalizeServerUrl,
   parseCurlResponse,
   resolveSpaceForProject,
+  selectAutoGrabCandidate,
   stalledReason,
   summarizeCounts,
 } from "./model.js";
@@ -116,6 +120,8 @@ export default class InfiniteMonkeysMod extends View {
     this.lastLaunchedTerminal = null;
     this.showHistory = false;
     this.autoGrab = false;
+    this.autoGrabProfileFilter =
+      typeof p.profileId === "string" && p.profileId.trim() ? p.profileId.trim() : ALL_PROFILES;
     this.autoPlanId = null;
     this.autoLaunching = {};
     this.autoFinishedRunIds = {};
@@ -231,19 +237,15 @@ export default class InfiniteMonkeysMod extends View {
     const activeSpace = spaces().find((s) => s.id === activeSpaceId) ?? null;
     const folderBase = (activeSpace?.folder || "").split("/").filter(Boolean).pop() || "";
 
-    const candidate = this.state.runs.find((r) => {
-      if (r.status !== "queued") return false;
-      if (this.launchedByRunId[r.id] || this.autoLaunching[r.id]) return false;
-      if (findTerminalForRun(r, liveTerminals)) return false;
-      if (this.autoPlanId) {
-        return r.project_id === this.autoPlanId;
-      }
-      const proj = this.state.projects.find((p) => p.id === r.project_id);
-      if (proj?.repo && folderBase) {
-        const repoBase = proj.repo.replace(/\.git$/, "").split("/").filter(Boolean).pop() || "";
-        return repoBase.toLowerCase() === folderBase.toLowerCase();
-      }
-      return true;
+    const candidate = selectAutoGrabCandidate(this.state.runs, {
+      projects: this.state.projects,
+      profiles: this.state.profiles,
+      liveTerminals,
+      launchedByRunId: this.launchedByRunId,
+      autoLaunching: this.autoLaunching,
+      autoPlanId: this.autoPlanId,
+      folderBase,
+      profileFilter: this.autoGrabProfileFilter,
     });
     if (!candidate) return;
     this.autoLaunching[candidate.id] = true;
@@ -427,6 +429,27 @@ export default class InfiniteMonkeysMod extends View {
     cx.notify();
   }
 
+  nudgeTerminal(cx, addr, targetRun) {
+    if (!addr) return;
+    const msg =
+      targetRun?.trigger_kind === "plan_review"
+        ? "Please finish reviewing the plan, update the spec with submit_plan_spec, resolve comments with resolve_spec_comment, and call finish_run."
+        : "Please finish the task without stopping to ask, tick acceptance criteria checkboxes, call complete_step, and call finish_run.";
+    cx.spawn(async (spawnCx) => {
+      try {
+        const res = await hc(["send", addr, msg]);
+        if (!res || res.code !== 0) {
+          throw new Error(res?.stderr?.trim() || `hc send failed (${res?.code ?? "?"})`);
+        }
+        this.state = { ...this.state, error: null, notice: `Nudged ${addr}.` };
+      } catch (err) {
+        this.state = { ...this.state, error: String(err?.message || err) };
+      } finally {
+        spawnCx.notify();
+      }
+    });
+  }
+
   async close() {
     this.timerStarted = false;
   }
@@ -468,6 +491,40 @@ export default class InfiniteMonkeysMod extends View {
           .child(
             actionBtn()
               .child(
+                label(formatProfileFilterLabel(this.autoGrabProfileFilter, this.state.profiles))
+                  .text_xs()
+                  .text_color(
+                    this.autoGrabProfileFilter === ALL_PROFILES ? t.muted : t.foreground,
+                  ),
+              )
+              .px(8)
+              .py(3)
+              .rounded(5)
+              .bg(t.surface)
+              .border(1)
+              .border_color(
+                this.autoGrabProfileFilter === ALL_PROFILES ? t.border : t.accent,
+              )
+              .on_click((_, clickCx) => {
+                this.autoGrabProfileFilter = nextProfileFilter(
+                  this.autoGrabProfileFilter,
+                  this.state.profiles,
+                );
+                const filterLabel = formatProfileFilterLabel(
+                  this.autoGrabProfileFilter,
+                  this.state.profiles,
+                );
+                this.state = {
+                  ...this.state,
+                  notice: `Auto-grab profile filter: ${filterLabel}.`,
+                };
+                if (this.autoGrab) this.maybeAutoGrab(clickCx);
+                clickCx.notify();
+              }),
+          )
+          .child(
+            actionBtn()
+              .child(
                 label(this.autoGrab ? "Auto: on" : "Auto: off")
                   .text_xs()
                   .text_color(this.autoGrab ? t.accent_foreground : t.muted),
@@ -480,10 +537,14 @@ export default class InfiniteMonkeysMod extends View {
               .border_color(this.autoGrab ? t.done : t.border)
               .on_click((_, clickCx) => {
                 this.autoGrab = !this.autoGrab;
+                const filterLabel = formatProfileFilterLabel(
+                  this.autoGrabProfileFilter,
+                  this.state.profiles,
+                );
                 this.state = {
                   ...this.state,
                   notice: this.autoGrab
-                    ? "Auto-grab on — launching queued runs matching this Space."
+                    ? `Auto-grab on (${filterLabel}) — launching queued runs matching this Space.`
                     : "Auto-grab off.",
                 };
                 if (this.autoGrab) this.maybeAutoGrab(clickCx);
@@ -640,6 +701,19 @@ export default class InfiniteMonkeysMod extends View {
             .on_click(() => run("terminal.keep", { terminal: termAddr, place: "tab" }))
             .child(label("Tab").text_xs().text_color(t.foreground)),
         );
+        if (termIsLive && stalled) {
+          rightControls.child(
+            actionBtn()
+              .px(6)
+              .py(2)
+              .rounded(4)
+              .bg(t.surface)
+              .border(1)
+              .border_color(t.accent)
+              .on_click((_, clickCx) => this.nudgeTerminal(clickCx, termAddr, r))
+              .child(label("Nudge").text_xs().text_color(t.accent)),
+          );
+        }
         if (termIsLive) {
           rightControls.child(
             actionBtn()

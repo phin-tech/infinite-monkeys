@@ -1950,6 +1950,15 @@ pub fn start_build(
             project.approval_status.as_str()
         )));
     }
+    if project
+        .repo
+        .as_deref()
+        .is_none_or(|r| r.trim().is_empty())
+    {
+        return Err(WorkError::Invalid(format!(
+            "project {project_id} must have a repo set before starting a build"
+        )));
+    }
 
     let agent_name = req
         .agent_name
@@ -3040,6 +3049,23 @@ mod tests {
             )
             .unwrap();
 
+        // Missing repo is rejected before starting a build.
+        assert!(matches!(
+            start_build(&store, &project.id, &StartBuildRequest::default(), "sam", 1_028),
+            Err(WorkError::Invalid(_))
+        ));
+        store
+            .update_project_by(
+                &project.id,
+                &ProjectPatch {
+                    repo: Some("phin-tech/infinite-monkeys".to_string()),
+                    ..ProjectPatch::default()
+                },
+                "sam",
+                1_029,
+            )
+            .unwrap();
+
         let first = start_build(&store, &project.id, &StartBuildRequest::default(), "sam", 1_030)
             .unwrap();
         assert!(!first.already_queued);
@@ -3102,6 +3128,7 @@ mod tests {
                 &project.id,
                 &ProjectPatch {
                     auto_advance: Some(true),
+                    repo: Some("phin-tech/infinite-monkeys".to_string()),
                     ..ProjectPatch::default()
                 },
                 "sam",

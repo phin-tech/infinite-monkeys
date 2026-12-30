@@ -8,6 +8,7 @@
   - Define role defaults (`plan_review`, `build`, `code_review`, or custom roles) in `agent_profiles` on the server.
   - If a client encounters an unknown agent type or missing profile, fail loudly with a clear message pointing to **Settings** rather than guessing defaults.
 - **Do not spawn coding agents inside the server process.** The server stores state and orchestrates the `runs` queue; external pull-based runners (such as the Herdr mod calling `hc run --bg`) claim runs and launch agents in the user's real shell environment.
+- **Runner workspace contract.** Plans must have `repo` (and `default_branch`) set before starting a build (`POST /projects/:id/build`). Clients/runners are responsible for provisioning a clean working space for `repo` (matching checkout, git worktree, clone, or container) — the server does not dictate how.
 
 ## Schema & Safety Rules
 

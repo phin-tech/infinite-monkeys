@@ -1704,14 +1704,17 @@
                 class="primary small"
                 disabled={startingBuild ||
                   Boolean(activeBuildRun) ||
+                  !proj.repo?.trim() ||
                   !builderInfo.isConfigured}
                 title={activeBuildRun
                   ? `Build run ${activeBuildRun.id} is already ${activeBuildRun.status}`
-                  : !builderInfo.isConfigured
-                    ? "Assign a builder profile on this plan or mark a default build profile in Settings."
-                    : builderInfo.label
-                      ? `Start build with ${builderInfo.label}`
-                      : "Start build"}
+                  : !proj.repo?.trim()
+                    ? "Set a repository (+ Repo) on this plan before starting a build."
+                    : !builderInfo.isConfigured
+                      ? "Assign a builder profile on this plan or mark a default build profile in Settings."
+                      : builderInfo.label
+                        ? `Start build with ${builderInfo.label}`
+                        : "Start build"}
                 onclick={() => void startBuild(proj.id)}
               >
                 {startingBuild
