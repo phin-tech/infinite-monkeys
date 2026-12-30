@@ -99,7 +99,7 @@ test("findModBlockId walks nested layout trees", () => {
   assert.equal(findModBlockId(tree, "missing"), null);
 });
 
-test("agentCliFlags translates normalized profile modes for claude, codex, and gemini", () => {
+test("agentCliFlags translates normalized profile modes for supported agent CLIs", () => {
   assert.deepEqual(
     agentCliFlags({ agent: "claude", model: "claude-opus-4-6", permission_mode: "auto_edit", effort: "high" }),
     ["--model", "claude-opus-4-6", "--permission-mode", "acceptEdits", "--effort", "high"],
@@ -111,6 +111,26 @@ test("agentCliFlags translates normalized profile modes for claude, codex, and g
   assert.deepEqual(
     agentCliFlags({ agent: "gemini", permission_mode: "yolo" }),
     ["--yolo"],
+  );
+  assert.deepEqual(
+    agentCliFlags({ agent: "opencode", model: "anthropic/claude-sonnet-4-6", permission_mode: "yolo", effort: "high" }),
+    ["--model", "anthropic/claude-sonnet-4-6", "--auto", "--variant", "high"],
+  );
+  assert.deepEqual(
+    agentCliFlags({ agent: "agy", permission_mode: "auto_edit", effort: "medium" }),
+    ["--mode", "accept-edits", "--effort", "medium"],
+  );
+  assert.deepEqual(
+    agentCliFlags({ agent: "pi", permission_mode: "ask", effort: "high" }),
+    ["--no-approve", "--thinking", "high"],
+  );
+  assert.deepEqual(
+    agentCliFlags({ agent: "omp", permission_mode: "yolo", effort: "high" }),
+    ["--approval-mode", "yolo", "--thinking", "high"],
+  );
+  assert.deepEqual(
+    agentCliFlags({ agent: "cursor-agent", permission_mode: "yolo", sandbox: "off" }),
+    ["--yolo", "--sandbox", "disabled"],
   );
 });
 

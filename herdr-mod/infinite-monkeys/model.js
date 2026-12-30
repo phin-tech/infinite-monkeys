@@ -76,6 +76,33 @@ export function agentCliFlags(profile) {
   } else if (agent === "gemini") {
     if (permissionMode === "yolo") flags.push("--yolo");
     else if (permissionMode === "auto_edit") flags.push("--approval-mode", "auto_edit");
+  } else if (agent === "opencode") {
+    if (permissionMode === "yolo" || permissionMode === "auto_edit") flags.push("--auto");
+    if (effort === "low" || effort === "medium" || effort === "high") {
+      flags.push("--variant", effort);
+    }
+  } else if (agent === "agy") {
+    if (permissionMode === "yolo") flags.push("--dangerously-skip-permissions");
+    else if (permissionMode === "auto_edit") flags.push("--mode", "accept-edits");
+    if (effort === "low" || effort === "medium" || effort === "high") {
+      flags.push("--effort", effort);
+    }
+  } else if (agent === "pi") {
+    if (permissionMode === "ask") flags.push("--no-approve");
+    if (effort === "low" || effort === "medium" || effort === "high") {
+      flags.push("--thinking", effort);
+    }
+  } else if (agent === "omp") {
+    if (permissionMode === "yolo") flags.push("--approval-mode", "yolo");
+    else if (permissionMode === "auto_edit") flags.push("--approval-mode", "write");
+    else flags.push("--approval-mode", "always-ask");
+    if (effort === "low" || effort === "medium" || effort === "high") {
+      flags.push("--thinking", effort);
+    }
+  } else if (agent === "cursor-agent") {
+    if (permissionMode === "yolo") flags.push("--yolo");
+    else if (permissionMode === "auto_edit") flags.push("--trust");
+    if (sandbox === "off") flags.push("--sandbox", "disabled");
   }
   return flags;
 }
@@ -129,7 +156,13 @@ export function buildHcLaunchArgs(run, profile, review = null, options = {}) {
   if (options.machine) {
     args.push("--on", options.machine);
   }
-  args.push("--", agent, ...flags, prompt);
+  if (agent === "opencode") {
+    args.push("--", agent, "run", ...flags, prompt);
+  } else if (agent === "agy") {
+    args.push("--", agent, ...flags, "-i", prompt);
+  } else {
+    args.push("--", agent, ...flags, prompt);
+  }
   return args;
 }
 

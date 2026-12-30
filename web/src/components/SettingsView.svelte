@@ -332,9 +332,14 @@
             bind:value={agent}
           />
           <datalist id="imk-agent-names">
-            <option value="claude"></option>
-            <option value="codex"></option>
-            <option value="gemini"></option>
+            <option value="claude">Claude Code</option>
+            <option value="codex">Codex</option>
+            <option value="gemini">Gemini CLI</option>
+            <option value="opencode">OpenCode</option>
+            <option value="agy">Antigravity (agy)</option>
+            <option value="pi">Pi</option>
+            <option value="omp">Oh My Pi (omp)</option>
+            <option value="cursor-agent">Cursor Agent</option>
           </datalist>
         </label>
 
