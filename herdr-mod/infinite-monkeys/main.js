@@ -24,8 +24,12 @@ import {
   findModBlockId,
   findProfileForRun,
   findTerminalForRun,
+  formatClaimConflict,
+  formatHttpError,
   groupRuns,
+  isLiveTerminalForRun,
   normalizeServerUrl,
+  parseCurlResponse,
   summarizeCounts,
 } from "./model.js";
 
@@ -72,7 +76,7 @@ function toggleExpand() {
 }
 
 async function fetchJson(url, options = {}) {
-  const args = ["-sfS", "-m", "5"];
+  const args = ["-sS", "-m", "5", "-w", "\n%{http_code}"];
   if (options.method && options.method !== "GET") {
     args.push("-X", options.method);
   }
@@ -87,7 +91,14 @@ async function fetchJson(url, options = {}) {
   if (!res || res.code !== 0) {
     throw new Error(res?.stderr?.trim() || `curl failed (${res?.code ?? "?"})`);
   }
-  return res.stdout ? JSON.parse(res.stdout) : null;
+  const { status, bodyText, data } = parseCurlResponse(res.stdout);
+  if (status >= 400) {
+    const err = new Error(formatHttpError(status, data, bodyText, `HTTP ${status}`));
+    err.status = status;
+    err.data = data;
+    throw err;
+  }
+  return data;
 }
 
 export default class InfiniteMonkeysMod extends View {
@@ -103,6 +114,7 @@ export default class InfiniteMonkeysMod extends View {
     this.lastLaunchedTerminal = null;
     this.showHistory = false;
     this.autoGrab = false;
+    this.autoPlanId = null;
     this.autoLaunching = {};
   }
 
@@ -177,6 +189,9 @@ export default class InfiniteMonkeysMod extends View {
       if (r.status !== "queued") return false;
       if (this.launchedByRunId[r.id] || this.autoLaunching[r.id]) return false;
       if (findTerminalForRun(r, liveTerminals)) return false;
+      if (this.autoPlanId) {
+        return r.project_id === this.autoPlanId;
+      }
       const proj = this.state.projects.find((p) => p.id === r.project_id);
       if (proj?.repo && folderBase) {
         const repoBase = proj.repo.replace(/\.git$/, "").split("/").filter(Boolean).pop() || "";
@@ -209,11 +224,42 @@ export default class InfiniteMonkeysMod extends View {
     }
 
     const base = this.state.serverUrl;
-    this.state = { ...this.state, error: null, notice: `Launching ${targetRun.id} via hc…` };
+    const liveTerminals = checking() ? [] : terminals();
+    const existingTerm = isLiveTerminalForRun(targetRun, liveTerminals);
+    if (existingTerm) {
+      delete this.autoLaunching[targetRun.id];
+      this.launchedByRunId[targetRun.id] = existingTerm.address;
+      this.lastLaunchedTerminal = existingTerm.address;
+      this.state = {
+        ...this.state,
+        error: null,
+        notice: `Skipped spawn for ${targetRun.id}: live terminal ${existingTerm.address} is already attached.`,
+      };
+      cx.notify();
+      return;
+    }
+
+    this.state = { ...this.state, error: null, notice: `Claiming ${targetRun.id}…` };
     cx.notify();
 
     cx.spawn(async (spawnCx) => {
+      let claimed = false;
       try {
+        const claimedRun = await fetchJson(
+          `${base}/runs/${encodeURIComponent(targetRun.id)}/claim`,
+          { method: "POST", token: this.token },
+        );
+        claimed = true;
+        if (claimedRun && claimedRun.id) {
+          this.state = {
+            ...this.state,
+            mutationSeq: this.state.mutationSeq + 1,
+            runs: this.state.runs.map((r) => (r.id === claimedRun.id ? claimedRun : r)),
+            notice: `Launching ${targetRun.id} via hc…`,
+          };
+          spawnCx.notify();
+        }
+
         let review = null;
         if (targetRun.project_id && targetRun.trigger_kind === "plan_review") {
           review = await fetchJson(
@@ -238,6 +284,16 @@ export default class InfiniteMonkeysMod extends View {
         if (addr) {
           this.launchedByRunId[targetRun.id] = addr;
           this.lastLaunchedTerminal = addr;
+          if (targetRun.issue_id) {
+            await fetchJson(
+              `${base}/issues/${encodeURIComponent(targetRun.issue_id)}/comments`,
+              {
+                method: "POST",
+                token: this.token,
+                body: { body: `Launched run ${targetRun.id} in Herdr terminal ${addr}.` },
+              },
+            ).catch(() => null);
+          }
         }
         delete this.autoLaunching[targetRun.id];
         this.state = {
@@ -247,7 +303,28 @@ export default class InfiniteMonkeysMod extends View {
         };
       } catch (err) {
         delete this.autoLaunching[targetRun.id];
-        this.state = { ...this.state, error: String(err?.message || err), notice: null };
+        if (claimed) {
+          await fetchJson(
+            `${base}/runs/${encodeURIComponent(targetRun.id)}/release`,
+            { method: "POST", token: this.token },
+          ).catch(() => null);
+          this.state = {
+            ...this.state,
+            mutationSeq: this.state.mutationSeq + 1,
+            error: String(err?.message || err),
+            notice: null,
+          };
+          this.poll(spawnCx, true);
+        } else if (err?.status === 409) {
+          this.state = {
+            ...this.state,
+            error: formatClaimConflict(targetRun.id, err),
+            notice: null,
+          };
+          this.poll(spawnCx, true);
+        } else {
+          this.state = { ...this.state, error: String(err?.message || err), notice: null };
+        }
       } finally {
         spawnCx.notify();
       }
@@ -584,6 +661,72 @@ export default class InfiniteMonkeysMod extends View {
     };
 
     const body = v_flex().flex_1().p(12).gap(14).overflow_y_scroll();
+
+    const activeProjects = this.state.projects.filter((proj) => !proj.archived_at);
+    if (activeProjects.length > 0) {
+      const autoRow = h_flex().gap(5).items_center().flex_wrap();
+      autoRow.child(label("Auto-grab:").text_xs().text_color(t.dim));
+      autoRow.child(
+        actionBtn()
+          .px(7)
+          .py(2)
+          .rounded(4)
+          .bg(this.autoGrab && !this.autoPlanId ? t.done : t.surface)
+          .border(1)
+          .border_color(this.autoGrab && !this.autoPlanId ? t.done : t.border)
+          .on_click((_, clickCx) => {
+            if (this.autoGrab && !this.autoPlanId) {
+              this.autoGrab = false;
+              this.state = { ...this.state, notice: "Auto-grab off." };
+            } else {
+              this.autoGrab = true;
+              this.autoPlanId = null;
+              this.state = { ...this.state, notice: "Auto-grab on — matching active Space." };
+              this.maybeAutoGrab(clickCx);
+            }
+            clickCx.notify();
+          })
+          .child(
+            label("Space")
+              .text_xs()
+              .text_color(this.autoGrab && !this.autoPlanId ? t.accent_foreground : t.muted),
+          ),
+      );
+      for (const proj of activeProjects.slice(0, 6)) {
+        const selected = this.autoGrab && this.autoPlanId === proj.id;
+        autoRow.child(
+          actionBtn()
+            .px(7)
+            .py(2)
+            .rounded(4)
+            .bg(selected ? t.done : t.surface)
+            .border(1)
+            .border_color(selected ? t.done : t.border)
+            .on_click((_, clickCx) => {
+              if (selected) {
+                this.autoGrab = false;
+                this.autoPlanId = null;
+                this.state = { ...this.state, notice: "Auto-grab off." };
+              } else {
+                this.autoGrab = true;
+                this.autoPlanId = proj.id;
+                this.state = {
+                  ...this.state,
+                  notice: `Auto-grab on — watching ${proj.name}.`,
+                };
+                this.maybeAutoGrab(clickCx);
+              }
+              clickCx.notify();
+            })
+            .child(
+              label(proj.name.length > 22 ? `${proj.name.slice(0, 21)}…` : proj.name)
+                .text_xs()
+                .text_color(selected ? t.accent_foreground : t.muted),
+            ),
+        );
+      }
+      body.child(autoRow);
+    }
 
     const buildSection = v_flex().gap(6);
     buildSection.child(
