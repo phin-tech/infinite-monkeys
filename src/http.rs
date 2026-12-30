@@ -8,8 +8,8 @@ use crate::automation::{self, FinishRunInput, Run, ScheduleInput, SchedulePatch,
 use crate::plan::{self, AddStepsInput, CompleteStepInput, CreatePlanInput, PlanCounts};
 use crate::state::{ApprovalStatus, IssueState, LinkKind, RunOutcome, RunStatus};
 use crate::store::{
-    AgentProfilePatch, AgentTypePatch, IssueDraft, IssuePatch, NewAgentProfile, NewAgentType,
-    Project, ProjectPatch, Store, WorkError, WorkerHeartbeatInput,
+    AgentProfilePatch, AgentTypePatch, IssueDraft, IssuePatch, MilestonePatch, NewAgentProfile,
+    NewAgentType, Project, ProjectPatch, Store, WorkError, WorkerHeartbeatInput,
 };
 use crate::webhooks::{self, WebhookHeaders, WebhookInput, WebhookPatch};
 
@@ -401,6 +401,20 @@ pub fn handle_with_query_with_auth(
             .events_for_project(id)
             .map(|events| (200, json!(events)))
             .map_err(Failure::Work),
+
+        // ---------------------------------------------------------------------
+        // Milestones
+        // ---------------------------------------------------------------------
+        ("GET", ["milestones", id]) => store
+            .milestone(id)
+            .map(|milestone| (200, json!(milestone)))
+            .map_err(Failure::Work),
+        ("PATCH", ["milestones", id]) => parse::<MilestonePatch>(body).and_then(|patch| {
+            store
+                .update_milestone(id, &patch, now)
+                .map(|milestone| (200, json!(milestone)))
+                .map_err(Failure::Work)
+        }),
 
         // ---------------------------------------------------------------------
         // Issues
@@ -1311,6 +1325,60 @@ mod tests {
     fn an_unknown_route_is_a_404() {
         let (store, builder, _) = setup();
         assert_eq!(call(&store, "DELETE", "/issues", &builder, "").status, 404);
+    }
+
+    #[test]
+    fn a_milestone_is_read_and_patched_over_http() {
+        let (store, builder, _) = setup();
+        let created = call(
+            &store,
+            "POST",
+            "/projects",
+            &builder,
+            &json!({
+                "name": "Ship v2",
+                "milestones": [{ "name": "Core" }]
+            })
+            .to_string(),
+        );
+        assert_eq!(created.status, 201);
+        let milestone_id = created.body["milestones"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(created.body["milestones"][0]["integration_status"], "open");
+
+        let fetched = call(
+            &store,
+            "GET",
+            &format!("/milestones/{milestone_id}"),
+            &builder,
+            "",
+        );
+        assert_eq!(fetched.status, 200);
+        assert_eq!(fetched.body["name"], "Core");
+
+        let patched = call(
+            &store,
+            "PATCH",
+            &format!("/milestones/{milestone_id}"),
+            &builder,
+            r#"{"branch":"feat/cork","pr_url":"https://example.test/pr/1","integration_status":"pr_open"}"#,
+        );
+        assert_eq!(patched.status, 200);
+        assert_eq!(patched.body["branch"], "feat/cork");
+        assert_eq!(patched.body["pr_url"], "https://example.test/pr/1");
+        assert_eq!(patched.body["integration_status"], "pr_open");
+
+        // An invalid integration status is refused before it reaches the store.
+        let refused = call(
+            &store,
+            "PATCH",
+            &format!("/milestones/{milestone_id}"),
+            &builder,
+            r#"{"integration_status":"shipped"}"#,
+        );
+        assert_eq!(refused.status, 400);
     }
 
     #[test]

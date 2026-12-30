@@ -115,6 +115,16 @@ string_enum! {
 }
 
 string_enum! {
+    /// Integration status for a Milestone's branch and pull request.
+    pub enum IntegrationStatus, label = "integration status" {
+        Open => "open",
+        Integrating => "integrating",
+        PrOpen => "pr_open",
+        Merged => "merged",
+    }
+}
+
+string_enum! {
     /// Relationship kind between two Issues.
     pub enum LinkKind, label = "link kind" {
         Blocks => "blocks",

@@ -13,7 +13,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::db::{Db, DbError, DbRow};
-use crate::state::{ApprovalStatus, IssueState, LinkKind, ProjectStatus};
+use crate::state::{ApprovalStatus, IntegrationStatus, IssueState, LinkKind, ProjectStatus};
 
 /// How long a sign-in may take between starting at the provider and coming back: ten minutes.
 const LOGIN_SECS: i64 = 600;
@@ -27,8 +27,8 @@ const PROJECT_COLUMNS: &str = "id, name, summary, spec, status, approval_status,
     approved_at, approval_note, created_by, created_at, updated_at, archived_at, repo, default_branch, \
     spec_version, review_agent, build_agent, auto_advance";
 
-const MILESTONE_COLUMNS: &str =
-    "id, project, name, description, position, target_date, created_at, updated_at";
+const MILESTONE_COLUMNS: &str = "id, project, name, description, position, target_date, \
+    branch, pr_url, integration_status, created_at, updated_at";
 
 const AGENT_TYPE_COLUMNS: &str = "id, label, bin, subcommand_json, model_flag, prompt_flag, \
     print_prompt_flag, ask_args_json, auto_edit_args_json, yolo_args_json, sandbox_off_args_json, \
@@ -204,6 +204,9 @@ const V2_TABLES: &str = "
         description TEXT NOT NULL DEFAULT '',
         position REAL NOT NULL DEFAULT 0,
         target_date TEXT,
+        branch TEXT,
+        pr_url TEXT,
+        integration_status TEXT NOT NULL DEFAULT 'open',
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
     );
@@ -626,8 +629,25 @@ pub struct Milestone {
     pub description: String,
     pub position: f64,
     pub target_date: Option<String>,
+    pub branch: Option<String>,
+    pub pr_url: Option<String>,
+    pub integration_status: IntegrationStatus,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct MilestonePatch {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub position: Option<f64>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub target_date: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub branch: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub pr_url: Option<Option<String>>,
+    pub integration_status: Option<IntegrationStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -794,6 +814,9 @@ impl Store {
         }
         if version < 17 {
             migrate_v17(&mut connection)?;
+        }
+        if version < 18 {
+            migrate_v18(&mut connection)?;
         }
         Ok(Store {
             db: Db::Sqlite(connection),
@@ -1179,6 +1202,54 @@ impl Store {
         self.db
             .query_opt(&sql, &[id.into()], milestone_from_row)?
             .ok_or_else(|| WorkError::NotFound(id.to_string()))
+    }
+
+    pub fn update_milestone(
+        &self,
+        id: &str,
+        patch: &MilestonePatch,
+        now: i64,
+    ) -> Result<Milestone, WorkError> {
+        let current = self.milestone(id)?;
+        let name = patch.name.as_deref().unwrap_or(&current.name);
+        if name.trim().is_empty() {
+            return Err(WorkError::Invalid(
+                "milestone name must not be empty".to_string(),
+            ));
+        }
+        let description = patch.description.as_deref().unwrap_or(&current.description);
+        let position = patch.position.unwrap_or(current.position);
+        let target_date = match &patch.target_date {
+            Some(value) => value.as_deref(),
+            None => current.target_date.as_deref(),
+        };
+        let branch = match &patch.branch {
+            Some(value) => value.as_deref(),
+            None => current.branch.as_deref(),
+        };
+        let pr_url = match &patch.pr_url {
+            Some(value) => value.as_deref(),
+            None => current.pr_url.as_deref(),
+        };
+        let integration_status = patch.integration_status.unwrap_or(current.integration_status);
+        self.db.execute(
+            "UPDATE milestones SET
+                 name = ?2, description = ?3, position = ?4, target_date = ?5,
+                 branch = ?6, pr_url = ?7, integration_status = ?8, updated_at = ?9
+             WHERE id = ?1",
+            &[
+                id.into(),
+                name.into(),
+                description.into(),
+                position.into(),
+                target_date.into(),
+                branch.into(),
+                pr_url.into(),
+                integration_status.into(),
+                now.into(),
+            ],
+        )?;
+        self.milestone(id)
     }
 
     // -------------------------------------------------------------------------
@@ -2676,6 +2747,29 @@ fn migrate_v17(connection: &mut Connection) -> Result<(), WorkError> {
     Ok(())
 }
 
+fn migrate_v18(connection: &mut Connection) -> Result<(), WorkError> {
+    let tx = connection.transaction()?;
+    let cols: HashSet<String> = {
+        let mut statement = tx.prepare("PRAGMA table_info(milestones)")?;
+        let mapped = statement.query_map([], |row| row.get::<_, String>(1))?;
+        mapped.collect::<Result<HashSet<_>, _>>()?
+    };
+    if !cols.contains("branch") {
+        tx.execute_batch("ALTER TABLE milestones ADD COLUMN branch TEXT;")?;
+    }
+    if !cols.contains("pr_url") {
+        tx.execute_batch("ALTER TABLE milestones ADD COLUMN pr_url TEXT;")?;
+    }
+    if !cols.contains("integration_status") {
+        tx.execute_batch(
+            "ALTER TABLE milestones ADD COLUMN integration_status TEXT NOT NULL DEFAULT 'open';",
+        )?;
+    }
+    tx.pragma_update(None, "user_version", 18)?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn validate_default_role(raw: &str) -> Result<String, WorkError> {
     let role = raw.trim().to_ascii_lowercase();
     if role.is_empty()
@@ -2948,8 +3042,11 @@ fn milestone_from_row(row: &DbRow) -> Result<Milestone, DbError> {
         description: row.get_string(3)?,
         position: row.get_f64(4)?,
         target_date: row.get_opt_string(5)?,
-        created_at: row.get_i64(6)?,
-        updated_at: row.get_i64(7)?,
+        branch: row.get_opt_string(6)?,
+        pr_url: row.get_opt_string(7)?,
+        integration_status: parse_col(IntegrationStatus::parse(&row.get_string(8)?))?,
+        created_at: row.get_i64(9)?,
+        updated_at: row.get_i64(10)?,
     })
 }
 
@@ -3219,8 +3316,9 @@ mod tests {
         // v14 adds projects.build_agent and agent_profiles.default_roles_json,
         // v15 adds projects.auto_advance,
         // v16 adds agent_types.print_prompt_flag,
-        // and v17 adds workers tracking by owner.
-        assert_eq!(v, 17);
+        // v17 adds workers tracking by owner,
+        // and v18 adds milestones.{branch, pr_url, integration_status}.
+        assert_eq!(v, 18);
         store.health_check().unwrap();
 
         let issue = store.issue("WORK-old1").unwrap();
@@ -3420,6 +3518,103 @@ mod tests {
             .collect();
         assert_eq!(ordered, [m1.id.clone(), m2.id]);
         assert_eq!(store.milestone(&m1.id).unwrap().name, "Build");
+    }
+
+    #[test]
+    fn milestone_patches_update_branch_pr_and_integration_status() {
+        let store = Store::in_memory().unwrap();
+        let project = store
+            .create_project("Cork v2", "", "", "sam", 1_000)
+            .unwrap();
+        let milestone = store
+            .add_milestone(&project.id, "Build", "Core work", 1.0, None, 1_010)
+            .unwrap();
+        // New milestones start open, with no branch or PR.
+        assert_eq!(milestone.integration_status, IntegrationStatus::Open);
+        assert_eq!(milestone.branch, None);
+        assert_eq!(milestone.pr_url, None);
+
+        let updated = store
+            .update_milestone(
+                &milestone.id,
+                &MilestonePatch {
+                    branch: Some(Some("feat/cork".to_string())),
+                    pr_url: Some(Some("https://example.test/pr/1".to_string())),
+                    integration_status: Some(IntegrationStatus::PrOpen),
+                    ..MilestonePatch::default()
+                },
+                1_020,
+            )
+            .unwrap();
+        assert_eq!(updated.branch.as_deref(), Some("feat/cork"));
+        assert_eq!(updated.pr_url.as_deref(), Some("https://example.test/pr/1"));
+        assert_eq!(updated.integration_status, IntegrationStatus::PrOpen);
+        assert_eq!(updated.updated_at, 1_020);
+        // Fields the patch left alone survive.
+        assert_eq!(updated.name, "Build");
+        assert_eq!(updated.description, "Core work");
+        assert_eq!(updated.position, 1.0);
+
+        // A JSON patch round-trips a valid status and clears a field with null.
+        let json_patch: MilestonePatch =
+            serde_json::from_str(r#"{"integration_status":"merged","branch":null}"#).unwrap();
+        let merged = store
+            .update_milestone(&milestone.id, &json_patch, 1_030)
+            .unwrap();
+        assert_eq!(merged.integration_status, IntegrationStatus::Merged);
+        assert_eq!(merged.branch, None);
+        assert_eq!(merged.pr_url.as_deref(), Some("https://example.test/pr/1"));
+
+        // Every canonical status is accepted and round-trips through its wire form.
+        for &status in IntegrationStatus::ALL {
+            assert_eq!(IntegrationStatus::parse(status.as_str()).unwrap(), status);
+        }
+
+        // An unknown status is rejected before it reaches the store.
+        assert!(matches!(
+            IntegrationStatus::parse("shipped"),
+            Err(WorkError::Invalid(_))
+        ));
+        assert!(serde_json::from_str::<MilestonePatch>(r#"{"integration_status":"shipped"}"#).is_err());
+    }
+
+    #[test]
+    fn migrate_v18_adds_milestone_integration_columns() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        // A pre-v18 milestones table, before the integration columns existed.
+        conn.execute_batch(
+            "CREATE TABLE milestones (
+                id TEXT PRIMARY KEY,
+                project TEXT NOT NULL,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                position REAL NOT NULL DEFAULT 0,
+                target_date TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            INSERT INTO milestones (id, project, name, description, position, target_date, created_at, updated_at)
+            VALUES ('MLS-1', 'PRJ-1', 'Legacy', '', 1.0, NULL, 1, 1);",
+        )
+        .unwrap();
+
+        migrate_v18(&mut conn).unwrap();
+
+        let v: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(v, 18);
+        let (branch, pr_url, status): (Option<String>, Option<String>, String) = conn
+            .query_row(
+                "SELECT branch, pr_url, integration_status FROM milestones WHERE id = 'MLS-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(branch, None);
+        assert_eq!(pr_url, None);
+        assert_eq!(status, "open");
     }
 
     #[test]
@@ -4218,7 +4413,7 @@ mod tests {
             .db()
             .query_row("PRAGMA user_version", &[], |row| row.get_i64(0))
             .unwrap();
-        assert_eq!(v, 17);
+        assert_eq!(v, 18);
 
         let proj = store.project("PRJ-1").unwrap();
         assert_eq!(proj.build_agent, None);
