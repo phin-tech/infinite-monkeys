@@ -211,6 +211,23 @@ pub fn pick_claimable_run<'a>(
     None
 }
 
+fn resolve_local_repo_path(repo: &str) -> Option<PathBuf> {
+    let trimmed = repo.trim();
+    let candidate = if let Some(stripped) = trimmed.strip_prefix("file://") {
+        PathBuf::from(stripped)
+    } else if let Some(stripped) = trimmed.strip_prefix("~/") {
+        let home = std::env::var("HOME").ok()?;
+        PathBuf::from(home).join(stripped)
+    } else {
+        PathBuf::from(trimmed)
+    };
+    if candidate.is_dir() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
 fn ensure_workspace(
     repo: Option<&str>,
     default_branch: &str,
@@ -223,6 +240,39 @@ fn ensure_workspace(
     let Some(repo) = repo.filter(|s| !s.trim().is_empty()) else {
         return Ok(default_cwd.to_path_buf());
     };
+    if let Some(local_path) = resolve_local_repo_path(repo) {
+        if !local_path.join(".git").exists() {
+            return Ok(local_path);
+        }
+        let branch = match issue_id {
+            Some(iss) => format!("task/{iss}-{run_id}"),
+            None => format!("run/{run_id}"),
+        };
+        let worktree_dir = workspace_dir.join("worktrees").join(run_id);
+        if let Some(parent) = worktree_dir.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if worktree_dir.is_dir() {
+            let _ = Command::new("git")
+                .arg("-C")
+                .arg(&local_path)
+                .args(["worktree", "remove", "--force"])
+                .arg(&worktree_dir)
+                .status();
+        }
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&local_path)
+            .args(["worktree", "add", "-B", &branch])
+            .arg(&worktree_dir)
+            .arg("HEAD")
+            .status()
+            .context("failed to run git worktree add for local repo")?;
+        if !status.success() {
+            bail!("git worktree add for local repo exited with {status}");
+        }
+        return Ok(worktree_dir);
+    }
     let slug = normalize_repo_slug(repo);
     if let Some(mapped) = repo_map.get(&slug) {
         return Ok(mapped.clone());
@@ -727,6 +777,18 @@ mod tests {
         let profile = json!({ "id": "PRF-1", "label": "Mystery", "agent": "unknown-cli" });
         let err = resolve_agent_type(&profile, &[omp_type()]).unwrap_err();
         assert!(err.to_string().contains("Settings"));
+    }
+
+    #[test]
+    fn resolve_local_repo_path_detects_existing_dirs() {
+        let dir = std::env::temp_dir();
+        assert_eq!(
+            resolve_local_repo_path(dir.to_str().unwrap()),
+            Some(dir.clone())
+        );
+        let file_url = format!("file://{}", dir.to_str().unwrap());
+        assert_eq!(resolve_local_repo_path(&file_url), Some(dir));
+        assert_eq!(resolve_local_repo_path("phin-tech/infinite-monkeys"), None);
     }
 
     #[test]
