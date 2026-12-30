@@ -1,0 +1,8 @@
+{
+  "name": "infinite-monkeys-herdr-mod",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test model.test.mjs"
+  }
+}

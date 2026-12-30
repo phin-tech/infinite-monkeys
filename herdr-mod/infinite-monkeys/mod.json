@@ -1,0 +1,30 @@
+{
+  "title": "Infinite Monkeys",
+  "place": "none",
+  "size": 360,
+  "focusable": true,
+  "overlay": { "kind": "dialog", "width": 980, "height": 0.85 },
+  "palette": [
+    {
+      "title": "Infinite Monkeys: Open Side Panel",
+      "command": "pane.split",
+      "args": { "direction": "right", "mod": "infinite-monkeys", "props": { "view": "sidebar" } },
+      "group": "Infinite Monkeys",
+      "words": "plans runs agents sidebar panel split"
+    },
+    {
+      "title": "Infinite Monkeys: Open Full Tab",
+      "command": "tab.new",
+      "args": { "name": "Infinite Monkeys", "mod": "infinite-monkeys", "props": { "view": "board", "expanded": true } },
+      "group": "Infinite Monkeys",
+      "words": "plans spec review board tab"
+    },
+    {
+      "title": "Infinite Monkeys: Quick Overlay",
+      "command": "mod.open",
+      "args": { "name": "infinite-monkeys" },
+      "group": "Infinite Monkeys",
+      "words": "dialog popup"
+    }
+  ]
+}
