@@ -278,7 +278,9 @@ fn check_milestone_complete(store: &Store, issue: &Issue) -> Result<CheckResult,
     let issues = store.project_issues_filtered(project_id, false)?;
     let remaining: Vec<String> = issues
         .into_iter()
-        .filter(|i| i.milestone.as_deref() == Some(milestone_id) && i.state.is_open())
+        .filter(|i| {
+            i.id != issue.id && i.milestone.as_deref() == Some(milestone_id) && i.state.is_open()
+        })
         .map(|i| i.id)
         .collect();
     if remaining.is_empty() {

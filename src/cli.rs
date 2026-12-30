@@ -26,6 +26,7 @@ server commands:
   agent add <name> [--db <file> | --database-url <url>]
   agent revoke <name> [--db <file> | --database-url <url>]
   plugin-worker [--plugins-dir <dir>] [--wait <secs>] [--once]
+  worker [--max-workers <n>] [--name <name>] [--workspace-dir <dir>] [--repo owner/repo=/path] [--log-dir <dir>] [--poll-seconds <n>] [--dry-run] [--once]
 
 global client options (accepted anywhere; env fallbacks in parentheses):
   --url <url>      Server base URL (MONKEYS_URL, default http://127.0.0.1:8088)
@@ -150,6 +151,17 @@ enum Command {
     PluginWorker {
         plugins_dir: String,
         wait_seconds: u64,
+        once: bool,
+    },
+    Worker {
+        name: String,
+        max_workers: usize,
+        poll_seconds: u64,
+        lease_seconds: i64,
+        workspace_dir: Option<String>,
+        log_dir: Option<String>,
+        repos: Vec<String>,
+        dry_run: bool,
         once: bool,
     },
     IssueList,
@@ -575,6 +587,7 @@ fn parse_invocation(
         }
         "plan" => parse_plan(&rest[1..])?,
         "plugin-worker" => parse_plugin_worker(&rest[1..])?,
+        "worker" => parse_worker(&rest[1..])?,
         "issue" => parse_issue(&rest[1..])?,
         "run" => parse_run(&rest[1..])?,
         "schedule" => parse_schedule(&rest[1..])?,
@@ -1631,6 +1644,49 @@ fn execute(client: &Client, command: &Command) -> anyhow::Result<Value> {
             wait_seconds,
             once,
         } => execute_plugin_worker(client, plugins_dir, *wait_seconds, *once),
+        Command::Worker {
+            name,
+            max_workers,
+            poll_seconds,
+            lease_seconds,
+            workspace_dir,
+            log_dir,
+            repos,
+            dry_run,
+            once,
+        } => {
+            let repo_map = crate::worker::parse_repo_mappings(repos)?;
+            let default_ws = std::env::var("HOME")
+                .map(|h| {
+                    std::path::PathBuf::from(h).join(".local/share/infinite-monkeys/workspaces")
+                })
+                .unwrap_or_else(|_| std::path::PathBuf::from("/tmp/monkeys-workspaces"));
+            let ws_dir = workspace_dir
+                .as_deref()
+                .map(std::path::PathBuf::from)
+                .unwrap_or(default_ws);
+            let logs = log_dir
+                .as_deref()
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from("/tmp/monkeys-worker-logs"));
+            let default_cwd = std::env::current_dir()
+                .unwrap_or_else(|_| std::path::PathBuf::from("."));
+            crate::worker::run(&crate::worker::WorkerConfig {
+                server_url: client.base_url.clone(),
+                token: client.token.clone(),
+                name: name.clone(),
+                max_workers: *max_workers,
+                poll_seconds: *poll_seconds,
+                lease_seconds: *lease_seconds,
+                workspace_dir: ws_dir,
+                log_dir: logs,
+                repo_map,
+                default_cwd,
+                dry_run: *dry_run,
+                once: *once,
+            })?;
+            Ok(json!({ "ok": true }))
+        }
         Command::PlanWait {
             id,
             after_version,
@@ -2218,6 +2274,7 @@ fn format_human(command: &Command, value: &Value) -> String {
             let processed = value.get("processed").and_then(Value::as_u64).unwrap_or(0);
             format!("plugin-worker exited after processing {processed} run(s)\n")
         }
+        Command::Worker { .. } => "worker exited cleanly\n".to_string(),
         Command::PlanWait { .. } => {
             let timed_out = value
                 .get("timed_out")
@@ -2629,6 +2686,91 @@ fn s<'a>(value: &'a Value, key: &str) -> &'a str {
 
 fn n(value: &Value, key: &str) -> i64 {
     value.get(key).and_then(Value::as_i64).unwrap_or(0)
+}
+
+fn parse_worker(args: &[String]) -> anyhow::Result<Command> {
+    let mut name = std::env::var("MONKEYS_WORKER_NAME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "monkeys-worker".to_string());
+    let mut max_workers: usize = 2;
+    let mut poll_seconds: u64 = 2;
+    let mut lease_seconds: i64 = 1800;
+    let mut workspace_dir: Option<String> = None;
+    let mut log_dir: Option<String> = None;
+    let mut repos: Vec<String> = Vec::new();
+    let mut dry_run = false;
+    let mut once = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--name" => {
+                i += 1;
+                name = args.get(i).context("--name requires a value")?.clone();
+            }
+            "--max-workers" => {
+                i += 1;
+                max_workers = args
+                    .get(i)
+                    .context("--max-workers requires a value")?
+                    .parse::<usize>()
+                    .context("--max-workers must be a positive integer")?;
+                if max_workers == 0 {
+                    bail!("--max-workers must be >= 1");
+                }
+            }
+            "--poll-seconds" => {
+                i += 1;
+                poll_seconds = args
+                    .get(i)
+                    .context("--poll-seconds requires a value")?
+                    .parse::<u64>()
+                    .context("--poll-seconds must be a non-negative integer")?;
+            }
+            "--lease-seconds" => {
+                i += 1;
+                lease_seconds = args
+                    .get(i)
+                    .context("--lease-seconds requires a value")?
+                    .parse::<i64>()
+                    .context("--lease-seconds must be a positive integer")?;
+            }
+            "--workspace-dir" => {
+                i += 1;
+                workspace_dir = Some(
+                    args.get(i)
+                        .context("--workspace-dir requires a value")?
+                        .clone(),
+                );
+            }
+            "--log-dir" => {
+                i += 1;
+                log_dir = Some(args.get(i).context("--log-dir requires a value")?.clone());
+            }
+            "--repo" => {
+                i += 1;
+                repos.push(args.get(i).context("--repo requires owner/repo=/path")?.clone());
+            }
+            "--dry-run" => dry_run = true,
+            "--once" => once = true,
+            other => bail!("unexpected worker option: {other}"),
+        }
+        i += 1;
+    }
+
+    Ok(Command::Worker {
+        name,
+        max_workers,
+        poll_seconds,
+        lease_seconds,
+        workspace_dir,
+        log_dir,
+        repos,
+        dry_run,
+        once,
+    })
 }
 
 fn parse_plugin_worker(args: &[String]) -> anyhow::Result<Command> {

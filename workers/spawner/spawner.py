@@ -295,20 +295,32 @@ def reap_finished(
         if code == 0:
             print(f"[spawner] {job.run_id} finished ok ({elapsed:.1f}s)")
             if not dry_run:
-                client.finish_run(
-                    job.run_id,
-                    outcome="done",
-                    comment=output_tail or f"Exited 0 in {elapsed:.1f}s.",
-                )
+                try:
+                    client.finish_run(
+                        job.run_id,
+                        outcome="done",
+                        comment=output_tail or f"Exited 0 in {elapsed:.1f}s.",
+                    )
+                except RuntimeError as exc:
+                    if "HTTP 409" in str(exc):
+                        print(f"[spawner] {job.run_id} already finished by agent; skipping.")
+                    else:
+                        print(f"[spawner] finish failed for {job.run_id}: {exc}", file=sys.stderr)
         else:
             msg = f"Exited with code {code} after {elapsed:.1f}s."
             print(f"[spawner] {job.run_id} failed: {msg}")
             if not dry_run:
-                client.finish_run(
-                    job.run_id,
-                    outcome="failed",
-                    error=f"{msg}\n{output_tail}".strip(),
-                )
+                try:
+                    client.finish_run(
+                        job.run_id,
+                        outcome="failed",
+                        error=f"{msg}\n{output_tail}".strip(),
+                    )
+                except RuntimeError as exc:
+                    if "HTTP 409" in str(exc):
+                        print(f"[spawner] {job.run_id} already finished by agent; skipping.")
+                    else:
+                        print(f"[spawner] finish failed for {job.run_id}: {exc}", file=sys.stderr)
     return still_running
 
 

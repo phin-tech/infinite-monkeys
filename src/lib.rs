@@ -31,6 +31,7 @@ mod plugins;
 mod state;
 mod store;
 mod webhooks;
+mod worker;
 
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};

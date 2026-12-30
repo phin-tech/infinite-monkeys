@@ -198,7 +198,6 @@
   let editBuildAgent = $state("");
   let savingBuilder = $state(false);
   let startingBuild = $state(false);
-  let togglingAutoAdvance = $state(false);
 
   // Approval / Request Changes
   let showChangesBox = $state(false);
@@ -286,6 +285,17 @@
   let allWorkflowRuns = $state<WorkflowRun[]>([]);
   let issueWorkflowRuns = $state<WorkflowRun[]>([]);
   let issueStandaloneRuns = $state<Run[]>([]);
+  let hasActiveIssueRun = $derived(
+    issueWorkflowRuns.some(
+      (r) =>
+        r.status === "running" ||
+        r.status === "waiting" ||
+        r.status.startsWith("paused"),
+    ) ||
+      issueStandaloneRuns.some(
+        (r) => r.status === "queued" || r.status === "running",
+      ),
+  );
   let selectedWorkflowId = $state("");
   let startingWorkflow = $state(false);
   let lastStartedRun = $state<WorkflowRun | null>(null);
@@ -889,23 +899,6 @@
       await refreshAll();
     });
     startingBuild = false;
-  }
-
-  async function toggleAutoAdvance(proj: { id: string; auto_advance?: boolean }) {
-    const next = !proj.auto_advance;
-    togglingAutoAdvance = true;
-    await runAction(async () => {
-      await api("PATCH", `/projects/${encodeURIComponent(proj.id)}`, {
-        auto_advance: next,
-      });
-      toast(
-        next
-          ? "Auto-advance enabled — completing a task queues the next ready build."
-          : "Auto-advance disabled.",
-      );
-      await refreshAll();
-    });
-    togglingAutoAdvance = false;
   }
 
   async function saveProjectRepo(event: SubmitEvent, projectId: string) {
@@ -1866,16 +1859,6 @@
             >
               {proj.repo ? "Repo" : "+ Repo"}
             </button>
-            <button
-              type="button"
-              class={["auto-advance-toggle", "small", proj.auto_advance && "active"]}
-              aria-pressed={Boolean(proj.auto_advance)}
-              disabled={togglingAutoAdvance}
-              onclick={() => void toggleAutoAdvance(proj)}
-            >
-              <span class="auto-advance-dot" aria-hidden="true"></span>
-              <span>Auto-advance</span>
-            </button>
             {#if proj.approval_status === "approved"}
               <button
                 type="button"
@@ -2297,7 +2280,7 @@
               </div>
             {/if}
 
-            {#if workflows.length > 0}
+            {#if workflows.length > 0 && !hasActiveIssueRun}
               <form
                 class="row"
                 style="gap: 6px; margin-top: 6px;"
@@ -2614,42 +2597,6 @@
   }
   .plan-note-compact.approved .plan-note-link:hover:not(:disabled) {
     background: rgba(21, 117, 57, 0.11);
-  }
-  .auto-advance-toggle {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    white-space: nowrap;
-    line-height: 1.25;
-    border: 1px solid transparent;
-    background: transparent;
-    box-shadow: none;
-    color: var(--text-muted);
-    font-weight: 550;
-  }
-  .auto-advance-toggle:hover:not(:disabled) {
-    background: var(--surface-hover);
-    color: var(--text);
-  }
-  .auto-advance-toggle.active {
-    background: var(--ok-bg);
-    border-color: var(--ok-border);
-    color: var(--ok-text);
-  }
-  .auto-advance-toggle.active:hover:not(:disabled) {
-    background: var(--ok-bg);
-    filter: brightness(0.97);
-  }
-  .auto-advance-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 999px;
-    background: currentColor;
-    opacity: 0.45;
-    flex: none;
-  }
-  .auto-advance-toggle.active .auto-advance-dot {
-    opacity: 1;
   }
   .dep-group {
     display: flex;
