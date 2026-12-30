@@ -80,8 +80,8 @@ async function fetchJson(url, options = {}) {
   }
   args.push(url);
   const res = await exec("curl", args);
-  if (!res || res.exit_code !== 0) {
-    throw new Error(res?.stderr?.trim() || `curl failed (${res?.exit_code ?? "?"})`);
+  if (!res || res.code !== 0) {
+    throw new Error(res?.stderr?.trim() || `curl failed (${res?.code ?? "?"})`);
   }
   return res.stdout ? JSON.parse(res.stdout) : null;
 }
