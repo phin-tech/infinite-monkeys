@@ -154,6 +154,15 @@
     <button
       type="button"
       class="tab"
+      class:active={activeTab === "worker"}
+      aria-current={activeTab === "worker" ? "page" : undefined}
+      onclick={() => onTab("worker")}
+    >
+      Worker
+    </button>
+    <button
+      type="button"
+      class="tab"
       class:active={activeTab === "settings"}
       aria-current={activeTab === "settings" ? "page" : undefined}
       onclick={() => onTab("settings")}

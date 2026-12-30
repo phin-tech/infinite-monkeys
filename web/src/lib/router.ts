@@ -1,4 +1,4 @@
-export type TabId = "plans" | "schedules" | "workflows" | "settings";
+export type TabId = "plans" | "schedules" | "workflows" | "worker" | "settings";
 
 export interface RouteState {
   tab: TabId;
@@ -81,6 +81,15 @@ export function parseRoute(pathname: string): RouteState {
       workflowRunId: first,
     };
   }
+  if (section === "worker") {
+    return {
+      tab: "worker",
+      projectId: null,
+      issueId: null,
+      workflowId: null,
+      workflowRunId: null,
+    };
+  }
   if (section === "settings") {
     return {
       tab: "settings",
@@ -97,6 +106,8 @@ export function routePath(state: RouteState): string {
   switch (state.tab) {
     case "schedules":
       return "/app/schedules";
+    case "worker":
+      return "/app/worker";
     case "settings":
       return "/app/settings";
     case "workflows":
