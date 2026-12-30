@@ -120,9 +120,10 @@ export default class InfiniteMonkeysMod extends View {
     });
   }
 
-  poll(cx) {
-    if (this.demo || this.inFlight) return;
-    if (herdrWindow() && !herdrWindow().visible) return;
+  poll(cx, force = false) {
+    if (this.demo) return;
+    if (this.inFlight && !force) return;
+    if (!force && herdrWindow() && !herdrWindow().visible) return;
     this.inFlight = true;
     const base = this.state.serverUrl;
     const startedAtMutation = this.state.mutationSeq;
@@ -181,12 +182,16 @@ export default class InfiniteMonkeysMod extends View {
           token: this.token,
           body,
         });
+        const updated = this.state.projects.map((p) =>
+          p.id === project.id ? { ...p, approval_status: status } : p,
+        );
         this.state = {
           ...this.state,
+          projects: updated,
           mutationSeq: this.state.mutationSeq + 1,
           notice: `${project.name}: ${approvalLabel(status)}.`,
         };
-        this.poll(spawnCx);
+        this.poll(spawnCx, true);
       } catch (err) {
         this.state = { ...this.state, error: String(err?.message || err) };
       } finally {
@@ -213,13 +218,17 @@ export default class InfiniteMonkeysMod extends View {
           token: this.token,
           body: { review_agent: profileId || null },
         });
+        const updated = this.state.projects.map((p) =>
+          p.id === project.id ? { ...p, review_agent: profileId || null } : p,
+        );
         this.state = {
           ...this.state,
+          projects: updated,
           mutationSeq: this.state.mutationSeq + 1,
           selectedProfileId: profileId,
           notice: `Assigned ${profileId || "none"} to ${project.name}.`,
         };
-        this.poll(spawnCx);
+        this.poll(spawnCx, true);
       } catch (err) {
         this.state = { ...this.state, error: String(err?.message || err) };
       } finally {
