@@ -85,6 +85,33 @@ fn local_worker_status(state: State<'_, LocalWorkerState>) -> WorkerStatus {
 }
 
 #[tauri::command]
+fn pick_local_folder() -> Result<Option<String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let output = Command::new("osascript")
+            .args([
+                "-e",
+                "POSIX path of (choose folder with prompt \"Select a repository folder\")",
+            ])
+            .output()
+            .map_err(|err| format!("Could not open folder picker: {err}"))?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if path.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(path.trim_end_matches('/').to_string()))
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("Folder picker is only available on macOS.".to_string())
+    }
+}
+
+#[tauri::command]
 fn clear_local_worker_logs(state: State<'_, LocalWorkerState>) {
     if let Ok(mut inner) = state.0.lock() {
         inner.lines.clear();
@@ -238,7 +265,8 @@ pub fn run() {
             local_worker_status,
             start_local_worker,
             stop_local_worker,
-            clear_local_worker_logs
+            clear_local_worker_logs,
+            pick_local_folder
         ])
         .setup(|app| {
             ensure_local_server(app);

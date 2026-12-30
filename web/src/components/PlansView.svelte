@@ -190,6 +190,29 @@
   let editRepo = $state("");
   let editDefaultBranch = $state("");
   let savingRepo = $state(false);
+  const canPickLocalFolder =
+    typeof window !== "undefined" &&
+    Boolean(
+      (window as unknown as { __TAURI_INTERNALS__?: { invoke?: unknown } })
+        .__TAURI_INTERNALS__?.invoke,
+    );
+
+  async function pickLocalRepoFolder() {
+    const win = window as unknown as {
+      __TAURI_INTERNALS__?: { invoke: <T>(cmd: string) => Promise<T> };
+    };
+    if (!win.__TAURI_INTERNALS__?.invoke) return;
+    try {
+      const selected = await win.__TAURI_INTERNALS__.invoke<string | null>(
+        "pick_local_folder",
+      );
+      if (selected) {
+        editRepo = selected;
+      }
+    } catch (err) {
+      toastError(err instanceof Error ? err.message : String(err));
+    }
+  }
 
   // Agent profiles & Edit Builder inline form
   let agentProfiles = $state<AgentProfile[]>([]);
@@ -1667,7 +1690,7 @@
                   Repository
                   <input
                     type="text"
-                    placeholder="phin-tech/infinite-monkeys or https://github.com/..."
+                    placeholder="owner/repo, https://github.com/..., or /local/path"
                     bind:value={editRepo}
                   />
                 </label>
@@ -1684,6 +1707,16 @@
                 <button type="submit" class="primary small" disabled={savingRepo}>
                   {savingRepo ? "Saving…" : "Save Repo"}
                 </button>
+                {#if canPickLocalFolder}
+                  <button
+                    type="button"
+                    class="small"
+                    disabled={savingRepo}
+                    onclick={() => void pickLocalRepoFolder()}
+                  >
+                    Pick Folder…
+                  </button>
+                {/if}
                 <button
                   type="button"
                   class="ghost small"
