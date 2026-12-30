@@ -11,6 +11,7 @@
     NewAgentType,
     PermissionMode,
     PluginInfo,
+    Run,
     SandboxMode,
     Worker,
   } from "../lib/types";
@@ -171,6 +172,8 @@
   let usingFallbackAgentTypes = $state(false);
   let plugins = $state<PluginInfo[]>([]);
   let workers = $state<Worker[]>([]);
+  let activeRuns = $state<Run[]>([]);
+  let queuedRuns = $state<Run[]>([]);
   let loading = $state(false);
   let saving = $state(false);
   let deletingId = $state<string | null>(null);
@@ -393,12 +396,14 @@
   async function loadAll() {
     loading = true;
     try {
-      const [profilesRes, pluginsRes, agentTypesRes, workersRes] =
+      const [profilesRes, pluginsRes, agentTypesRes, workersRes, runningRes, queuedRes] =
         await Promise.allSettled([
           api<AgentProfile[]>("GET", "/agent-profiles"),
           api<PluginInfo[]>("GET", "/plugins"),
           api<AgentType[]>("GET", "/agent-types"),
           api<Worker[]>("GET", "/workers"),
+          api<Run[]>("GET", "/runs?status=running&limit=20"),
+          api<Run[]>("GET", "/runs?status=queued&limit=20"),
         ]);
       if (profilesRes.status === "fulfilled") {
         profiles = Array.isArray(profilesRes.value) ? profilesRes.value : [];
@@ -412,6 +417,14 @@
       workers =
         workersRes.status === "fulfilled" && Array.isArray(workersRes.value)
           ? workersRes.value
+          : [];
+      activeRuns =
+        runningRes.status === "fulfilled" && Array.isArray(runningRes.value)
+          ? runningRes.value
+          : [];
+      queuedRuns =
+        queuedRes.status === "fulfilled" && Array.isArray(queuedRes.value)
+          ? queuedRes.value
           : [];
       if (
         agentTypesRes.status === "fulfilled" &&
@@ -1401,6 +1414,64 @@
     <div class="settings-workspace">
       <section class="stack" style="gap: 10px; min-width: 0;">
         <div class="milestone-head" style="margin-bottom: 0;">
+          <div class="row" style="gap: 8px;">
+            <h3>Active Work</h3>
+            <span class={["pill num", { ok: activeRuns.length > 0 }]}>
+              {activeRuns.length} running
+            </span>
+            <span class="pill num">{queuedRuns.length} queued</span>
+          </div>
+          <span class="meta">
+            Runs currently claimed by workers or waiting in queue
+          </span>
+        </div>
+
+        {#if activeRuns.length === 0 && queuedRuns.length === 0}
+          <div class="empty-box">
+            <p class="empty-box-title">All quiet</p>
+            <p class="meta" style="margin: 0;">
+              No running or queued runs right now.
+            </p>
+          </div>
+        {:else}
+          <div class="stack" style="gap: 8px;">
+            {#each [...activeRuns, ...queuedRuns] as run (run.id)}
+              <div class="panel profile-card">
+                <div class="between" style="align-items: flex-start; gap: 10px;">
+                  <div style="min-width: 0;">
+                    <div class="row" style="gap: 6px; flex-wrap: wrap;">
+                      <span class={["pill", { ok: run.status === "running", info: run.status === "queued" }]}>
+                        {run.status}
+                      </span>
+                      <strong class="profile-label mono">{run.id}</strong>
+                      <span class="pill mono">{run.agent_name}</span>
+                      {#if run.issue_id}
+                        <span class="pill info mono">{run.issue_id}</span>
+                      {/if}
+                      {#if run.project_id}
+                        <span class="pill mono">{run.project_id}</span>
+                      {/if}
+                    </div>
+                    <div class="meta mono" style="margin-top: 3px;">
+                      {#if run.status === "running"}
+                        claimed by {run.claimed_by || "unknown"} · started {formatTime(run.started_at || run.created_at)}
+                      {:else}
+                        queued {formatTime(run.created_at)}
+                      {/if}
+                    </div>
+                  </div>
+                </div>
+                {#if run.prompt}
+                  <div class="meta" style="margin-top: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
+                    {run.prompt}
+                  </div>
+                {/if}
+              </div>
+            {/each}
+          </div>
+        {/if}
+
+        <div class="milestone-head" style="margin-bottom: 0; margin-top: 6px;">
           <div class="row" style="gap: 8px;">
             <h3>Registered Workers</h3>
             <span class="pill num">{workers.length}</span>

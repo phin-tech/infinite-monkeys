@@ -22,7 +22,7 @@ use crate::store::{
 const RUN_COLUMNS: &str = "id, trigger_kind, trigger_id, workflow_run_id, step_key, attempt, via_edge_id, \
     project_id, issue_id, agent_name, prompt, status, outcome, claimed_by, lease_until, model, \
     input_tokens, output_tokens, cache_read_tokens, cost_usd, comment_id, error, \
-    created_at, started_at, finished_at";
+    created_at, started_at, finished_at, milestone_id";
 
 const SCHEDULE_COLUMNS: &str = "id, name, enabled, kind, cron_expr, from_state, to_state, \
     label_filter, project_id, agent_name, prompt_template, webhook_url, \
@@ -40,7 +40,7 @@ const WORKFLOW_EDGE_COLUMNS: &str =
 
 const WORKFLOW_RUN_COLUMNS: &str = "id, workflow_id, issue_id, parent_workflow_run_id, status, current_step, loop_count, \
     total_input_tokens, total_output_tokens, total_cache_read_tokens, total_cost_usd, \
-    started_by, started_at, finished_at";
+    started_by, started_at, finished_at, milestone_id";
 
 const MAX_SUB_WORKFLOW_DEPTH: usize = 5;
 
@@ -66,6 +66,7 @@ pub struct Run {
     pub attempt: i64,
     pub via_edge_id: Option<String>,
     pub project_id: Option<String>,
+    pub milestone_id: Option<String>,
     pub issue_id: Option<String>,
     pub agent_name: String,
     pub prompt: String,
@@ -155,11 +156,18 @@ pub fn enqueue_run(store: &Store, input: &EnqueueRun<'_>, now: i64) -> Result<Ru
         )?,
         None => 0,
     };
+    let milestone_id = match input.issue_id {
+        Some(iss_id) => store
+            .issue(iss_id)
+            .ok()
+            .and_then(|issue| issue.milestone),
+        None => None,
+    };
     store.db().execute(
         "INSERT INTO runs (
              id, trigger_kind, trigger_id, workflow_run_id, step_key, attempt, step_order,
-             via_edge_id, project_id, issue_id, agent_name, prompt, status, created_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'queued', ?13)",
+             via_edge_id, project_id, milestone_id, issue_id, agent_name, prompt, status, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'queued', ?14)",
         &[
             id.as_str().into(),
             input.trigger_kind.into(),
@@ -170,6 +178,7 @@ pub fn enqueue_run(store: &Store, input: &EnqueueRun<'_>, now: i64) -> Result<Ru
             step_order.into(),
             input.via_edge_id.into(),
             input.project_id.into(),
+            milestone_id.as_deref().into(),
             input.issue_id.into(),
             input.agent_name.into(),
             input.prompt.into(),
@@ -1743,6 +1752,7 @@ pub struct WorkflowRun {
     pub id: String,
     pub workflow_id: String,
     pub issue_id: String,
+    pub milestone_id: Option<String>,
     pub parent_workflow_run_id: Option<String>,
     pub status: WorkflowRunStatus,
     pub current_step: Option<String>,
@@ -1976,13 +1986,14 @@ fn start_workflow_with_parent(
     let wf_run_id = new_id("WFR");
     store.db().execute(
         "INSERT INTO workflow_runs (
-             id, workflow_id, issue_id, parent_workflow_run_id, status, current_step, loop_count,
+             id, workflow_id, issue_id, milestone_id, parent_workflow_run_id, status, current_step, loop_count,
              started_by, started_at
-         ) VALUES (?1, ?2, ?3, ?4, 'running', ?5, 0, ?6, ?7)",
+         ) VALUES (?1, ?2, ?3, ?4, ?5, 'running', ?6, 0, ?7, ?8)",
         &[
             wf_run_id.as_str().into(),
             workflow_id.into(),
             issue_id.into(),
+            issue.milestone.as_deref().into(),
             parent_workflow_run_id.into(),
             entry.step_key.as_str().into(),
             actor.into(),
@@ -2076,6 +2087,19 @@ fn start_workflow_with_parent(
     )?;
 
     Ok((get_workflow_run_row(store, &wf_run_id)?, run))
+}
+
+/// Lists Workflow runs newest first, optionally filtered by `milestone_id`.
+pub fn list_workflow_runs_by_milestone(
+    store: &Store,
+    milestone_id: &str,
+) -> Result<Vec<WorkflowRun>, WorkError> {
+    let sql = format!(
+        "SELECT {WORKFLOW_RUN_COLUMNS} FROM workflow_runs WHERE milestone_id = ?1 ORDER BY started_at DESC, id DESC"
+    );
+    Ok(store
+        .db()
+        .query_all(&sql, &[milestone_id.into()], workflow_run_from_row)?)
 }
 
 /// Lists Workflow runs newest first, optionally filtered by `workflow_id` and/or `issue_id`.
@@ -3185,6 +3209,7 @@ fn run_from_row(row: &DbRow) -> Result<Run, DbError> {
         created_at: row.get_i64(22)?,
         started_at: row.get_opt_i64(23)?,
         finished_at: row.get_opt_i64(24)?,
+        milestone_id: row.get_opt_string(25)?,
     })
 }
 
@@ -3601,6 +3626,7 @@ fn workflow_run_from_row(row: &DbRow) -> Result<WorkflowRun, DbError> {
         started_by: row.get_string(11)?,
         started_at: row.get_i64(12)?,
         finished_at: row.get_opt_i64(13)?,
+        milestone_id: row.get_opt_string(14)?,
     })
 }
 

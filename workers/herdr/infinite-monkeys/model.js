@@ -630,3 +630,23 @@ export function stalledReason(run, matchedTerm = null, nowSec = Math.floor(Date.
   }
   return null;
 }
+
+export function milestoneBranchName(milestone, defaultBranch = "main") {
+  if (milestone && typeof milestone.branch === "string" && milestone.branch.trim()) {
+    return milestone.branch.trim();
+  }
+  if (milestone && typeof milestone.id === "string" && milestone.id.trim()) {
+    return `milestone/${milestone.id.trim()}`;
+  }
+  return defaultBranch;
+}
+
+export function buildMergeResultRequest(status, error = null) {
+  const normalized = String(status || "").trim().toLowerCase();
+  if (!["clean", "conflict", "test_failed"].includes(normalized)) {
+    throw new Error(`Invalid merge status '${status}': expected clean, conflict, or test_failed`);
+  }
+  const payload = { status: normalized };
+  if (error) payload.error = String(error);
+  return payload;
+}

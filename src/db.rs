@@ -270,6 +270,7 @@ const POSTGRES_V2_SCHEMA: &str = "
         id TEXT PRIMARY KEY,
         workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
         issue_id TEXT NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
+        milestone_id TEXT REFERENCES milestones(id) ON DELETE SET NULL,
         parent_workflow_run_id TEXT REFERENCES workflow_runs(id) ON DELETE SET NULL,
         status TEXT NOT NULL,
         current_step TEXT,
@@ -292,6 +293,7 @@ const POSTGRES_V2_SCHEMA: &str = "
         step_order BIGINT NOT NULL DEFAULT 0,
         via_edge_id TEXT,
         project_id TEXT,
+        milestone_id TEXT REFERENCES milestones(id) ON DELETE SET NULL,
         issue_id TEXT,
         agent_name TEXT NOT NULL,
         prompt TEXT NOT NULL DEFAULT '',
@@ -1200,6 +1202,21 @@ impl Db {
                 tx.execute(
                     "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
                     &[DbVal::Int(18)],
+                )?;
+            }
+            let v19_applied = tx.query_opt(
+                "SELECT version FROM schema_migrations WHERE version = ?1",
+                &[DbVal::Int(19)],
+                |row| row.get_i64(0),
+            )?;
+            if v19_applied.is_none() {
+                tx.execute_batch(
+                    "ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS milestone_id TEXT REFERENCES milestones(id) ON DELETE SET NULL;
+                     ALTER TABLE runs ADD COLUMN IF NOT EXISTS milestone_id TEXT REFERENCES milestones(id) ON DELETE SET NULL;",
+                )?;
+                tx.execute(
+                    "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
+                    &[DbVal::Int(19)],
                 )?;
             }
             Ok::<(), DbError>(())

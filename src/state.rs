@@ -224,6 +224,7 @@ string_enum! {
         NoOpenBlockers => "no_open_blockers",
         PrChecksGreen => "pr_checks_green",
         CreatePr => "create_pr",
+        MilestoneComplete => "milestone_complete",
     }
 }
 

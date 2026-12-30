@@ -314,6 +314,7 @@ const V2_TABLES: &str = "
         id TEXT PRIMARY KEY,
         workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
         issue_id TEXT NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
+        milestone_id TEXT REFERENCES milestones(id) ON DELETE SET NULL,
         parent_workflow_run_id TEXT REFERENCES workflow_runs(id) ON DELETE SET NULL,
         status TEXT NOT NULL,
         current_step TEXT,
@@ -336,6 +337,7 @@ const V2_TABLES: &str = "
         step_order INTEGER NOT NULL DEFAULT 0,
         via_edge_id TEXT,
         project_id TEXT,
+        milestone_id TEXT REFERENCES milestones(id) ON DELETE SET NULL,
         issue_id TEXT,
         agent_name TEXT NOT NULL,
         prompt TEXT NOT NULL DEFAULT '',
@@ -817,6 +819,9 @@ impl Store {
         }
         if version < 18 {
             migrate_v18(&mut connection)?;
+        }
+        if version < 19 {
+            migrate_v19(&mut connection)?;
         }
         Ok(Store {
             db: Db::Sqlite(connection),
@@ -2770,6 +2775,33 @@ fn migrate_v18(connection: &mut Connection) -> Result<(), WorkError> {
     Ok(())
 }
 
+fn migrate_v19(connection: &mut Connection) -> Result<(), WorkError> {
+    let tx = connection.transaction()?;
+    let wf_cols: HashSet<String> = {
+        let mut statement = tx.prepare("PRAGMA table_info(workflow_runs)")?;
+        let mapped = statement.query_map([], |row| row.get::<_, String>(1))?;
+        mapped.collect::<Result<HashSet<_>, _>>()?
+    };
+    if !wf_cols.contains("milestone_id") {
+        tx.execute_batch(
+            "ALTER TABLE workflow_runs ADD COLUMN milestone_id TEXT REFERENCES milestones(id) ON DELETE SET NULL;",
+        )?;
+    }
+    let run_cols: HashSet<String> = {
+        let mut statement = tx.prepare("PRAGMA table_info(runs)")?;
+        let mapped = statement.query_map([], |row| row.get::<_, String>(1))?;
+        mapped.collect::<Result<HashSet<_>, _>>()?
+    };
+    if !run_cols.contains("milestone_id") {
+        tx.execute_batch(
+            "ALTER TABLE runs ADD COLUMN milestone_id TEXT REFERENCES milestones(id) ON DELETE SET NULL;",
+        )?;
+    }
+    tx.pragma_update(None, "user_version", 19)?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn validate_default_role(raw: &str) -> Result<String, WorkError> {
     let role = raw.trim().to_ascii_lowercase();
     if role.is_empty()
@@ -3317,8 +3349,9 @@ mod tests {
         // v15 adds projects.auto_advance,
         // v16 adds agent_types.print_prompt_flag,
         // v17 adds workers tracking by owner,
-        // and v18 adds milestones.{branch, pr_url, integration_status}.
-        assert_eq!(v, 18);
+        // and v18 adds milestones.{branch, pr_url, integration_status},
+        // and v19 adds milestone_id to workflow_runs and runs.
+        assert_eq!(v, 19);
         store.health_check().unwrap();
 
         let issue = store.issue("WORK-old1").unwrap();
@@ -4413,7 +4446,7 @@ mod tests {
             .db()
             .query_row("PRAGMA user_version", &[], |row| row.get_i64(0))
             .unwrap();
-        assert_eq!(v, 18);
+        assert_eq!(v, 19);
 
         let proj = store.project("PRJ-1").unwrap();
         assert_eq!(proj.build_agent, None);

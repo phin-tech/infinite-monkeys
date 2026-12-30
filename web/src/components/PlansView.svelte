@@ -1,6 +1,7 @@
 <script lang="ts">
   import { orderIssues } from "../lib/orderIssues";
   import LedgerPanel from "./LedgerPanel.svelte";
+  import MarkdownBody from "./MarkdownBody.svelte";
   import SpecPanel from "./SpecPanel.svelte";
   import type {
     AgentProfile,
@@ -284,6 +285,7 @@
   let busyLink = $state(false);
   let allWorkflowRuns = $state<WorkflowRun[]>([]);
   let issueWorkflowRuns = $state<WorkflowRun[]>([]);
+  let issueStandaloneRuns = $state<Run[]>([]);
   let selectedWorkflowId = $state("");
   let startingWorkflow = $state(false);
   let lastStartedRun = $state<WorkflowRun | null>(null);
@@ -483,18 +485,22 @@
     loadingDetail = true;
     try {
       const encoded = encodeURIComponent(issueId);
-      const [loadedComments, loadedAttachments, loadedLinks, loadedRuns] =
+      const [loadedComments, loadedAttachments, loadedLinks, loadedRuns, loadedAllRuns] =
         await Promise.all([
           api<Comment[]>("GET", `/issues/${encoded}/comments`),
           api<Attachment[]>("GET", `/issues/${encoded}/attachments`),
           api<Link[]>("GET", `/issues/${encoded}/links`),
           api<WorkflowRun[]>("GET", `/workflow-runs?issue_id=${encoded}`),
+          api<Run[]>("GET", `/runs?limit=200`),
         ]);
       if (seq !== detailLoadSeq) return;
       comments = loadedComments;
       attachments = loadedAttachments;
       issueLinks = Array.isArray(loadedLinks) ? loadedLinks : [];
       issueWorkflowRuns = loadedRuns;
+      issueStandaloneRuns = Array.isArray(loadedAllRuns)
+        ? loadedAllRuns.filter((r) => r.issue_id === issueId && !r.workflow_run_id)
+        : [];
     } catch (err) {
       if (seq !== detailLoadSeq) return;
       toastError(err instanceof Error ? err.message : String(err));
@@ -1977,7 +1983,27 @@
         {#each milestoneGroups as group (group.milestone?.id ?? "__none__")}
           <section class="milestone-block">
             <div class="milestone-head">
-              <h3>{group.milestone ? group.milestone.name : "No milestone"}</h3>
+              <div class="row" style="gap: 6px; flex-wrap: wrap;">
+                <h3>{group.milestone ? group.milestone.name : "No milestone"}</h3>
+                {#if group.milestone?.branch}
+                  <span class="pill mono">{group.milestone.branch}</span>
+                {/if}
+                {#if group.milestone?.integration_status && group.milestone.integration_status !== "open"}
+                  <span class={["pill", { ok: group.milestone.integration_status === "merged", info: group.milestone.integration_status === "pr_open" }]}>
+                    {group.milestone.integration_status}
+                  </span>
+                {/if}
+                {#if group.milestone?.pr_url}
+                  <a
+                    class="pill info mono"
+                    href={group.milestone.pr_url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    PR ↗
+                  </a>
+                {/if}
+              </div>
               <span class="meta mono">
                 {group.items.filter((i) => i.state === "done").length}/{group.items.length} done
                 {#if group.milestone?.target_date}
@@ -2158,7 +2184,7 @@
           <h3 class="detail-title">{selectedIssue.title}</h3>
 
           {#if selectedIssue.body}
-            <div class="body detail-body">{selectedIssue.body}</div>
+            <div class="detail-body"><MarkdownBody source={selectedIssue.body} /></div>
           {/if}
 
           <details class="fold detail-controls-fold">
@@ -2221,13 +2247,13 @@
             </div>
           </details>
 
-          <!-- Workflow Runs & Start Workflow -->
+          <!-- Runs & Workflows -->
           <div class="section-divider">
-            <h2>Workflow Runs ({issueWorkflowRuns.length})</h2>
-            {#if loadingDetail && issueWorkflowRuns.length === 0}
+            <h2>Runs ({issueWorkflowRuns.length + issueStandaloneRuns.length})</h2>
+            {#if loadingDetail && issueWorkflowRuns.length === 0 && issueStandaloneRuns.length === 0}
               <p class="meta">Loading…</p>
-            {:else if issueWorkflowRuns.length === 0}
-              <p class="meta" style="margin: 0 0 8px;">No workflow runs on this task yet.</p>
+            {:else if issueWorkflowRuns.length === 0 && issueStandaloneRuns.length === 0}
+              <p class="meta" style="margin: 0 0 8px;">No runs on this task yet.</p>
             {:else}
               <div class="stack" style="gap: 6px; margin-bottom: 8px;">
                 {#each issueWorkflowRuns as run (run.id)}
@@ -2250,6 +2276,22 @@
                     >
                       View DAG →
                     </button>
+                  </div>
+                {/each}
+                {#each issueStandaloneRuns as run (run.id)}
+                  <div
+                    class="run-item between"
+                    style="margin-bottom: 0; padding: 7px 10px; gap: 8px;"
+                  >
+                    <div class="row" style="gap: 6px; min-width: 0; flex: 1;">
+                      <span class="pill {run.status}">{run.outcome || run.status}</span>
+                      <span class="mono" style="font-weight: 600; font-size: 12.5px;">
+                        {run.id}
+                      </span>
+                      <span class="meta mono">{run.trigger_kind}</span>
+                      <span class="meta mono">{run.agent_name}</span>
+                    </div>
+                    <span class="meta mono">{formatTime(run.finished_at || run.started_at || run.created_at)}</span>
                   </div>
                 {/each}
               </div>
@@ -2487,7 +2529,7 @@
                     <strong style="font-size: 12.5px;">{comment.agent}</strong>
                     <span class="meta">{formatTime(comment.created_at)}</span>
                   </div>
-                  <div class="comment-body">{comment.body}</div>
+                  <div class="comment-body"><MarkdownBody source={comment.body} /></div>
                 </div>
               {/each}
             {/if}

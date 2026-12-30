@@ -96,6 +96,13 @@ struct ApprovalRequest {
 }
 
 #[derive(Deserialize)]
+struct MergeResultRequest {
+    status: String,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct UpdateSpecCommentRequest {
     status: String,
     #[serde(default)]
@@ -415,6 +422,75 @@ pub fn handle_with_query_with_auth(
                 .map(|milestone| (200, json!(milestone)))
                 .map_err(Failure::Work)
         }),
+        ("POST", ["milestones", id, "tasks", issue_id, "merge-result"]) => {
+            parse::<MergeResultRequest>(body).and_then(|req| {
+                let milestone = store.milestone(id).map_err(Failure::Work)?;
+                let issue = store.issue(issue_id).map_err(Failure::Work)?;
+                let branch = milestone
+                    .branch
+                    .clone()
+                    .unwrap_or_else(|| format!("milestone/{}", milestone.id));
+                match req.status.trim().to_ascii_lowercase().as_str() {
+                    "clean" => {
+                        let note = format!(
+                            "Clean fast-path merge of `{}` into `{branch}` ($0.00).",
+                            issue.id
+                        );
+                        let _ = store.comment(issue_id, &agent, &note, now);
+                        Ok((
+                            200,
+                            json!({ "status": "clean", "branch": branch, "run": Value::Null }),
+                        ))
+                    }
+                    "conflict" | "test_failed" => {
+                        let profile = store
+                            .default_agent_profile_for_role("merge")
+                            .map_err(Failure::Work)?
+                            .ok_or_else(|| {
+                                Failure::Work(WorkError::Invalid(
+                                    "No default 'merge' agent profile configured. Set one in Settings before running conflict resolution."
+                                        .to_string(),
+                                ))
+                            })?;
+                        let detail = req
+                            .error
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|s| format!("\n\nDetails:\n{s}"))
+                            .unwrap_or_default();
+                        let prompt = format!(
+                            "Resolve {status} while merging task {issue_id} ({title}) into milestone branch `{branch}`.{detail}",
+                            status = req.status.trim(),
+                            title = issue.title
+                        );
+                        let run = automation::enqueue_run(
+                            store,
+                            &automation::EnqueueRun {
+                                trigger_kind: "merge",
+                                trigger_id: Some(id),
+                                workflow_run_id: None,
+                                step_key: Some("merge"),
+                                attempt: 1,
+                                via_edge_id: None,
+                                project_id: Some(&milestone.project),
+                                issue_id: Some(issue_id),
+                                agent_name: &profile.id,
+                                prompt: &prompt,
+                            },
+                            now,
+                        )
+                        .map_err(Failure::Work)?;
+                        Ok((
+                            201,
+                            json!({ "status": req.status.trim(), "branch": branch, "run": run }),
+                        ))
+                    }
+                    other => Err(Failure::Work(WorkError::Invalid(format!(
+                        "invalid merge status '{other}': expected 'clean', 'conflict', or 'test_failed'"
+                    )))),
+                }
+            })
+        }
 
         // ---------------------------------------------------------------------
         // Issues
@@ -755,7 +831,16 @@ pub fn handle_with_query_with_auth(
         ("GET", ["workflow-runs"]) => {
             let workflow_id = query_param(query, "workflow_id");
             let issue_id = query_param(query, "issue_id");
-            automation::list_workflow_runs(store, workflow_id.as_deref(), issue_id.as_deref())
+            let milestone_id = query_param(query, "milestone_id");
+            let result = match milestone_id.as_deref() {
+                Some(ms_id) => automation::list_workflow_runs_by_milestone(store, ms_id),
+                None => automation::list_workflow_runs(
+                    store,
+                    workflow_id.as_deref(),
+                    issue_id.as_deref(),
+                ),
+            };
+            result
                 .map(|runs| (200, json!(runs)))
                 .map_err(Failure::Work)
         }

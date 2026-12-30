@@ -99,6 +99,8 @@ export interface ProjectSummary extends Project {
   counts: PlanCounts;
 }
 
+export type IntegrationStatus = "open" | "integrating" | "pr_open" | "merged";
+
 export interface Milestone {
   id: string;
   project: string;
@@ -106,6 +108,9 @@ export interface Milestone {
   description: string;
   position: number;
   target_date: string | null;
+  branch: string | null;
+  pr_url: string | null;
+  integration_status: IntegrationStatus;
   created_at: number;
   updated_at: number;
 }
