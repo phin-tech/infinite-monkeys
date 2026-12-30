@@ -1,7 +1,8 @@
 <script lang="ts">
-  import { ApiError, api, formatTime } from "../lib/api";
+  import { ApiError, api, formatTime, isTauri } from "../lib/api";
   import { parseMarkdown, type BlockNode, type InlineNode } from "../lib/markdown";
   import { toast, toastError } from "../lib/toasts.svelte";
+  import AcpChatDrawer, { type QueuedCommentRef } from "./AcpChatDrawer.svelte";
   import type {
     AgentProfile,
     ApprovalStatus,
@@ -74,6 +75,21 @@
   let submitting = $state(false);
   let conflictMessage = $state("");
   let resolvingCommentId = $state<string | null>(null);
+  let chatOpen = $state(isTauri());
+  let queuedChatComments = $state<QueuedCommentRef[]>([]);
+
+  function sendCommentToChat(comment: QueuedCommentRef) {
+    const key = comment.id ?? `${comment.line_start ?? ""}:${comment.body}`;
+    if (
+      !queuedChatComments.some(
+        (existing) =>
+          (existing.id ?? `${existing.line_start ?? ""}:${existing.body}`) === key,
+      )
+    ) {
+      queuedChatComments = [...queuedChatComments, comment];
+    }
+    chatOpen = true;
+  }
 
   let reviewLoadSeq = 0;
   let highlightTimer: ReturnType<typeof setTimeout> | null = null;
@@ -554,6 +570,13 @@
     <blockquote class="md-quote">{@render renderInlines(block.children)}</blockquote>
   {:else if block.type === "hr"}
     <hr class="md-hr" />
+  {:else if block.type === "image"}
+    <figure class="md-figure">
+      <img class="md-image" src={block.src} alt={block.alt || "Embedded image"} loading="lazy" />
+      {#if block.alt}
+        <figcaption class="md-caption">{block.alt}</figcaption>
+      {/if}
+    </figure>
   {:else if block.type === "list"}
     {#if block.ordered}
       <ol class="md-list">
@@ -660,6 +683,14 @@
             {/each}
           </datalist>
         </label>
+        <button
+          type="button"
+          class="small chat-toggle-btn"
+          class:active={chatOpen}
+          onclick={() => (chatOpen = !chatOpen)}
+        >
+          Chat
+        </button>
         <button
           type="button"
           class="small"
@@ -773,65 +804,108 @@
           <div class="md-doc">
             {#each parsedBlocks as block (block.id)}
               {@const blockComments = commentsForBlock(block)}
-              <div
-                id="spec-block-L{block.lineStart}"
-                class="md-block"
-                class:commenting={activeCommentBlock?.id === block.id}
-                class:has-comments={blockComments.length > 0}
-                class:highlighted={highlightedBlockLine === block.lineStart}
-              >
-                <button
-                  type="button"
-                  class="md-block-hit"
-                  onclick={() => openBlockComment(block)}
-                  title="Anchor review comment at line {block.lineStart}"
+              <div class="md-row" class:has-bubbles={blockComments.length > 0}>
+                <div
+                  id="spec-block-L{block.lineStart}"
+                  class="md-block"
+                  class:commenting={activeCommentBlock?.id === block.id}
+                  class:has-comments={blockComments.length > 0}
+                  class:highlighted={highlightedBlockLine === block.lineStart}
                 >
-                  <div class="md-block-inner">
-                    {@render blockContent(block)}
-                  </div>
-                  <span class="md-comment-hint mono">
-                    {#if blockComments.length > 0}
-                      <span class="pill warn num" style="padding: 0 6px; font-size: 10.5px;">
-                        {blockComments.length}
-                      </span>
-                    {/if}
-                    <span>L{block.lineStart} +</span>
-                  </span>
-                </button>
+                  <button
+                    type="button"
+                    class="md-block-hit"
+                    onclick={() => openBlockComment(block)}
+                    title="Anchor review comment at line {block.lineStart}"
+                  >
+                    <div class="md-block-inner">
+                      {@render blockContent(block)}
+                    </div>
+                    <span class="md-comment-hint mono">
+                      {#if blockComments.length > 0}
+                        <span class="pill warn num" style="padding: 0 6px; font-size: 10.5px;">
+                          {blockComments.length}
+                        </span>
+                      {/if}
+                      <span>L{block.lineStart} +</span>
+                    </span>
+                  </button>
 
-                {#if activeCommentBlock?.id === block.id}
-                  <form class="md-comment-popover stack" onsubmit={addDraftComment}>
-                    <div class="between">
-                      <span class="meta mono" style="font-size: 11px;">
-                        Inline comment at L{block.lineStart}{#if block.heading} · {block.heading}{/if}
-                      </span>
-                      <button
-                        type="button"
-                        class="ghost small"
-                        onclick={() => {
-                          activeCommentBlock = null;
-                          draftCommentBody = "";
-                        }}
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                    <textarea
-                      aria-label="Inline review comment"
-                      placeholder="Write feedback on this section (queued until you submit your review)…"
-                      bind:value={draftCommentBody}
-                      style="min-height: 60px;"
-                    ></textarea>
-                    <div class="row">
-                      <button
-                        type="submit"
-                        class="primary small"
-                        disabled={!draftCommentBody.trim()}
-                      >
-                        Queue comment
-                      </button>
-                    </div>
-                  </form>
+                  {#if activeCommentBlock?.id === block.id}
+                    <form class="md-comment-popover stack" onsubmit={addDraftComment}>
+                      <div class="between">
+                        <span class="meta mono" style="font-size: 11px;">
+                          Inline comment at L{block.lineStart}{#if block.heading} · {block.heading}{/if}
+                        </span>
+                        <button
+                          type="button"
+                          class="ghost small"
+                          onclick={() => {
+                            activeCommentBlock = null;
+                            draftCommentBody = "";
+                          }}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                      <textarea
+                        aria-label="Inline review comment"
+                        placeholder="Write feedback on this section (queued until you submit your review)…"
+                        bind:value={draftCommentBody}
+                        style="min-height: 60px;"
+                      ></textarea>
+                      <div class="row">
+                        <button
+                          type="submit"
+                          class="primary small"
+                          disabled={!draftCommentBody.trim()}
+                        >
+                          Queue comment
+                        </button>
+                      </div>
+                    </form>
+                  {/if}
+                </div>
+
+                {#if blockComments.length > 0}
+                  <div class="md-bubbles-rail" aria-label="Inline comments">
+                    {#each blockComments as bc (bc.id)}
+                      <div class="md-bubble" class:resolved={bc.status === "resolved"}>
+                        <div class="md-bubble-head">
+                          <span class="md-bubble-author">
+                            <span class="md-bubble-dot" class:resolved={bc.status === "resolved"}></span>
+                            {bc.author}
+                          </span>
+                          <span class="mono md-bubble-meta">L{bc.line_start ?? block.lineStart}</span>
+                        </div>
+                        <p class="md-bubble-body">{bc.body}</p>
+                        <div class="md-bubble-actions">
+                          <button
+                            type="button"
+                            class="md-bubble-link accent"
+                            onclick={() =>
+                              sendCommentToChat({
+                                id: bc.id,
+                                line_start: bc.line_start,
+                                heading: bc.heading,
+                                quote: bc.quote,
+                                body: bc.body,
+                              })}
+                          >
+                            Send to chat
+                          </button>
+                          <button
+                            type="button"
+                            class="md-bubble-link"
+                            disabled={resolvingCommentId === bc.id}
+                            onclick={() => void toggleCommentStatus(bc)}
+                          >
+                            {bc.status === "open" ? "Resolve" : "Reopen"}
+                          </button>
+                        </div>
+                      </div>
+                    {/each}
+                  </div>
                 {/if}
               </div>
             {/each}
@@ -939,8 +1013,29 @@
       {/if}
     </div>
 
-    <!-- Right Sticky Review Rail: Atomic Submit Review + Draft Tray + Comments -->
+    <!-- Right Sticky Review Rail: ACP Chat + Atomic Submit Review + Draft Tray + Comments -->
     <aside class="spec-review-rail">
+      {#if chatOpen}
+        <AcpChatDrawer
+          {project}
+          queuedComments={queuedChatComments}
+          onRemoveQueuedComment={(idx) => {
+            queuedChatComments = queuedChatComments.filter((_, i) => i !== idx);
+          }}
+          onClearQueuedComments={() => {
+            queuedChatComments = [];
+          }}
+          onSpecMaybeChanged={async () => {
+            await loadReviews(
+              project.id,
+              mode === "diff" ? diffAfterVersion : undefined,
+            );
+            await onProjectUpdated();
+          }}
+          onClose={() => (chatOpen = false)}
+        />
+      {/if}
+
       <!-- Atomic Submit Review Card -->
       <div class="spec-submit-card panel stack">
         <div class="between">
@@ -1257,9 +1352,128 @@
 
   .spec-workspace {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) 348px;
+    grid-template-columns: minmax(0, 1fr) 368px;
     gap: 14px;
     align-items: start;
+  }
+
+  .chat-toggle-btn.active {
+    background: var(--brand-soft, rgba(197, 51, 40, 0.1));
+    border-color: var(--brand-border, rgba(197, 51, 40, 0.28));
+    color: var(--tab-badge-active-fg, #a9261c);
+  }
+
+  .md-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+    align-items: start;
+  }
+  .md-row.has-bubbles {
+    grid-template-columns: minmax(0, 1fr) 232px;
+  }
+
+  .md-bubbles-rail {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .md-bubble {
+    background: var(--surface, #fff);
+    border: 1px solid var(--warn-border, rgba(180, 83, 9, 0.35));
+    border-radius: 10px;
+    padding: 9px 11px;
+    box-shadow: var(--shadow-sm);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .md-bubble.resolved {
+    border-color: var(--border, rgba(23, 23, 26, 0.12));
+    opacity: 0.78;
+  }
+  .md-bubble-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 11px;
+  }
+  .md-bubble-author {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-weight: 600;
+    color: var(--text, #17171a);
+  }
+  .md-bubble-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: #c46a0c;
+  }
+  .md-bubble-dot.resolved {
+    background: var(--ok-text, #157539);
+  }
+  .md-bubble-meta {
+    font-size: 10px;
+    color: var(--text-muted, #565862);
+  }
+  .md-bubble-body {
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.42;
+    color: var(--text-secondary, #2d2e34);
+  }
+  .md-bubble-actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .md-bubble-link {
+    background: transparent;
+    border: 0;
+    padding: 0;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--text-muted, #565862);
+    cursor: pointer;
+    box-shadow: none;
+  }
+  .md-bubble-link.accent {
+    color: var(--tab-badge-active-fg, #a9261c);
+    font-weight: 600;
+  }
+  .md-bubble-link:hover:not(:disabled) {
+    text-decoration: underline;
+  }
+
+  .md-figure {
+    margin: 4px 0;
+    border: 1px solid var(--border, rgba(23, 23, 26, 0.12));
+    border-radius: 8px;
+    overflow: hidden;
+    background: var(--surface-muted, #f1efe9);
+  }
+  .md-image {
+    display: block;
+    max-width: 100%;
+    height: auto;
+  }
+  .md-caption {
+    padding: 6px 10px;
+    font-size: 11.5px;
+    color: var(--text-muted, #565862);
+    background: var(--subnav-bg, #faf9f5);
+    border-top: 1px solid var(--border, rgba(23, 23, 26, 0.09));
+  }
+
+  @media (max-width: 1100px) {
+    .md-row.has-bubbles {
+      grid-template-columns: minmax(0, 1fr);
+    }
   }
   .spec-doc-card {
     min-width: 0;

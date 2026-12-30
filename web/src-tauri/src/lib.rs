@@ -1,3 +1,5 @@
+mod acp;
+
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
 use std::net::{SocketAddr, TcpStream};
@@ -259,14 +261,24 @@ fn ensure_local_server(app: &tauri::App) {
 pub fn run() {
     let worker_state = LocalWorkerState::default();
     let cleanup_state = worker_state.clone();
+    let acp_state = acp::AcpState::default();
+    let acp_cleanup_state = acp_state.clone();
     tauri::Builder::default()
         .manage(worker_state)
+        .manage(acp_state)
         .invoke_handler(tauri::generate_handler![
             local_worker_status,
             start_local_worker,
             stop_local_worker,
             clear_local_worker_logs,
-            pick_local_folder
+            pick_local_folder,
+            acp::acp_session_status,
+            acp::acp_read_events,
+            acp::acp_start_session,
+            acp::acp_send_prompt,
+            acp::acp_respond_permission,
+            acp::acp_cancel,
+            acp::acp_stop_session
         ])
         .setup(|app| {
             ensure_local_server(app);
@@ -275,12 +287,14 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(move |_app, event| {
-            if matches!(event, tauri::RunEvent::Exit)
-                && let Ok(mut inner) = cleanup_state.0.lock()
-                && let Some(mut child) = inner.child.take()
-            {
-                let _ = child.kill();
-                let _ = child.wait();
+            if matches!(event, tauri::RunEvent::Exit) {
+                acp_cleanup_state.shutdown();
+                if let Ok(mut inner) = cleanup_state.0.lock()
+                    && let Some(mut child) = inner.child.take()
+                {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
             }
         });
 }

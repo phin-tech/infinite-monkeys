@@ -51,6 +51,13 @@
     <blockquote class="md-quote">{@render renderInlines(block.children)}</blockquote>
   {:else if block.type === "hr"}
     <hr class="md-hr" />
+  {:else if block.type === "image"}
+    <figure class="md-figure">
+      <img class="md-image" src={block.src} alt={block.alt || "Embedded image"} loading="lazy" />
+      {#if block.alt}
+        <figcaption class="md-caption">{block.alt}</figcaption>
+      {/if}
+    </figure>
   {:else if block.type === "list"}
     {#if block.ordered}
       <ol class="md-list">
@@ -184,5 +191,27 @@
   .md-link {
     color: var(--accent, #2563eb);
     text-decoration: underline;
+  }
+
+  .md-figure {
+    margin: 4px 0;
+    border: 1px solid var(--border, rgba(23, 23, 26, 0.12));
+    border-radius: 8px;
+    overflow: hidden;
+    background: var(--surface-muted, #f1efe9);
+  }
+
+  .md-image {
+    display: block;
+    max-width: 100%;
+    height: auto;
+  }
+
+  .md-caption {
+    padding: 6px 10px;
+    font-size: 11.5px;
+    color: var(--text-muted, #565862);
+    background: var(--subnav-bg, #faf9f5);
+    border-top: 1px solid var(--border, rgba(23, 23, 26, 0.09));
   }
 </style>

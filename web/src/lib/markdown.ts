@@ -48,7 +48,45 @@ export type BlockNode =
     })
   | (BlockMeta & {
       type: "hr";
+    })
+  | (BlockMeta & {
+      type: "image";
+      alt: string;
+      src: string;
     });
+
+/**
+ * Only permit safe image sources: http://, https://, and base64 raster data URLs
+ * (png/jpeg/gif/webp). SVG data URLs and all other schemes are rejected.
+ */
+export function sanitizeImageSrc(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^data:image\/(?:png|jpe?g|gif|webp);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) {
+    return trimmed;
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith("http://") || lower.startsWith("https://")) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        return trimmed;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function parseImageBlock(line: string): { alt: string; src: string } | null {
+  const match = /^!\[([^\]]*)\]\(([^)]+)\)[ \t]*$/.exec(line.trim());
+  if (!match) return null;
+  const safeSrc = sanitizeImageSrc(match[2]);
+  if (!safeSrc) return null;
+  return { alt: match[1].trim(), src: safeSrc };
+}
 
 /**
  * Only permit safe link schemes: http://, https://, mailto:, and fragment #.
@@ -336,6 +374,22 @@ export function parseMarkdown(source: string): BlockNode[] {
       continue;
     }
 
+    // Standalone image block: ![alt](src)
+    const img = parseImageBlock(line);
+    if (img) {
+      blocks.push({
+        type: "image",
+        id: nextId(lineNum),
+        lineStart: lineNum,
+        heading: currentHeading,
+        alt: img.alt,
+        src: img.src,
+        rawText: img.alt || "Image",
+      });
+      i += 1;
+      continue;
+    }
+
     // Blockquote
     if (/^[ \t]*>/.test(line)) {
       const quoteLines: string[] = [];
@@ -418,6 +472,7 @@ export function parseMarkdown(source: string): BlockNode[] {
         parseFenceOpen(cur) ||
         parseHeading(cur) ||
         isHorizontalRule(cur) ||
+        parseImageBlock(cur) ||
         /^[ \t]*>/.test(cur) ||
         parseUnorderedItem(cur) ||
         parseOrderedItem(cur)
