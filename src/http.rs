@@ -8,8 +8,8 @@ use crate::automation::{self, FinishRunInput, Run, ScheduleInput, SchedulePatch,
 use crate::plan::{self, AddStepsInput, CompleteStepInput, CreatePlanInput, PlanCounts};
 use crate::state::{ApprovalStatus, IssueState, LinkKind, RunOutcome, RunStatus};
 use crate::store::{
-    AgentProfilePatch, AgentTypePatch, IssueDraft, IssuePatch, NewAgentProfile, NewAgentType,
-    Project, ProjectPatch, Store, WorkError, WorkerHeartbeatInput,
+    AgentProfilePatch, AgentTypePatch, IssueDraft, IssuePatch, MilestonePatch, NewAgentProfile,
+    NewAgentType, Project, ProjectPatch, Store, WorkError, WorkerHeartbeatInput,
 };
 use crate::webhooks::{self, WebhookHeaders, WebhookInput, WebhookPatch};
 
@@ -93,6 +93,13 @@ struct ApprovalRequest {
     status: ApprovalStatus,
     #[serde(default)]
     note: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct MergeResultRequest {
+    status: String,
+    #[serde(default)]
+    error: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -401,6 +408,89 @@ pub fn handle_with_query_with_auth(
             .events_for_project(id)
             .map(|events| (200, json!(events)))
             .map_err(Failure::Work),
+
+        // ---------------------------------------------------------------------
+        // Milestones
+        // ---------------------------------------------------------------------
+        ("GET", ["milestones", id]) => store
+            .milestone(id)
+            .map(|milestone| (200, json!(milestone)))
+            .map_err(Failure::Work),
+        ("PATCH", ["milestones", id]) => parse::<MilestonePatch>(body).and_then(|patch| {
+            store
+                .update_milestone(id, &patch, now)
+                .map(|milestone| (200, json!(milestone)))
+                .map_err(Failure::Work)
+        }),
+        ("POST", ["milestones", id, "tasks", issue_id, "merge-result"]) => {
+            parse::<MergeResultRequest>(body).and_then(|req| {
+                let milestone = store.milestone(id).map_err(Failure::Work)?;
+                let issue = store.issue(issue_id).map_err(Failure::Work)?;
+                let branch = milestone
+                    .branch
+                    .clone()
+                    .unwrap_or_else(|| format!("milestone/{}", milestone.id));
+                match req.status.trim().to_ascii_lowercase().as_str() {
+                    "clean" => {
+                        let note = format!(
+                            "Clean fast-path merge of `{}` into `{branch}` ($0.00).",
+                            issue.id
+                        );
+                        let _ = store.comment(issue_id, &agent, &note, now);
+                        Ok((
+                            200,
+                            json!({ "status": "clean", "branch": branch, "run": Value::Null }),
+                        ))
+                    }
+                    "conflict" | "test_failed" => {
+                        let profile = store
+                            .default_agent_profile_for_role("merge")
+                            .map_err(Failure::Work)?
+                            .ok_or_else(|| {
+                                Failure::Work(WorkError::Invalid(
+                                    "No default 'merge' agent profile configured. Set one in Settings before running conflict resolution."
+                                        .to_string(),
+                                ))
+                            })?;
+                        let detail = req
+                            .error
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|s| format!("\n\nDetails:\n{s}"))
+                            .unwrap_or_default();
+                        let prompt = format!(
+                            "Resolve {status} while merging task {issue_id} ({title}) into milestone branch `{branch}`.{detail}",
+                            status = req.status.trim(),
+                            title = issue.title
+                        );
+                        let run = automation::enqueue_run(
+                            store,
+                            &automation::EnqueueRun {
+                                trigger_kind: "merge",
+                                trigger_id: Some(id),
+                                workflow_run_id: None,
+                                step_key: Some("merge"),
+                                attempt: 1,
+                                via_edge_id: None,
+                                project_id: Some(&milestone.project),
+                                issue_id: Some(issue_id),
+                                agent_name: &profile.id,
+                                prompt: &prompt,
+                            },
+                            now,
+                        )
+                        .map_err(Failure::Work)?;
+                        Ok((
+                            201,
+                            json!({ "status": req.status.trim(), "branch": branch, "run": run }),
+                        ))
+                    }
+                    other => Err(Failure::Work(WorkError::Invalid(format!(
+                        "invalid merge status '{other}': expected 'clean', 'conflict', or 'test_failed'"
+                    )))),
+                }
+            })
+        }
 
         // ---------------------------------------------------------------------
         // Issues
@@ -741,7 +831,16 @@ pub fn handle_with_query_with_auth(
         ("GET", ["workflow-runs"]) => {
             let workflow_id = query_param(query, "workflow_id");
             let issue_id = query_param(query, "issue_id");
-            automation::list_workflow_runs(store, workflow_id.as_deref(), issue_id.as_deref())
+            let milestone_id = query_param(query, "milestone_id");
+            let result = match milestone_id.as_deref() {
+                Some(ms_id) => automation::list_workflow_runs_by_milestone(store, ms_id),
+                None => automation::list_workflow_runs(
+                    store,
+                    workflow_id.as_deref(),
+                    issue_id.as_deref(),
+                ),
+            };
+            result
                 .map(|runs| (200, json!(runs)))
                 .map_err(Failure::Work)
         }
@@ -1311,6 +1410,60 @@ mod tests {
     fn an_unknown_route_is_a_404() {
         let (store, builder, _) = setup();
         assert_eq!(call(&store, "DELETE", "/issues", &builder, "").status, 404);
+    }
+
+    #[test]
+    fn a_milestone_is_read_and_patched_over_http() {
+        let (store, builder, _) = setup();
+        let created = call(
+            &store,
+            "POST",
+            "/projects",
+            &builder,
+            &json!({
+                "name": "Ship v2",
+                "milestones": [{ "name": "Core" }]
+            })
+            .to_string(),
+        );
+        assert_eq!(created.status, 201);
+        let milestone_id = created.body["milestones"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(created.body["milestones"][0]["integration_status"], "open");
+
+        let fetched = call(
+            &store,
+            "GET",
+            &format!("/milestones/{milestone_id}"),
+            &builder,
+            "",
+        );
+        assert_eq!(fetched.status, 200);
+        assert_eq!(fetched.body["name"], "Core");
+
+        let patched = call(
+            &store,
+            "PATCH",
+            &format!("/milestones/{milestone_id}"),
+            &builder,
+            r#"{"branch":"feat/cork","pr_url":"https://example.test/pr/1","integration_status":"pr_open"}"#,
+        );
+        assert_eq!(patched.status, 200);
+        assert_eq!(patched.body["branch"], "feat/cork");
+        assert_eq!(patched.body["pr_url"], "https://example.test/pr/1");
+        assert_eq!(patched.body["integration_status"], "pr_open");
+
+        // An invalid integration status is refused before it reaches the store.
+        let refused = call(
+            &store,
+            "PATCH",
+            &format!("/milestones/{milestone_id}"),
+            &builder,
+            r#"{"integration_status":"shipped"}"#,
+        );
+        assert_eq!(refused.status, 400);
     }
 
     #[test]

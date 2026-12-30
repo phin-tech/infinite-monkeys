@@ -79,6 +79,7 @@ pub fn run_builtin_check(
         BuiltinCheck::NoOpenBlockers => check_no_open_blockers(store, issue),
         BuiltinCheck::PrChecksGreen => check_pr_checks_green(store, issue),
         BuiltinCheck::CreatePr => check_create_pr(store, issue, actor, now),
+        BuiltinCheck::MilestoneComplete => check_milestone_complete(store, issue),
     }
 }
 
@@ -258,6 +259,42 @@ fn check_has_verification(issue: &Issue) -> CheckResult {
             outcome: RunOutcome::ChangesRequested,
             comment: "No verification notes recorded on this issue yet.".to_string(),
         }
+    }
+}
+
+fn check_milestone_complete(store: &Store, issue: &Issue) -> Result<CheckResult, WorkError> {
+    let Some(milestone_id) = issue.milestone.as_deref() else {
+        return Ok(CheckResult::Outcome {
+            outcome: RunOutcome::Done,
+            comment: "Issue is not assigned to a milestone.".to_string(),
+        });
+    };
+    let Some(project_id) = issue.project.as_deref() else {
+        return Ok(CheckResult::Outcome {
+            outcome: RunOutcome::Done,
+            comment: "Issue is not assigned to a project.".to_string(),
+        });
+    };
+    let issues = store.project_issues_filtered(project_id, false)?;
+    let remaining: Vec<String> = issues
+        .into_iter()
+        .filter(|i| i.milestone.as_deref() == Some(milestone_id) && i.state.is_open())
+        .map(|i| i.id)
+        .collect();
+    if remaining.is_empty() {
+        Ok(CheckResult::Outcome {
+            outcome: RunOutcome::Done,
+            comment: format!("All tasks in milestone {milestone_id} are complete."),
+        })
+    } else {
+        Ok(CheckResult::Outcome {
+            outcome: RunOutcome::ChangesRequested,
+            comment: format!(
+                "Milestone {milestone_id} still has {} open task(s): {}",
+                remaining.len(),
+                remaining.join(", ")
+            ),
+        })
     }
 }
 

@@ -16,8 +16,9 @@ use rusqlite::types::{ToSql as SqliteToSql, ToSqlOutput, Value as SqliteValue, V
 use rusqlite::{Connection, params_from_iter};
 
 use crate::state::{
-    ApprovalStatus, BuiltinCheck, IssueState, LinkKind, ProjectStatus, RunOutcome, RunStatus,
-    ScheduleKind, StepKind, TriggerEventKind, WebhookSource, WorkflowRunStatus,
+    ApprovalStatus, BuiltinCheck, IntegrationStatus, IssueState, LinkKind, ProjectStatus,
+    RunOutcome, RunStatus, ScheduleKind, StepKind, TriggerEventKind, WebhookSource,
+    WorkflowRunStatus,
 };
 
 static NEXT_TX_ID: AtomicU64 = AtomicU64::new(1);
@@ -118,6 +119,9 @@ const POSTGRES_V2_SCHEMA: &str = "
         description TEXT NOT NULL DEFAULT '',
         position DOUBLE PRECISION NOT NULL DEFAULT 0,
         target_date TEXT,
+        branch TEXT,
+        pr_url TEXT,
+        integration_status TEXT NOT NULL DEFAULT 'open',
         created_at BIGINT NOT NULL,
         updated_at BIGINT NOT NULL
     );
@@ -266,6 +270,7 @@ const POSTGRES_V2_SCHEMA: &str = "
         id TEXT PRIMARY KEY,
         workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
         issue_id TEXT NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
+        milestone_id TEXT REFERENCES milestones(id) ON DELETE SET NULL,
         parent_workflow_run_id TEXT REFERENCES workflow_runs(id) ON DELETE SET NULL,
         status TEXT NOT NULL,
         current_step TEXT,
@@ -288,6 +293,7 @@ const POSTGRES_V2_SCHEMA: &str = "
         step_order BIGINT NOT NULL DEFAULT 0,
         via_edge_id TEXT,
         project_id TEXT,
+        milestone_id TEXT REFERENCES milestones(id) ON DELETE SET NULL,
         issue_id TEXT,
         agent_name TEXT NOT NULL,
         prompt TEXT NOT NULL DEFAULT '',
@@ -455,6 +461,7 @@ impl_state_enum_into_dbval!(
     IssueState,
     ProjectStatus,
     ApprovalStatus,
+    IntegrationStatus,
     LinkKind,
     ScheduleKind,
     TriggerEventKind,
@@ -892,7 +899,7 @@ impl Db {
         }
     }
 
-    /// Creates all v2 tables and indexes in Postgres if version 2 has not yet been applied, then applies v4 through v13 migrations.
+    /// Creates all v2 tables and indexes in Postgres if version 2 has not yet been applied, then applies v4 through v18 migrations.
     pub fn migrate_postgres(&self) -> Result<(), DbError> {
         self.execute_batch(POSTGRES_SCHEMA_MIGRATIONS)?;
         self.with_transaction(|tx| {
@@ -1179,6 +1186,37 @@ impl Db {
                 tx.execute(
                     "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
                     &[DbVal::Int(17)],
+                )?;
+            }
+            let v18_applied = tx.query_opt(
+                "SELECT version FROM schema_migrations WHERE version = ?1",
+                &[DbVal::Int(18)],
+                |row| row.get_i64(0),
+            )?;
+            if v18_applied.is_none() {
+                tx.execute_batch(
+                    "ALTER TABLE milestones ADD COLUMN IF NOT EXISTS branch TEXT;
+                     ALTER TABLE milestones ADD COLUMN IF NOT EXISTS pr_url TEXT;
+                     ALTER TABLE milestones ADD COLUMN IF NOT EXISTS integration_status TEXT NOT NULL DEFAULT 'open';",
+                )?;
+                tx.execute(
+                    "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
+                    &[DbVal::Int(18)],
+                )?;
+            }
+            let v19_applied = tx.query_opt(
+                "SELECT version FROM schema_migrations WHERE version = ?1",
+                &[DbVal::Int(19)],
+                |row| row.get_i64(0),
+            )?;
+            if v19_applied.is_none() {
+                tx.execute_batch(
+                    "ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS milestone_id TEXT REFERENCES milestones(id) ON DELETE SET NULL;
+                     ALTER TABLE runs ADD COLUMN IF NOT EXISTS milestone_id TEXT REFERENCES milestones(id) ON DELETE SET NULL;",
+                )?;
+                tx.execute(
+                    "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
+                    &[DbVal::Int(19)],
                 )?;
             }
             Ok::<(), DbError>(())

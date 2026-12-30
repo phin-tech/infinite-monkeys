@@ -1853,6 +1853,140 @@ pub struct StartBuildResult {
     pub run: Run,
     pub already_queued: bool,
     pub issue: Option<Issue>,
+    pub workflow_run: Option<automation::WorkflowRun>,
+}
+
+fn ensure_default_milestone_workflow(
+    store: &Store,
+    project_id: &str,
+    build_agent: &str,
+    actor: &str,
+    now: i64,
+) -> Result<String, WorkError> {
+    let workflows = automation::list_workflows(store)?;
+    if let Some(wf) = workflows
+        .iter()
+        .find(|w| w.workflow.enabled && w.workflow.project_id.as_deref() == Some(project_id))
+    {
+        return Ok(wf.workflow.id.clone());
+    }
+    let review_agent = store
+        .default_agent_profile_for_role("plan_review")
+        .ok()
+        .flatten()
+        .map(|p| p.id)
+        .unwrap_or_else(|| build_agent.to_string());
+    let created = automation::create_workflow(
+        store,
+        &automation::WorkflowInput {
+            name: "Default Milestone Workflow".to_string(),
+            description: "Implement -> Review (loop on changes_requested) -> Milestone Complete -> Wait PR Approval".to_string(),
+            enabled: true,
+            project_id: Some(project_id.to_string()),
+            trigger_state: None,
+            max_loops: 3,
+            budget_usd: None,
+            steps: vec![
+                automation::WorkflowStepInput {
+                    step_key: "implement".to_string(),
+                    name: "Implement".to_string(),
+                    step_kind: crate::state::StepKind::Agent,
+                    check_kind: None,
+                    sub_workflow_id: None,
+                    agent_name: build_agent.to_string(),
+                    prompt_template: "Implement {{issue.id}} ({{issue.title}}) in {{project.repo}} (base: {{project.default_branch}}).".to_string(),
+                    enter_state: Some(IssueState::InProgress),
+                    is_entry: true,
+                    pos_x: 40.0,
+                    pos_y: 90.0,
+                },
+                automation::WorkflowStepInput {
+                    step_key: "review".to_string(),
+                    name: "Review".to_string(),
+                    step_kind: crate::state::StepKind::Agent,
+                    check_kind: None,
+                    sub_workflow_id: None,
+                    agent_name: review_agent,
+                    prompt_template: "Review {{issue.id}} ({{issue.title}}) in {{project.repo}}.".to_string(),
+                    enter_state: Some(IssueState::InReview),
+                    is_entry: false,
+                    pos_x: 280.0,
+                    pos_y: 90.0,
+                },
+                automation::WorkflowStepInput {
+                    step_key: "milestone-check".to_string(),
+                    name: "Milestone Complete".to_string(),
+                    step_kind: crate::state::StepKind::Check,
+                    check_kind: Some(crate::state::BuiltinCheck::MilestoneComplete),
+                    sub_workflow_id: None,
+                    agent_name: String::new(),
+                    prompt_template: String::new(),
+                    enter_state: None,
+                    is_entry: false,
+                    pos_x: 520.0,
+                    pos_y: 90.0,
+                },
+                automation::WorkflowStepInput {
+                    step_key: "wait-pr".to_string(),
+                    name: "Wait PR Approval".to_string(),
+                    step_kind: crate::state::StepKind::Wait,
+                    check_kind: None,
+                    sub_workflow_id: None,
+                    agent_name: String::new(),
+                    prompt_template: String::new(),
+                    enter_state: Some(IssueState::InReview),
+                    is_entry: false,
+                    pos_x: 760.0,
+                    pos_y: 90.0,
+                },
+            ],
+            edges: vec![
+                automation::WorkflowEdgeInput {
+                    from_step: "implement".to_string(),
+                    to_step: Some("review".to_string()),
+                    on_outcome: crate::state::RunOutcome::Done,
+                    set_state: None,
+                    label: "ready for review".to_string(),
+                    max_traversals: None,
+                },
+                automation::WorkflowEdgeInput {
+                    from_step: "review".to_string(),
+                    to_step: Some("implement".to_string()),
+                    on_outcome: crate::state::RunOutcome::ChangesRequested,
+                    set_state: None,
+                    label: "rework".to_string(),
+                    max_traversals: Some(2),
+                },
+                automation::WorkflowEdgeInput {
+                    from_step: "review".to_string(),
+                    to_step: Some("milestone-check".to_string()),
+                    on_outcome: crate::state::RunOutcome::Approved,
+                    set_state: None,
+                    label: "approved".to_string(),
+                    max_traversals: None,
+                },
+                automation::WorkflowEdgeInput {
+                    from_step: "milestone-check".to_string(),
+                    to_step: Some("wait-pr".to_string()),
+                    on_outcome: crate::state::RunOutcome::Done,
+                    set_state: None,
+                    label: "all tasks done".to_string(),
+                    max_traversals: None,
+                },
+                automation::WorkflowEdgeInput {
+                    from_step: "wait-pr".to_string(),
+                    to_step: None,
+                    on_outcome: crate::state::RunOutcome::Approved,
+                    set_state: Some(IssueState::Done),
+                    label: "ship it".to_string(),
+                    max_traversals: None,
+                },
+            ],
+        },
+        actor,
+        now,
+    )?;
+    Ok(created.workflow.id)
 }
 
 /// Auto-advances a plan by starting the next ready issue when `project.auto_advance` is enabled
@@ -1875,7 +2009,27 @@ pub fn maybe_auto_advance(
         return Ok(None);
     }
     let Some(ready_issue) = plan_status(store, project_id, now)?.ready.into_iter().next() else {
-        return Ok(None);
+        let existing_id = store.db().query_opt(
+            "SELECT runs.id FROM runs
+             JOIN issues ON issues.id = runs.issue_id
+             WHERE runs.trigger_kind IN ('workflow', 'plan_build')
+               AND runs.project_id = ?1
+               AND runs.status IN ('queued', 'running')
+               AND issues.state NOT IN ('done', 'canceled')
+             ORDER BY runs.created_at DESC
+             LIMIT 1",
+            &[project_id.into()],
+            |row| row.get_string(0),
+        )?;
+        return match existing_id {
+            Some(run_id) => Ok(Some(StartBuildResult {
+                run: automation::get_run(store, &run_id)?,
+                already_queued: true,
+                issue: None,
+                workflow_run: None,
+            })),
+            None => Ok(None),
+        };
     };
 
     let workflows = crate::automation::list_workflows(store)?;
@@ -1884,7 +2038,15 @@ pub fn maybe_auto_advance(
         .find(|detail| {
             detail.workflow.enabled
                 && detail.workflow.project_id.as_deref() == Some(project_id)
+                && detail.workflow.name != "Default Milestone Workflow"
                 && !detail.steps.is_empty()
+        })
+        .or_else(|| {
+            workflows.iter().find(|detail| {
+                detail.workflow.enabled
+                    && detail.workflow.project_id.as_deref() == Some(project_id)
+                    && !detail.steps.is_empty()
+            })
         })
         .or_else(|| {
             workflows.iter().find(|detail| {
@@ -1913,10 +2075,11 @@ pub fn maybe_auto_advance(
             actor,
             now,
         ) {
-            Ok((_wf_run, run)) => Ok(Some(StartBuildResult {
+            Ok((wf_run, run)) => Ok(Some(StartBuildResult {
                 run,
                 already_queued: false,
                 issue: Some(ready_issue),
+                workflow_run: Some(wf_run),
             })),
             Err(WorkError::Invalid(_) | WorkError::Conflict(_)) => Ok(None),
             Err(err) => Err(err),
@@ -2008,7 +2171,7 @@ pub fn start_build(
     let existing_id = match issue.as_ref() {
         Some(issue) => store.db().query_opt(
             "SELECT id FROM runs
-             WHERE trigger_kind = 'plan_build'
+             WHERE trigger_kind IN ('workflow', 'plan_build')
                AND project_id = ?1
                AND issue_id = ?2
                AND status IN ('queued', 'running')
@@ -2018,10 +2181,10 @@ pub fn start_build(
         )?,
         None => store.db().query_opt(
             "SELECT id FROM runs
-             WHERE trigger_kind = 'plan_build'
+             WHERE trigger_kind IN ('workflow', 'plan_build')
                AND project_id = ?1
-               AND issue_id IS NULL
                AND status IN ('queued', 'running')
+             ORDER BY created_at DESC
              LIMIT 1",
             &[project_id.into()],
             |row| row.get_string(0),
@@ -2033,6 +2196,33 @@ pub fn start_build(
             run,
             already_queued: true,
             issue,
+            workflow_run: None,
+        });
+    }
+
+    if let Some(target_issue) = issue {
+        let wf_id = ensure_default_milestone_workflow(store, project_id, &agent_name, actor, now)?;
+        let (wf_run, entry_run) =
+            automation::start_workflow(store, &wf_id, &target_issue.id, actor, now)?;
+        store.record_event(
+            Some(project_id),
+            Some(&target_issue.id),
+            actor,
+            "build_started",
+            &json!({
+                "run_id": entry_run.id,
+                "workflow_run_id": wf_run.id,
+                "agent_name": entry_run.agent_name,
+                "issue_id": entry_run.issue_id,
+                "spec_version": project.spec_version,
+            }),
+            now,
+        )?;
+        return Ok(StartBuildResult {
+            run: entry_run,
+            already_queued: false,
+            issue: Some(target_issue),
+            workflow_run: Some(wf_run),
         });
     }
 
@@ -2087,6 +2277,7 @@ pub fn start_build(
         run,
         already_queued: false,
         issue,
+        workflow_run: None,
     })
 }
 
@@ -3070,7 +3261,8 @@ mod tests {
             .unwrap();
         assert!(!first.already_queued);
         assert_eq!(first.run.agent_name, build_profile.id);
-        assert_eq!(first.run.trigger_kind, "plan_build");
+        assert_eq!(first.run.trigger_kind, "workflow");
+        assert!(first.workflow_run.is_some());
         assert_eq!(
             first.issue.as_ref().map(|i| i.id.as_str()),
             Some(ready_issue.id.as_str())
