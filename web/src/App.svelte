@@ -27,12 +27,24 @@
   let issues = $state<Issue[]>([]);
   let workflows = $state<WorkflowDetail[]>([]);
   let bannerError = $state("");
+  let autoSelectedInitialPlan = false;
 
   async function loadProjects() {
     projects = await api<ProjectSummary[]>(
       "GET",
       `/projects?include_archived=${showArchived ? "true" : "false"}`,
     );
+    if (
+      !autoSelectedInitialPlan &&
+      activeTab === "plans" &&
+      !selectedProjectId &&
+      !selectedIssueId &&
+      projects.length > 0
+    ) {
+      autoSelectedInitialPlan = true;
+      selectedProjectId = projects[0].id;
+      navigate(currentRoute(), true);
+    }
   }
 
   async function loadIssues() {
