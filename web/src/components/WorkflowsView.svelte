@@ -1540,8 +1540,9 @@
     <!-- Left column: Settings + Canvas + Step & Edge Editors -->
     <div class="stack" style="gap: 14px; min-width: 0;">
       <!-- Settings bar -->
-      <section class="panel">
-        <div class="row" style="gap: 10px; align-items: flex-end;">
+      <details class="panel fold" open={draft.id === null}>
+        <summary>Workflow settings · {draft.enabled ? "Enabled" : "Disabled"} · {draft.trigger_state || "Manual / trigger only"}</summary>
+        <div class="row" style="margin-top: 10px; gap: 10px; align-items: flex-end;">
           <label class="field" style="flex: 2; min-width: 160px;">
             <span>Name</span>
             <input type="text" bind:value={draft.name} placeholder="Workflow name" />
@@ -1584,7 +1585,7 @@
             <span>{draft.enabled ? "Enabled" : "Disabled"}</span>
           </label>
         </div>
-      </section>
+      </details>
 
       <!-- Visual SVG + HTML Node-Graph Canvas -->
       <div class="wf-canvas-panel">

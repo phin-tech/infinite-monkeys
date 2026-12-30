@@ -428,43 +428,78 @@
           </button>
         </div>
 
-        <form class="stack" onsubmit={createSchedule} style="margin-bottom: 14px;">
-          <div class="grid-3">
-            <label class="field">
-              <span>Name</span>
-              <input type="text" bind:value={schName} placeholder="Nightly triage" required />
-            </label>
-            <label class="field">
-              <span>Trigger kind</span>
-              <select bind:value={schKind}>
-                <option value="cron">Cron</option>
-                <option value="state_transition">State transition</option>
-                <option value="event">Event</option>
-              </select>
-            </label>
-            <label class="field">
-              <span>Project (optional)</span>
-              <select bind:value={schProjectId}>
-                <option value="">Any project</option>
-                {#each projects as proj (proj.id)}
-                  <option value={proj.id}>{proj.name}</option>
-                {/each}
-              </select>
-            </label>
-          </div>
-
-          {#if schKind === "cron"}
-            <div class="grid-2">
+        <details class="fold" style="margin-bottom: 14px;">
+          <summary>New Schedule</summary>
+          <form class="stack" onsubmit={createSchedule} style="margin-top: 10px;">
+            <div class="grid-3">
               <label class="field">
-                <span>Cron expression</span>
-                <input
-                  type="text"
-                  class="mono"
-                  bind:value={schCronExpr}
-                  placeholder="*/30 * * * *"
-                  required
-                />
+                <span>Name</span>
+                <input type="text" bind:value={schName} placeholder="Nightly triage" required />
               </label>
+              <label class="field">
+                <span>Trigger kind</span>
+                <select bind:value={schKind}>
+                  <option value="cron">Cron</option>
+                  <option value="state_transition">State transition</option>
+                  <option value="event">Event</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Project (optional)</span>
+                <select bind:value={schProjectId}>
+                  <option value="">Any project</option>
+                  {#each projects as proj (proj.id)}
+                    <option value={proj.id}>{proj.name}</option>
+                  {/each}
+                </select>
+              </label>
+            </div>
+
+            {#if schKind === "cron"}
+              <div class="grid-2">
+                <label class="field">
+                  <span>Cron expression</span>
+                  <input
+                    type="text"
+                    class="mono"
+                    bind:value={schCronExpr}
+                    placeholder="*/30 * * * *"
+                    required
+                  />
+                </label>
+                <label class="field">
+                  <span>Outbound webhook URL (optional)</span>
+                  <input
+                    type="url"
+                    bind:value={schWebhookUrl}
+                    placeholder="https://example.test/hook"
+                  />
+                </label>
+              </div>
+            {:else if schKind === "state_transition"}
+              <div class="grid-3">
+                <label class="field">
+                  <span>From state</span>
+                  <select bind:value={schFromState}>
+                    <option value="">Any state</option>
+                    {#each ISSUE_STATES as st (st)}
+                      <option value={st}>{st}</option>
+                    {/each}
+                  </select>
+                </label>
+                <label class="field">
+                  <span>To state</span>
+                  <select bind:value={schToState}>
+                    {#each ISSUE_STATES as st (st)}
+                      <option value={st}>{st}</option>
+                    {/each}
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Label filter (optional)</span>
+                  <input type="text" bind:value={schLabelFilter} placeholder="needs-review" />
+                </label>
+              </div>
               <label class="field">
                 <span>Outbound webhook URL (optional)</span>
                 <input
@@ -473,114 +508,82 @@
                   placeholder="https://example.test/hook"
                 />
               </label>
-            </div>
-          {:else if schKind === "state_transition"}
-            <div class="grid-3">
-              <label class="field">
-                <span>From state</span>
-                <select bind:value={schFromState}>
-                  <option value="">Any state</option>
-                  {#each ISSUE_STATES as st (st)}
-                    <option value={st}>{st}</option>
-                  {/each}
-                </select>
-              </label>
-              <label class="field">
-                <span>To state</span>
-                <select bind:value={schToState}>
-                  {#each ISSUE_STATES as st (st)}
-                    <option value={st}>{st}</option>
-                  {/each}
-                </select>
-              </label>
-              <label class="field">
-                <span>Label filter (optional)</span>
-                <input type="text" bind:value={schLabelFilter} placeholder="needs-review" />
-              </label>
-            </div>
-            <label class="field">
-              <span>Outbound webhook URL (optional)</span>
-              <input
-                type="url"
-                bind:value={schWebhookUrl}
-                placeholder="https://example.test/hook"
-              />
-            </label>
-          {:else}
-            <div class="grid-3">
-              <label class="field">
-                <span>Event kind</span>
-                <select bind:value={schEventKind}>
-                  {#each EVENT_KINDS as ek (ek.value)}
-                    <option value={ek.value}>{ek.label}</option>
-                  {/each}
-                </select>
-              </label>
-              {#if schEventKind === "comment_created"}
+            {:else}
+              <div class="grid-3">
                 <label class="field">
-                  <span>Mention filter (optional)</span>
-                  <input type="text" bind:value={schMentionFilter} placeholder="@reviewer" />
+                  <span>Event kind</span>
+                  <select bind:value={schEventKind}>
+                    {#each EVENT_KINDS as ek (ek.value)}
+                      <option value={ek.value}>{ek.label}</option>
+                    {/each}
+                  </select>
                 </label>
-              {:else}
+                {#if schEventKind === "comment_created"}
+                  <label class="field">
+                    <span>Mention filter (optional)</span>
+                    <input type="text" bind:value={schMentionFilter} placeholder="@reviewer" />
+                  </label>
+                {:else}
+                  <label class="field">
+                    <span>Label filter (optional)</span>
+                    <input type="text" bind:value={schLabelFilter} placeholder="auto" />
+                  </label>
+                {/if}
+                <label class="field">
+                  <span>Outbound webhook URL (optional)</span>
+                  <input
+                    type="url"
+                    bind:value={schWebhookUrl}
+                    placeholder="https://example.test/hook"
+                  />
+                </label>
+              </div>
+              {#if schEventKind === "comment_created"}
                 <label class="field">
                   <span>Label filter (optional)</span>
                   <input type="text" bind:value={schLabelFilter} placeholder="auto" />
                 </label>
               {/if}
+            {/if}
+
+            <div class="grid-2">
               <label class="field">
-                <span>Outbound webhook URL (optional)</span>
+                <span>Target Workflow (optional)</span>
+                <select bind:value={schWorkflowId}>
+                  <option value="">None — enqueue agent run</option>
+                  {#each workflows as wf (wf.workflow.id)}
+                    <option value={wf.workflow.id}>{wf.workflow.name}</option>
+                  {/each}
+                </select>
+              </label>
+              <label class="field">
+                <span>{schWorkflowId ? "Fallback Agent (optional)" : "Agent name"}</span>
                 <input
-                  type="url"
-                  bind:value={schWebhookUrl}
-                  placeholder="https://example.test/hook"
+                  type="text"
+                  bind:value={schAgentName}
+                  placeholder={schWorkflowId ? "optional fallback" : "builder"}
+                  required={!schWorkflowId}
                 />
               </label>
             </div>
-            {#if schEventKind === "comment_created"}
-              <label class="field">
-                <span>Label filter (optional)</span>
-                <input type="text" bind:value={schLabelFilter} placeholder="auto" />
-              </label>
-            {/if}
-          {/if}
 
-          <div class="grid-2">
             <label class="field">
-              <span>Target Workflow (optional)</span>
-              <select bind:value={schWorkflowId}>
-                <option value="">None — enqueue agent run</option>
-                {#each workflows as wf (wf.workflow.id)}
-                  <option value={wf.workflow.id}>{wf.workflow.name}</option>
-                {/each}
-              </select>
+              <span>Prompt template</span>
+              <textarea
+                rows="2"
+                style="min-height: 54px;"
+                bind:value={schPromptTemplate}
+                placeholder={"Handle issue {{issue.id}}: {{issue.title}}"}
+              ></textarea>
             </label>
-            <label class="field">
-              <span>{schWorkflowId ? "Fallback Agent (optional)" : "Agent name"}</span>
-              <input
-                type="text"
-                bind:value={schAgentName}
-                placeholder={schWorkflowId ? "optional fallback" : "builder"}
-                required={!schWorkflowId}
-              />
-            </label>
-          </div>
 
-          <label class="field">
-            <span>Prompt template</span>
-            <textarea
-              rows="2"
-              style="min-height: 54px;"
-              bind:value={schPromptTemplate}
-              placeholder={"Handle issue {{issue.id}}: {{issue.title}}"}
-            ></textarea>
-          </label>
-
-          <div class="row">
-            <button type="submit" class="primary" disabled={schSubmitting}>
-              {schSubmitting ? "Creating…" : "Create Schedule"}
-            </button>
-          </div>
-        </form>
+            <div class="row">
+              <button type="submit" class="primary" disabled={schSubmitting}>
+                {schSubmitting ? "Creating…" : "Create Schedule"}
+              </button>
+            </div>
+          </form>
+        </details>
 
         <div class="section-divider">
           {#if schedules.length === 0}
@@ -755,72 +758,75 @@
           </div>
         {/if}
 
-        <form class="stack" onsubmit={createWebhook} style="margin-bottom: 14px;">
-          <div class="grid-3">
-            <label class="field">
-              <span>Name</span>
-              <input type="text" bind:value={whName} placeholder="GitHub PRs" required />
-            </label>
-            <label class="field">
-              <span>Source</span>
-              <select bind:value={whSource}>
-                {#each WEBHOOK_SOURCES as src (src.value)}
-                  <option value={src.value}>{src.label}</option>
-                {/each}
-              </select>
-            </label>
-            <label class="field">
-              <span>Label filter (optional)</span>
-              <input type="text" bind:value={whLabelFilter} placeholder="agent" />
-            </label>
-          </div>
+        <details class="fold" style="margin-bottom: 14px;">
+          <summary>New Webhook</summary>
+          <form class="stack" onsubmit={createWebhook} style="margin-top: 10px;">
+            <div class="grid-3">
+              <label class="field">
+                <span>Name</span>
+                <input type="text" bind:value={whName} placeholder="GitHub PRs" required />
+              </label>
+              <label class="field">
+                <span>Source</span>
+                <select bind:value={whSource}>
+                  {#each WEBHOOK_SOURCES as src (src.value)}
+                    <option value={src.value}>{src.label}</option>
+                  {/each}
+                </select>
+              </label>
+              <label class="field">
+                <span>Label filter (optional)</span>
+                <input type="text" bind:value={whLabelFilter} placeholder="agent" />
+              </label>
+            </div>
 
-          <div class="grid-3">
-            <label class="field">
-              <span>Project (optional)</span>
-              <select bind:value={whProjectId}>
-                <option value="">Any project</option>
-                {#each projects as proj (proj.id)}
-                  <option value={proj.id}>{proj.name}</option>
-                {/each}
-              </select>
-            </label>
-            <label class="field">
-              <span>Target Workflow (optional)</span>
-              <select bind:value={whWorkflowId}>
-                <option value="">None — enqueue agent run</option>
-                {#each workflows as wf (wf.workflow.id)}
-                  <option value={wf.workflow.id}>{wf.workflow.name}</option>
-                {/each}
-              </select>
-            </label>
-            <label class="field">
-              <span>{whWorkflowId ? "Fallback Agent (optional)" : "Agent name"}</span>
-              <input
-                type="text"
-                bind:value={whAgentName}
-                placeholder={whWorkflowId ? "optional" : "builder"}
-                required={!whWorkflowId}
-              />
-            </label>
-          </div>
+            <div class="grid-3">
+              <label class="field">
+                <span>Project (optional)</span>
+                <select bind:value={whProjectId}>
+                  <option value="">Any project</option>
+                  {#each projects as proj (proj.id)}
+                    <option value={proj.id}>{proj.name}</option>
+                  {/each}
+                </select>
+              </label>
+              <label class="field">
+                <span>Target Workflow (optional)</span>
+                <select bind:value={whWorkflowId}>
+                  <option value="">None — enqueue agent run</option>
+                  {#each workflows as wf (wf.workflow.id)}
+                    <option value={wf.workflow.id}>{wf.workflow.name}</option>
+                  {/each}
+                </select>
+              </label>
+              <label class="field">
+                <span>{whWorkflowId ? "Fallback Agent (optional)" : "Agent name"}</span>
+                <input
+                  type="text"
+                  bind:value={whAgentName}
+                  placeholder={whWorkflowId ? "optional" : "builder"}
+                  required={!whWorkflowId}
+                />
+              </label>
+            </div>
 
-          <label class="field">
-            <span>Prompt template (optional)</span>
-            <textarea
-              rows="2"
-              style="min-height: 52px;"
-              bind:value={whPromptTemplate}
-              placeholder={"Process incoming payload for {{issue.title}}"}
-            ></textarea>
-          </label>
+            <label class="field">
+              <span>Prompt template (optional)</span>
+              <textarea
+                rows="2"
+                style="min-height: 52px;"
+                bind:value={whPromptTemplate}
+                placeholder={"Process incoming payload for {{issue.title}}"}
+              ></textarea>
+            </label>
 
-          <div class="row">
-            <button type="submit" class="primary" disabled={whSubmitting}>
-              {whSubmitting ? "Creating…" : "Create Webhook"}
-            </button>
-          </div>
-        </form>
+            <div class="row">
+              <button type="submit" class="primary" disabled={whSubmitting}>
+                {whSubmitting ? "Creating…" : "Create Webhook"}
+              </button>
+            </div>
+          </form>
+        </details>
 
         <div class="section-divider">
           {#if webhooks.length === 0}

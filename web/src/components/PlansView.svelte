@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { orderIssues } from "../lib/orderIssues";
   import type {
     ApprovalStatus,
     Attachment,
@@ -380,7 +381,7 @@
   });
 
   let filteredAllIssues = $derived.by(() => {
-    if (stateFilter === "all") return issues;
+    if (stateFilter === "all") return orderIssues(issues);
     return issues.filter((i) => i.state === stateFilter);
   });
 
@@ -399,12 +400,13 @@
     const sortedMilestones = [...projectDetail.milestones].sort(
       (a, b) => a.position - b.position,
     );
+    const ordered = orderIssues(projectDetail.issues);
     const knownIds = new Set(sortedMilestones.map((m) => m.id));
     const groups: MilestoneGroup[] = sortedMilestones.map((milestone) => ({
       milestone,
-      items: projectDetail!.issues.filter((i) => i.milestone === milestone.id),
+      items: ordered.filter((i) => i.milestone === milestone.id),
     }));
-    const unassigned = projectDetail.issues.filter(
+    const unassigned = ordered.filter(
       (i) => !i.milestone || !knownIds.has(i.milestone),
     );
     if (unassigned.length > 0 || groups.length === 0) {
@@ -1169,6 +1171,72 @@
         {/if}
       </div>
 
+      <!-- Quick Add Issue in Project -->
+      <details class="fold panel" style="margin: 12px 0;">
+        <summary>Add Issue</summary>
+        <form class="stack" style="margin-top: 10px;" onsubmit={addIssue}>
+          <div class="row">
+            <input
+              type="text"
+              required
+              placeholder="Issue title"
+              bind:value={newIssueTitle}
+              style="flex: 1; min-width: 180px;"
+            />
+            {#if projectDetail && projectDetail.milestones.length > 0}
+              <select bind:value={newIssueMilestone} aria-label="Milestone">
+                <option value="">No milestone</option>
+                {#each projectDetail.milestones as ms (ms.id)}
+                  <option value={ms.id}>{ms.name}</option>
+                {/each}
+              </select>
+            {/if}
+            <select bind:value={newIssuePriority} aria-label="Priority">
+              <option value="0">P0</option>
+              <option value="1">P1</option>
+              <option value="2">P2</option>
+              <option value="3">P3</option>
+            </select>
+            <button type="submit" class="primary small" disabled={addingIssue}>
+              {addingIssue ? "Adding…" : "Add"}
+            </button>
+          </div>
+          <textarea
+            placeholder="Optional description or Markdown checklist (- [ ] …)"
+            bind:value={newIssueBody}
+            style="min-height: 52px;"
+          ></textarea>
+        </form>
+      </details>
+
+      {#if loadingProject && !projectDetail}
+        <p class="meta" style="margin-top: 16px;">Loading plan…</p>
+      {:else}
+        {#each milestoneGroups as group (group.milestone?.id ?? "__none__")}
+          <section class="milestone-block">
+            <div class="milestone-head">
+              <h3>{group.milestone ? group.milestone.name : "No milestone"}</h3>
+              <span class="meta mono">
+                {group.items.filter((i) => i.state === "done").length}/{group.items.length} done
+                {#if group.milestone?.target_date}
+                  · due {group.milestone.target_date}
+                {/if}
+              </span>
+            </div>
+            {#if group.milestone?.description}
+              <p class="meta" style="margin: 0 0 8px;">{group.milestone.description}</p>
+            {/if}
+            {#if group.items.length === 0}
+              <p class="meta">No issues in this milestone.</p>
+            {:else}
+              {#each group.items as issue (issue.id)}
+                {@render issueCard(issue)}
+              {/each}
+            {/if}
+          </section>
+        {/each}
+      {/if}
+
       <!-- Workflow Executions for Project -->
       {#if projectWorkflowRuns.length > 0}
         <div class="panel" style="margin-top: 12px; padding: 11px 14px;">
@@ -1201,69 +1269,6 @@
         </div>
       {/if}
 
-      <!-- Quick Add Issue in Project -->
-      <form class="panel stack" style="margin-top: 14px;" onsubmit={addIssue}>
-        <h2 style="margin: 0;">Add Issue</h2>
-        <div class="row">
-          <input
-            type="text"
-            required
-            placeholder="Issue title"
-            bind:value={newIssueTitle}
-            style="flex: 1; min-width: 180px;"
-          />
-          {#if projectDetail && projectDetail.milestones.length > 0}
-            <select bind:value={newIssueMilestone} aria-label="Milestone">
-              <option value="">No milestone</option>
-              {#each projectDetail.milestones as ms (ms.id)}
-                <option value={ms.id}>{ms.name}</option>
-              {/each}
-            </select>
-          {/if}
-          <select bind:value={newIssuePriority} aria-label="Priority">
-            <option value="0">P0</option>
-            <option value="1">P1</option>
-            <option value="2">P2</option>
-            <option value="3">P3</option>
-          </select>
-          <button type="submit" class="primary small" disabled={addingIssue}>
-            {addingIssue ? "Adding…" : "Add"}
-          </button>
-        </div>
-        <textarea
-          placeholder="Optional description or Markdown checklist (- [ ] …)"
-          bind:value={newIssueBody}
-          style="min-height: 52px;"
-        ></textarea>
-      </form>
-
-      {#if loadingProject && !projectDetail}
-        <p class="meta" style="margin-top: 16px;">Loading plan…</p>
-      {:else}
-        {#each milestoneGroups as group (group.milestone?.id ?? "__none__")}
-          <section class="milestone-block">
-            <div class="milestone-head">
-              <h3>{group.milestone ? group.milestone.name : "No milestone"}</h3>
-              <span class="meta mono">
-                {group.items.filter((i) => i.state === "done").length}/{group.items.length} done
-                {#if group.milestone?.target_date}
-                  · due {group.milestone.target_date}
-                {/if}
-              </span>
-            </div>
-            {#if group.milestone?.description}
-              <p class="meta" style="margin: 0 0 8px;">{group.milestone.description}</p>
-            {/if}
-            {#if group.items.length === 0}
-              <p class="meta">No issues in this milestone.</p>
-            {:else}
-              {#each group.items as issue (issue.id)}
-                {@render issueCard(issue)}
-              {/each}
-            {/if}
-          </section>
-        {/each}
-      {/if}
     {:else}
       <!-- All Issues View -->
       <div class="between" style="margin-bottom: 12px;">
@@ -1302,32 +1307,34 @@
         {/each}
       </div>
 
-      <form class="panel stack" style="margin-bottom: 14px;" onsubmit={addIssue}>
-        <h2 style="margin: 0;">Add Issue</h2>
-        <div class="row">
-          <input
-            type="text"
-            required
-            placeholder="Issue title"
-            bind:value={newIssueTitle}
-            style="flex: 1; min-width: 180px;"
-          />
-          <select bind:value={newIssuePriority} aria-label="Priority">
-            <option value="0">P0</option>
-            <option value="1">P1</option>
-            <option value="2">P2</option>
-            <option value="3">P3</option>
-          </select>
-          <button type="submit" class="primary small" disabled={addingIssue}>
-            {addingIssue ? "Adding…" : "Add"}
-          </button>
-        </div>
-        <textarea
-          placeholder="Optional description or Markdown checklist (- [ ] …)"
-          bind:value={newIssueBody}
-          style="min-height: 52px;"
-        ></textarea>
-      </form>
+      <details class="fold panel" style="margin: 12px 0;">
+        <summary>Add Issue</summary>
+        <form class="stack" style="margin-top: 10px;" onsubmit={addIssue}>
+          <div class="row">
+            <input
+              type="text"
+              required
+              placeholder="Issue title"
+              bind:value={newIssueTitle}
+              style="flex: 1; min-width: 180px;"
+            />
+            <select bind:value={newIssuePriority} aria-label="Priority">
+              <option value="0">P0</option>
+              <option value="1">P1</option>
+              <option value="2">P2</option>
+              <option value="3">P3</option>
+            </select>
+            <button type="submit" class="primary small" disabled={addingIssue}>
+              {addingIssue ? "Adding…" : "Add"}
+            </button>
+          </div>
+          <textarea
+            placeholder="Optional description or Markdown checklist (- [ ] …)"
+            bind:value={newIssueBody}
+            style="min-height: 52px;"
+          ></textarea>
+        </form>
+      </details>
 
       {#if filteredAllIssues.length === 0}
         <div class="panel">
