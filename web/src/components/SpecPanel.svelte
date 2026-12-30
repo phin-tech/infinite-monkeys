@@ -12,20 +12,27 @@
     SubmitReviewCommentInput,
   } from "../lib/types";
 
-  let {
-    project,
-    onProjectUpdated,
-    onOpenCommentCountChange,
-  }: {
-    project: Project;
-    onProjectUpdated: () => Promise<void>;
-    onOpenCommentCountChange?: (count: number) => void;
-  } = $props();
-
   type SpecMode = "read" | "edit" | "diff";
   type CommentFilter = "open" | "resolved" | "all";
 
-  let mode = $state<SpecMode>("read");
+  let {
+    project,
+    mode = $bindable("read"),
+    onProjectUpdated,
+    onOpenCommentCountChange,
+    onSpecMetaChange,
+  }: {
+    project: Project;
+    mode?: SpecMode;
+    onProjectUpdated: () => Promise<void>;
+    onOpenCommentCountChange?: (count: number) => void;
+    onSpecMetaChange?: (meta: {
+      specVersion: number;
+      revisionCount: number;
+      openCommentCount: number;
+    }) => void;
+  } = $props();
+
   let commentFilter = $state<CommentFilter>("open");
 
   // Remote review state fetched from GET /projects/:id/reviews
@@ -37,6 +44,7 @@
   let specDiff = $state("");
   let loadingReviews = $state(false);
   let loadingDiff = $state(false);
+  let diffFetchedKey = $state<string | null>(null);
 
   // Dirty-aware editor state — poll updates MUST NEVER overwrite unsaved typing.
   let trackedProjectId = $state(project.id);
@@ -52,6 +60,7 @@
   let activeCommentBlock = $state<BlockNode | null>(null);
   let draftCommentBody = $state("");
   let pendingComments = $state<SubmitReviewCommentInput[]>([]);
+  let highlightedBlockLine = $state<number | null>(null);
 
   // Review agent selector / input
   let plugins = $state<PluginInfo[]>([]);
@@ -69,6 +78,7 @@
 
   let reviewLoadSeq = 0;
   let noticeTimer: ReturnType<typeof setTimeout> | null = null;
+  let highlightTimer: ReturnType<typeof setTimeout> | null = null;
 
   function showNotice(msg: string) {
     notice = msg;
@@ -81,13 +91,14 @@
   $effect(() => {
     return () => {
       if (noticeTimer) clearTimeout(noticeTimer);
+      if (highlightTimer) clearTimeout(highlightTimer);
     };
   });
 
   function approvalLabel(status: ApprovalStatus): string {
     switch (status) {
       case "draft":
-        return "Draft";
+        return "Needs review";
       case "approved":
         return "Approved";
       case "changes_requested":
@@ -101,6 +112,11 @@
 
   $effect(() => {
     onOpenCommentCountChange?.(openCommentCount);
+    onSpecMetaChange?.({
+      specVersion: serverVersion,
+      revisionCount: revisions.length,
+      openCommentCount,
+    });
   });
 
   let filteredComments = $derived.by(() => {
@@ -110,7 +126,22 @@
 
   let parsedBlocks = $derived(parseMarkdown(isDirty ? draftSpec : serverSpec));
 
+  let lineCount = $derived.by(() => {
+    const src = isDirty ? draftSpec : serverSpec;
+    return src ? src.split(/\r?\n/).length : 0;
+  });
+
   let diffLines = $derived(specDiff ? specDiff.split(/\r?\n/) : []);
+
+  let diffStats = $derived.by(() => {
+    let added = 0;
+    let removed = 0;
+    for (const line of diffLines) {
+      if (line.startsWith("+") && !line.startsWith("+++")) added++;
+      else if (line.startsWith("-") && !line.startsWith("---")) removed++;
+    }
+    return { added, removed };
+  });
 
   let availableAfterVersions = $derived.by(() => {
     return [...revisions]
@@ -123,10 +154,44 @@
       if (c.status !== "open" && commentFilter === "open") return false;
       if (c.status !== "resolved" && commentFilter === "resolved") return false;
       if (c.line_start != null && c.line_start === block.lineStart) return true;
-      if (c.heading && block.type === "heading" && c.heading === block.heading && c.line_start == null) {
+      if (
+        c.heading &&
+        block.type === "heading" &&
+        c.heading === block.heading &&
+        c.line_start == null
+      ) {
         return true;
       }
       return false;
+    });
+  }
+
+  function findNearestBlockLine(targetLine: number): number {
+    let best = parsedBlocks[0]?.lineStart ?? targetLine;
+    for (const b of parsedBlocks) {
+      if (b.lineStart <= targetLine) {
+        best = b.lineStart;
+      } else {
+        break;
+      }
+    }
+    return best;
+  }
+
+  function jumpToLine(line: number) {
+    if (mode !== "read") {
+      mode = "read";
+    }
+    const anchorLine = findNearestBlockLine(line);
+    highlightedBlockLine = anchorLine;
+    if (highlightTimer) clearTimeout(highlightTimer);
+    highlightTimer = setTimeout(() => {
+      highlightedBlockLine = null;
+    }, 2200);
+    requestAnimationFrame(() => {
+      document
+        .getElementById(`spec-block-L${anchorLine}`)
+        ?.scrollIntoView({ behavior: "smooth", block: "center" });
     });
   }
 
@@ -183,6 +248,7 @@
       comments = res.comments ?? [];
       specDiff = res.spec_diff ?? "";
       diffAfterVersion = res.after_version;
+      diffFetchedKey = `${projectId}:${res.spec_version}:${res.after_version ?? "base"}`;
 
       if (!isDirty) {
         draftSpec = res.spec;
@@ -221,6 +287,8 @@
       error = "";
       specDiff = "";
       diffAfterVersion = null;
+      diffFetchedKey = null;
+      highlightedBlockLine = null;
       void loadReviews(pid);
       void loadPlugins();
       return;
@@ -233,7 +301,11 @@
       baseSpecVersion = remoteVer;
       draftSpec = remoteSpec;
     }
-    if (!savingReviewAgent && reviewAgentInput !== remoteAgent && !document.activeElement?.classList.contains("review-agent-input")) {
+    if (
+      !savingReviewAgent &&
+      reviewAgentInput !== remoteAgent &&
+      !document.activeElement?.classList.contains("review-agent-input")
+    ) {
       reviewAgentInput = remoteAgent;
     }
   });
@@ -248,14 +320,28 @@
     }
   });
 
+  // Ensure diff is loaded automatically whenever mode switches to "diff" (including from parent toolbar).
+  $effect(() => {
+    if (mode !== "diff" || loadingReviews || loadingDiff) return;
+    const fallbackAfter =
+      diffAfterVersion ??
+      (availableAfterVersions.length > 0
+        ? availableAfterVersions[0].version
+        : null);
+    if (fallbackAfter === null) return;
+    const desiredKey = `${project.id}:${serverVersion}:${fallbackAfter}`;
+    if (diffFetchedKey !== desiredKey) {
+      diffFetchedKey = desiredKey;
+      void loadReviews(project.id, fallbackAfter);
+    }
+  });
+
   async function enterDiffMode() {
     mode = "diff";
     if (diffAfterVersion == null && availableAfterVersions.length > 0) {
       await loadReviews(project.id, availableAfterVersions[0].version);
     } else if (diffAfterVersion != null) {
       await loadReviews(project.id, diffAfterVersion);
-    } else {
-      await loadReviews(project.id);
     }
   }
 
@@ -276,6 +362,7 @@
       comments = res.comments ?? [];
       specDiff = res.spec_diff ?? "";
       diffAfterVersion = res.after_version;
+      diffFetchedKey = `${project.id}:${res.spec_version}:${res.after_version ?? "base"}`;
       await onProjectUpdated();
       showNotice(
         prevDirty
@@ -357,8 +444,13 @@
         `/projects/${encodeURIComponent(project.id)}/comments/${encodeURIComponent(comment.id)}`,
         { status: nextStatus },
       );
-      await loadReviews(project.id, mode === "diff" ? diffAfterVersion : undefined);
-      showNotice(nextStatus === "resolved" ? "Comment resolved." : "Comment reopened.");
+      await loadReviews(
+        project.id,
+        mode === "diff" ? diffAfterVersion : undefined,
+      );
+      showNotice(
+        nextStatus === "resolved" ? "Comment resolved." : "Comment reopened.",
+      );
     } catch (err) {
       error = err instanceof Error ? err.message : String(err);
     } finally {
@@ -406,6 +498,7 @@
       comments = res.comments ?? comments;
       specDiff = res.spec_diff ?? "";
       diffAfterVersion = res.after_version;
+      diffFetchedKey = `${project.id}:${res.spec_version}:${res.after_version ?? "base"}`;
       pendingComments = [];
       reviewNote = "";
       activeCommentBlock = null;
@@ -504,87 +597,149 @@
   {/if}
 {/snippet}
 
-<div class="spec-panel panel">
-  <!-- Spec Toolbar -->
-  <div class="spec-toolbar between">
-    <div class="row" style="gap: 8px; flex-wrap: wrap;">
-      <div class="tabs" role="tablist" aria-label="Spec view mode">
+<div class="spec-shell">
+  <!-- Spec Mode Switcher & Review Status Banner -->
+  <div class="spec-header-card panel">
+    <div class="spec-mode-bar between">
+      <div class="tabs spec-mode-tabs" role="tablist" aria-label="Specification view mode">
         <button
           type="button"
-          class="tab"
+          class="tab spec-mode-tab"
           role="tab"
           aria-selected={mode === "read"}
           class:active={mode === "read"}
           onclick={() => (mode = "read")}
         >
-          Read / Comment
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+            <polyline points="14 2 14 8 20 8" />
+            <line x1="8" y1="13" x2="16" y2="13" />
+            <line x1="8" y1="17" x2="13" y2="17" />
+          </svg>
+          Read &amp; Comment
         </button>
         <button
           type="button"
-          class="tab"
+          class="tab spec-mode-tab"
           role="tab"
           aria-selected={mode === "edit"}
           class:active={mode === "edit"}
           onclick={() => (mode = "edit")}
         >
-          Edit{#if isDirty} *{/if}
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 20h9" />
+            <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" />
+          </svg>
+          Edit
+          {#if isDirty}
+            <span class="dirty-dot" title="Unsaved edits"></span>
+          {/if}
         </button>
         <button
           type="button"
-          class="tab"
+          class="tab spec-mode-tab"
           role="tab"
           aria-selected={mode === "diff"}
           class:active={mode === "diff"}
           onclick={() => void enterDiffMode()}
         >
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="12" y1="3" x2="12" y2="21" />
+            <polyline points="8 8 4 12 8 16" />
+            <polyline points="16 16 20 12 16 8" />
+          </svg>
           Diff
+          {#if revisions.length > 1}
+            <span class="mode-badge mono">{revisions.length}</span>
+          {/if}
         </button>
       </div>
 
-      <span class="pill mono">v{serverVersion}</span>
-      <span class="pill {project.approval_status}">
-        {approvalLabel(project.approval_status)}
-      </span>
-      {#if isDirty}
-        <span class="pill warn">Unsaved edits (base v{baseSpecVersion})</span>
-      {/if}
+      <div class="row" style="gap: 8px;">
+        <label class="review-agent-field">
+          <span class="review-agent-label">Review agent</span>
+          <input
+            type="text"
+            class="review-agent-input"
+            list="imk-plugin-agents"
+            placeholder="Unassigned"
+            bind:value={reviewAgentInput}
+            disabled={savingReviewAgent}
+            onchange={() => void saveReviewAgent(reviewAgentInput)}
+          />
+          <datalist id="imk-plugin-agents">
+            {#each agentProfiles as profile (profile.id)}
+              <option value={profile.id}>{profileOptionSummary(profile)}</option>
+            {/each}
+            {#each plugins as p (p.id)}
+              <option value={p.id}>{p.name}</option>
+            {/each}
+          </datalist>
+        </label>
+        <button
+          type="button"
+          class="small"
+          onclick={() =>
+            void loadReviews(
+              project.id,
+              mode === "diff" ? diffAfterVersion : undefined,
+            )}
+          disabled={loadingReviews || loadingDiff}
+        >
+          Refresh
+        </button>
+      </div>
     </div>
 
-    <div class="row" style="gap: 6px; flex-wrap: wrap;">
-      <label class="row meta" style="gap: 5px; font-size: 12px;">
-        Review agent
-        <input
-          type="text"
-          class="review-agent-input"
-          list="imk-plugin-agents"
-          placeholder="none"
-          bind:value={reviewAgentInput}
-          disabled={savingReviewAgent}
-          onchange={() => void saveReviewAgent(reviewAgentInput)}
-          style="width: 140px; padding: 4px 7px; font-size: 12px;"
-        />
-        <datalist id="imk-plugin-agents">
-          {#each agentProfiles as profile (profile.id)}
-            <option value={profile.id}>{profileOptionSummary(profile)}</option>
-          {/each}
-          {#each plugins as p (p.id)}
-            <option value={p.id}>{p.name}</option>
-          {/each}
-        </datalist>
-      </label>
-      <button
-        type="button"
-        class="small ghost"
-        onclick={() => void loadReviews(project.id, mode === "diff" ? diffAfterVersion : undefined)}
-        disabled={loadingReviews || loadingDiff}
-      >
-        Refresh
-      </button>
+    <!-- Review Metadata Banner -->
+    <div class="spec-review-banner status-{project.approval_status}">
+      <div class="row" style="gap: 7px; flex: 1; min-width: 0;">
+        <span class="pill {project.approval_status}">
+          {approvalLabel(project.approval_status)}
+        </span>
+        <span class="pill mono">Spec v{serverVersion}</span>
+        <span class="banner-stat mono">
+          {revisions.length || 1} revision{(revisions.length || 1) === 1 ? "" : "s"}
+        </span>
+        <span class="banner-dot" aria-hidden="true">·</span>
+        <span class="banner-stat">
+          Reviewer:
+          <strong class="mono">{project.review_agent || "unassigned"}</strong>
+        </span>
+        {#if project.approved_by && project.approval_status === "approved"}
+          <span class="banner-dot" aria-hidden="true">·</span>
+          <span class="banner-stat">
+            Approved by <strong>{project.approved_by}</strong>
+          </span>
+        {/if}
+      </div>
+
+      <div class="row" style="gap: 6px;">
+        {#if openCommentCount > 0}
+          <span class="pill warn num">
+            {openCommentCount} open comment{openCommentCount === 1 ? "" : "s"}
+          </span>
+        {/if}
+        {#if isDirty}
+          <span class="pill info">
+            Unsaved edits (base v{baseSpecVersion})
+          </span>
+        {/if}
+        {#if revisions.length > 1 && mode !== "diff"}
+          <button
+            type="button"
+            class="ghost small"
+            onclick={() => void enterDiffMode()}
+          >
+            Compare revisions →
+          </button>
+        {/if}
+      </div>
     </div>
   </div>
 
   {#if conflictMessage}
-    <div class="error between" role="alert" style="margin-top: 10px; gap: 10px;">
+    <div class="error between" role="alert" style="margin: 0; gap: 10px;">
       <span>{conflictMessage}</span>
       <button type="button" class="small" onclick={() => void reloadLatest()}>
         Reload latest
@@ -602,323 +757,518 @@
   {/if}
 
   {#if error}
-    <div class="error" role="alert" style="margin-top: 10px;">{error}</div>
+    <div class="error" role="alert" style="margin: 0;">{error}</div>
   {/if}
   {#if notice}
-    <div class="notice" role="status" style="margin-top: 10px;">{notice}</div>
+    <div class="notice" role="status" style="margin: 0;">{notice}</div>
   {/if}
 
-  <!-- Main Spec Content -->
-  <div class="spec-body-area">
-    {#if mode === "read"}
-      {#if loadingReviews && !serverSpec}
-        <p class="meta">Loading specification…</p>
-      {:else if parsedBlocks.length === 0}
-        <div class="spec-empty">
-          <p class="meta" style="margin: 0 0 8px;">No specification written yet.</p>
-          <button type="button" class="small primary" onclick={() => (mode = "edit")}>
-            Write spec
-          </button>
-        </div>
-      {:else}
-        <p class="meta" style="margin: 0 0 8px; font-size: 12px;">
-          Click any block to anchor a review comment.
-        </p>
-        <div class="md-doc">
-          {#each parsedBlocks as block (block.id)}
-            {@const blockComments = commentsForBlock(block)}
-            <div
-              class="md-block"
-              class:commenting={activeCommentBlock?.id === block.id}
-              class:has-comments={blockComments.length > 0}
-            >
-              <button
-                type="button"
-                class="md-block-hit"
-                onclick={() => openBlockComment(block)}
-                title="Comment on line {block.lineStart}"
-              >
-                <div class="md-block-inner">
-                  {@render blockContent(block)}
-                </div>
-                <span class="md-comment-hint meta mono">
-                  L{block.lineStart}{#if blockComments.length > 0} · {blockComments.length}{/if} +
-                </span>
+  <!-- Two-Column Workspace: Spec Document/Editor/Diff + Sticky Review Rail -->
+  <div class="spec-workspace">
+    <!-- Left Pane: Active Mode Content -->
+    <div class="spec-doc-card panel">
+      {#if mode === "read"}
+        {#if loadingReviews && !serverSpec}
+          <p class="meta" style="margin: 0;">Loading specification…</p>
+        {:else if parsedBlocks.length === 0}
+          <div class="spec-empty">
+            <p class="spec-empty-title">No specification written yet</p>
+            <p class="meta" style="margin: 0 0 12px;">
+              Draft the plan goals, architecture, and rollout criteria in Markdown.
+            </p>
+            <button type="button" class="primary small" onclick={() => (mode = "edit")}>
+              Write Spec
+            </button>
+          </div>
+        {:else}
+          <div class="spec-doc-head between">
+            <span class="meta">
+              Click any paragraph, heading, or code block to anchor an inline review comment.
+            </span>
+            <div class="row" style="gap: 6px;">
+              <span class="meta mono">{lineCount} lines</span>
+              <button type="button" class="ghost small" onclick={() => (mode = "edit")}>
+                Edit Markdown
               </button>
+            </div>
+          </div>
 
-              {#if activeCommentBlock?.id === block.id}
-                <form class="md-comment-popover stack" onsubmit={addDraftComment}>
-                  <div class="between">
-                    <span class="meta mono" style="font-size: 11px;">
-                      Anchor: L{block.lineStart}{#if block.heading} · {block.heading}{/if}
-                    </span>
-                    <button
-                      type="button"
-                      class="ghost small"
-                      onclick={() => {
-                        activeCommentBlock = null;
-                        draftCommentBody = "";
-                      }}
-                    >
-                      Cancel
-                    </button>
+          <div class="md-doc">
+            {#each parsedBlocks as block (block.id)}
+              {@const blockComments = commentsForBlock(block)}
+              <div
+                id="spec-block-L{block.lineStart}"
+                class="md-block"
+                class:commenting={activeCommentBlock?.id === block.id}
+                class:has-comments={blockComments.length > 0}
+                class:highlighted={highlightedBlockLine === block.lineStart}
+              >
+                <button
+                  type="button"
+                  class="md-block-hit"
+                  onclick={() => openBlockComment(block)}
+                  title="Anchor review comment at line {block.lineStart}"
+                >
+                  <div class="md-block-inner">
+                    {@render blockContent(block)}
                   </div>
-                  <textarea
-                    placeholder="Add review comment to draft tray…"
-                    bind:value={draftCommentBody}
-                    style="min-height: 58px;"
-                  ></textarea>
-                  <div class="row">
-                    <button type="submit" class="primary small" disabled={!draftCommentBody.trim()}>
-                      Add to draft tray
-                    </button>
-                  </div>
-                </form>
+                  <span class="md-comment-hint mono">
+                    {#if blockComments.length > 0}
+                      <span class="pill warn num" style="padding: 0 6px; font-size: 10.5px;">
+                        {blockComments.length}
+                      </span>
+                    {/if}
+                    <span>L{block.lineStart} +</span>
+                  </span>
+                </button>
+
+                {#if activeCommentBlock?.id === block.id}
+                  <form class="md-comment-popover stack" onsubmit={addDraftComment}>
+                    <div class="between">
+                      <span class="meta mono" style="font-size: 11px;">
+                        Inline comment at L{block.lineStart}{#if block.heading} · {block.heading}{/if}
+                      </span>
+                      <button
+                        type="button"
+                        class="ghost small"
+                        onclick={() => {
+                          activeCommentBlock = null;
+                          draftCommentBody = "";
+                        }}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                    <textarea
+                      aria-label="Inline review comment"
+                      placeholder="Write feedback on this section (queued until you submit your review)…"
+                      bind:value={draftCommentBody}
+                      style="min-height: 60px;"
+                    ></textarea>
+                    <div class="row">
+                      <button
+                        type="submit"
+                        class="primary small"
+                        disabled={!draftCommentBody.trim()}
+                      >
+                        Queue comment
+                      </button>
+                    </div>
+                  </form>
+                {/if}
+              </div>
+            {/each}
+          </div>
+        {/if}
+      {:else if mode === "edit"}
+        <div class="stack" style="gap: 10px;">
+          <div class="spec-doc-head between" style="margin-bottom: 0;">
+            <div class="row" style="gap: 8px;">
+              <span class="meta mono">
+                Editing Markdown · base v{baseSpecVersion}
+              </span>
+              <span class="meta mono">
+                {draftSpec ? draftSpec.split(/\r?\n/).length : 0} lines
+              </span>
+            </div>
+            <div class="row" style="gap: 6px;">
+              <button type="button" class="small" onclick={() => (mode = "read")}>
+                Preview
+              </button>
+              {#if isDirty}
+                <button type="button" class="ghost small" onclick={revertDraft}>
+                  Revert edits
+                </button>
               {/if}
             </div>
-          {/each}
+          </div>
+          <textarea
+            class="spec-editor mono"
+            placeholder="# Plan Specification&#10;&#10;Describe goals, architecture, edge cases, and verification…"
+            bind:value={draftSpec}
+            aria-label="Specification Markdown editor"
+          ></textarea>
         </div>
-      {/if}
-    {:else if mode === "edit"}
-      <div class="stack" style="gap: 8px;">
-        <div class="between">
-          <span class="meta mono" style="font-size: 12px;">
-            Editing Markdown (base v{baseSpecVersion})
-          </span>
-          {#if isDirty}
-            <button type="button" class="small ghost" onclick={revertDraft}>
-              Revert changes
-            </button>
+      {:else if mode === "diff"}
+        <div class="stack" style="gap: 10px;">
+          <div class="spec-doc-head between" style="margin-bottom: 0;">
+            <label class="row meta" style="gap: 7px; font-size: 12px;">
+              <span>Compare v{serverVersion} against</span>
+              <select
+                aria-label="Compare against revision"
+                value={diffAfterVersion ?? ""}
+                onchange={(e) => {
+                  const raw = (e.currentTarget as HTMLSelectElement).value;
+                  const ver = raw ? Number.parseInt(raw, 10) : null;
+                  void loadReviews(
+                    project.id,
+                    Number.isFinite(ver) ? ver : null,
+                  );
+                }}
+              >
+                <option value="">Previous / base</option>
+                {#each availableAfterVersions as rev (rev.version)}
+                  <option value={rev.version}>
+                    v{rev.version} · {rev.actor} · {formatTime(rev.created_at)}
+                  </option>
+                {/each}
+              </select>
+            </label>
+
+            <div class="row" style="gap: 6px;">
+              {#if specDiff && diffLines.length > 0}
+                <span class="pill ok mono">+{diffStats.added}</span>
+                <span class="pill bad mono">-{diffStats.removed}</span>
+              {/if}
+              <span class="meta mono">
+                {revisions.length || 1} revision{(revisions.length || 1) === 1 ? "" : "s"}
+              </span>
+            </div>
+          </div>
+
+          {#if loadingDiff}
+            <p class="meta" style="margin: 4px 0;">Loading revision diff…</p>
+          {:else if !specDiff || diffLines.length === 0}
+            <div class="spec-empty">
+              <p class="spec-empty-title">
+                {serverVersion <= 1
+                  ? "Only one revision (v1) exists so far"
+                  : "No textual differences in this revision range"}
+              </p>
+              <p class="meta" style="margin: 0 0 12px;">
+                {serverVersion <= 1
+                  ? "Edit and save a new spec revision to compare versions side-by-side in unified diff format."
+                  : "Choose an earlier base revision above or edit the specification."}
+              </p>
+              <button type="button" class="small" onclick={() => (mode = "edit")}>
+                Edit Spec
+              </button>
+            </div>
+          {:else}
+            <div class="spec-diff mono" role="region" aria-label="Specification diff">
+              {#each diffLines as line, idx (idx)}
+                <div
+                  class="diff-line"
+                  class:diff-add={line.startsWith("+") && !line.startsWith("+++")}
+                  class:diff-del={line.startsWith("-") && !line.startsWith("---")}
+                  class:diff-hunk={line.startsWith("@@")}
+                >
+                  {line || " "}
+                </div>
+              {/each}
+            </div>
           {/if}
         </div>
-        <textarea
-          class="spec-editor mono"
-          placeholder="# Plan specification…"
-          bind:value={draftSpec}
-          aria-label="Specification Markdown editor"
-        ></textarea>
-      </div>
-    {:else if mode === "diff"}
-      <div class="stack" style="gap: 8px;">
+      {/if}
+    </div>
+
+    <!-- Right Sticky Review Rail: Atomic Submit Review + Draft Tray + Comments -->
+    <aside class="spec-review-rail">
+      <!-- Atomic Submit Review Card -->
+      <div class="spec-submit-card panel stack">
         <div class="between">
-          <label class="row meta" style="gap: 6px; font-size: 12px;">
-            Compare against
-            <select
-              aria-label="Compare against revision"
-              value={diffAfterVersion ?? ""}
-              onchange={(e) => {
-                const raw = (e.currentTarget as HTMLSelectElement).value;
-                const ver = raw ? Number.parseInt(raw, 10) : null;
-                void loadReviews(project.id, Number.isFinite(ver) ? ver : null);
-              }}
-            >
-              <option value="">Previous / base</option>
-              {#each availableAfterVersions as rev (rev.version)}
-                <option value={rev.version}>
-                  v{rev.version} · {rev.actor} · {formatTime(rev.created_at)}
-                </option>
-              {/each}
-            </select>
-          </label>
-          <span class="meta mono" style="font-size: 12px;">
-            {revisions.length} revision{revisions.length === 1 ? "" : "s"}
-          </span>
+          <h3 class="rail-card-title">Submit Review</h3>
+          <span class="pill mono">base v{baseSpecVersion}</span>
         </div>
 
-        {#if loadingDiff}
-          <p class="meta">Loading diff…</p>
-        {:else if !specDiff || diffLines.length === 0}
-          <p class="meta" style="margin: 0;">No diff available for this revision.</p>
+        {#if isDirty || pendingComments.length > 0}
+          <div class="staged-summary">
+            {#if isDirty}
+              <span class="pill info">+ Spec edits</span>
+            {/if}
+            {#if pendingComments.length > 0}
+              <span class="pill warn num">
+                + {pendingComments.length} queued comment{pendingComments.length === 1 ? "" : "s"}
+              </span>
+            {/if}
+          </div>
         {:else}
-          <div class="spec-diff mono" role="region" aria-label="Specification diff">
-            {#each diffLines as line, idx (idx)}
+          <p class="meta" style="margin: 0; font-size: 12px;">
+            Approve, request changes, or save spec edits and queued inline comments atomically.
+          </p>
+        {/if}
+
+        <textarea
+          aria-label="Review summary note"
+          placeholder="Review summary note (optional)…"
+          bind:value={reviewNote}
+          style="min-height: 62px;"
+        ></textarea>
+
+        <div class="submit-actions">
+          <button
+            type="button"
+            class="ok small submit-btn"
+            disabled={submitting}
+            onclick={() => void submitReview("approved")}
+          >
+            Approve
+          </button>
+          <button
+            type="button"
+            class="warn small submit-btn"
+            disabled={submitting}
+            onclick={() => void submitReview("changes_requested")}
+          >
+            Request changes
+          </button>
+          <button
+            type="button"
+            class="small submit-btn"
+            disabled={submitting}
+            onclick={() => void submitReview("draft")}
+          >
+            Save draft
+          </button>
+        </div>
+      </div>
+
+      <!-- Pending Draft Comments Tray -->
+      {#if pendingComments.length > 0}
+        <div class="spec-tray-card panel stack">
+          <div class="between">
+            <h2 style="margin: 0;">
+              Draft Tray ({pendingComments.length})
+            </h2>
+            <button
+              type="button"
+              class="ghost small"
+              onclick={() => (pendingComments = [])}
+            >
+              Clear all
+            </button>
+          </div>
+          <div class="stack" style="gap: 6px;">
+            {#each pendingComments as pc, idx (idx)}
+              <div class="spec-comment-item draft">
+                <div class="between" style="gap: 6px;">
+                  <div class="row" style="gap: 5px;">
+                    {#if pc.line_start != null}
+                      <button
+                        type="button"
+                        class="line-jump-btn mono"
+                        onclick={() => jumpToLine(pc.line_start!)}
+                      >
+                        L{pc.line_start}
+                      </button>
+                    {/if}
+                    {#if pc.heading}
+                      <span class="meta" style="font-size: 11.5px;">{pc.heading}</span>
+                    {/if}
+                  </div>
+                  <button
+                    type="button"
+                    class="ghost small"
+                    aria-label="Remove draft comment"
+                    onclick={() => removePendingComment(idx)}
+                  >
+                    ×
+                  </button>
+                </div>
+                {#if pc.quote}
+                  <div class="spec-quote-preview meta">{pc.quote}</div>
+                {/if}
+                <div class="comment-body" style="font-size: 12.5px;">{pc.body}</div>
+              </div>
+            {/each}
+          </div>
+        </div>
+      {/if}
+
+      <!-- Existing Spec Comments -->
+      <div class="spec-comments-card panel stack">
+        <div class="between" style="gap: 6px;">
+          <h2 style="margin: 0;">
+            Comments ({openCommentCount} open / {comments.length})
+          </h2>
+          <div class="filter-pills" role="group" aria-label="Filter spec comments" style="margin-bottom: 0;">
+            <button
+              type="button"
+              class="filter-pill"
+              class:active={commentFilter === "open"}
+              onclick={() => (commentFilter = "open")}
+            >
+              Open
+            </button>
+            <button
+              type="button"
+              class="filter-pill"
+              class:active={commentFilter === "resolved"}
+              onclick={() => (commentFilter = "resolved")}
+            >
+              Resolved
+            </button>
+            <button
+              type="button"
+              class="filter-pill"
+              class:active={commentFilter === "all"}
+              onclick={() => (commentFilter = "all")}
+            >
+              All
+            </button>
+          </div>
+        </div>
+
+        {#if loadingReviews && comments.length === 0}
+          <p class="meta" style="margin: 0;">Loading comments…</p>
+        {:else if filteredComments.length === 0}
+          <p class="meta" style="margin: 0;">
+            No {commentFilter === "all" ? "" : `${commentFilter} `}comments on this spec.
+          </p>
+        {:else}
+          <div class="comments-scroll stack" style="gap: 8px;">
+            {#each filteredComments as comment (comment.id)}
               <div
-                class="diff-line"
-                class:diff-add={line.startsWith("+") && !line.startsWith("+++")}
-                class:diff-del={line.startsWith("-") && !line.startsWith("---")}
-                class:diff-hunk={line.startsWith("@@")}
+                class="spec-comment-item"
+                class:resolved-comment={comment.status === "resolved"}
               >
-                {line || " "}
+                <div class="between" style="gap: 6px;">
+                  <div class="row" style="gap: 5px;">
+                    <strong style="font-size: 12.5px;">{comment.author}</strong>
+                    <span class="pill mono">v{comment.spec_version}</span>
+                    {#if comment.line_start != null}
+                      <button
+                        type="button"
+                        class="line-jump-btn mono"
+                        title="Jump to line {comment.line_start} in spec"
+                        onclick={() => jumpToLine(comment.line_start!)}
+                      >
+                        L{comment.line_start}
+                      </button>
+                    {/if}
+                  </div>
+                  <button
+                    type="button"
+                    class="small"
+                    disabled={resolvingCommentId === comment.id}
+                    onclick={() => void toggleCommentStatus(comment)}
+                  >
+                    {comment.status === "open" ? "Resolve" : "Reopen"}
+                  </button>
+                </div>
+                <div class="row meta" style="gap: 6px; font-size: 11px; margin-top: 2px;">
+                  {#if comment.heading}
+                    <span>§ {comment.heading}</span>
+                    <span>·</span>
+                  {/if}
+                  <span>{formatTime(comment.created_at)}</span>
+                </div>
+                {#if comment.quote}
+                  <div class="spec-quote-preview meta">{comment.quote}</div>
+                {/if}
+                <div class="comment-body" style="font-size: 12.5px;">{comment.body}</div>
+                {#if comment.resolution_note}
+                  <div class="meta" style="margin-top: 4px; font-size: 11.5px;">
+                    Resolution: {comment.resolution_note}
+                  </div>
+                {/if}
               </div>
             {/each}
           </div>
         {/if}
       </div>
-    {/if}
-  </div>
-
-  <!-- Pending Draft Comments Tray -->
-  {#if pendingComments.length > 0}
-    <div class="spec-tray section-divider">
-      <div class="between" style="margin-bottom: 6px;">
-        <h2 style="margin: 0;">Pending draft comments ({pendingComments.length})</h2>
-        <button
-          type="button"
-          class="ghost small"
-          onclick={() => (pendingComments = [])}
-        >
-          Clear tray
-        </button>
-      </div>
-      <div class="stack" style="gap: 6px;">
-        {#each pendingComments as pc, idx (idx)}
-          <div class="comment spec-draft-comment">
-            <div class="between" style="gap: 8px;">
-              <span class="meta mono" style="font-size: 11px;">
-                {#if pc.line_start}L{pc.line_start}{/if}{#if pc.heading} · {pc.heading}{/if}
-              </span>
-              <button
-                type="button"
-                class="ghost small"
-                aria-label="Remove draft comment"
-                onclick={() => removePendingComment(idx)}
-              >
-                ×
-              </button>
-            </div>
-            {#if pc.quote}
-              <div class="spec-quote-preview meta">{pc.quote}</div>
-            {/if}
-            <div class="comment-body">{pc.body}</div>
-          </div>
-        {/each}
-      </div>
-    </div>
-  {/if}
-
-  <!-- Existing Spec Comments -->
-  <div class="section-divider">
-    <div class="between" style="margin-bottom: 8px;">
-      <h2 style="margin: 0;">
-        Spec comments ({openCommentCount} open / {comments.length} total)
-      </h2>
-      <div class="filter-pills" role="group" aria-label="Filter spec comments">
-        <button
-          type="button"
-          class="filter-pill"
-          class:active={commentFilter === "open"}
-          onclick={() => (commentFilter = "open")}
-        >
-          Open
-        </button>
-        <button
-          type="button"
-          class="filter-pill"
-          class:active={commentFilter === "resolved"}
-          onclick={() => (commentFilter = "resolved")}
-        >
-          Resolved
-        </button>
-        <button
-          type="button"
-          class="filter-pill"
-          class:active={commentFilter === "all"}
-          onclick={() => (commentFilter = "all")}
-        >
-          All
-        </button>
-      </div>
-    </div>
-
-    {#if loadingReviews && comments.length === 0}
-      <p class="meta">Loading comments…</p>
-    {:else if filteredComments.length === 0}
-      <p class="meta" style="margin: 0;">No {commentFilter === "all" ? "" : commentFilter + " "}spec comments.</p>
-    {:else}
-      <div class="stack" style="gap: 6px;">
-        {#each filteredComments as comment (comment.id)}
-          <div class="comment" class:resolved-comment={comment.status === "resolved"}>
-            <div class="between" style="gap: 8px;">
-              <div class="row" style="gap: 6px; flex-wrap: wrap;">
-                <strong style="font-size: 12.5px;">{comment.author}</strong>
-                <span class="pill mono">v{comment.spec_version}</span>
-                {#if comment.line_start != null}
-                  <span class="meta mono">L{comment.line_start}</span>
-                {/if}
-                {#if comment.heading}
-                  <span class="meta">{comment.heading}</span>
-                {/if}
-                <span class="meta">{formatTime(comment.created_at)}</span>
-              </div>
-              <button
-                type="button"
-                class="small"
-                disabled={resolvingCommentId === comment.id}
-                onclick={() => void toggleCommentStatus(comment)}
-              >
-                {comment.status === "open" ? "Resolve" : "Reopen"}
-              </button>
-            </div>
-            {#if comment.quote}
-              <div class="spec-quote-preview meta">{comment.quote}</div>
-            {/if}
-            <div class="comment-body">{comment.body}</div>
-            {#if comment.resolution_note}
-              <div class="meta" style="margin-top: 4px; font-size: 12px;">
-                Resolution: {comment.resolution_note}
-              </div>
-            {/if}
-          </div>
-        {/each}
-      </div>
-    {/if}
-  </div>
-
-  <!-- Atomic Submit Review Bar -->
-  <div class="spec-submit-bar section-divider stack" style="gap: 8px;">
-    <textarea
-      placeholder="Review summary note (optional)…"
-      bind:value={reviewNote}
-      style="min-height: 54px;"
-    ></textarea>
-    <div class="between" style="gap: 8px; flex-wrap: wrap;">
-      <span class="meta" style="font-size: 12px;">
-        {#if isDirty}Spec modified · {/if}
-        {#if pendingComments.length > 0}{pendingComments.length} draft comment{pendingComments.length === 1 ? "" : "s"} queued · {/if}
-        base v{baseSpecVersion}
-      </span>
-      <div class="row" style="gap: 6px;">
-        <button
-          type="button"
-          class="small"
-          disabled={submitting}
-          onclick={() => void submitReview("draft")}
-        >
-          Save draft
-        </button>
-        <button
-          type="button"
-          class="warn small"
-          disabled={submitting}
-          onclick={() => void submitReview("changes_requested")}
-        >
-          Request changes
-        </button>
-        <button
-          type="button"
-          class="ok small"
-          disabled={submitting}
-          onclick={() => void submitReview("approved")}
-        >
-          Approve
-        </button>
-      </div>
-    </div>
+    </aside>
   </div>
 </div>
 
 <style>
-  .spec-panel {
-    margin-top: 12px;
+  .spec-shell {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
   }
-  .spec-toolbar {
+  .spec-header-card {
+    padding: 0;
+    overflow: hidden;
+  }
+  .spec-mode-bar {
+    padding: 10px 14px;
     gap: 10px;
-    flex-wrap: wrap;
-    padding-bottom: 10px;
-    border-bottom: 1px solid var(--border);
   }
+  .spec-mode-tabs {
+    padding: 3px;
+  }
+  .spec-mode-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5.5px 13px;
+    font-size: 12.5px;
+  }
+  .dirty-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--warn-text);
+    display: inline-block;
+    flex: none;
+  }
+  .mode-badge {
+    padding: 0.5px 5.5px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 600;
+    background: var(--tab-badge-bg);
+    color: var(--text-secondary);
+  }
+  .review-agent-field {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: var(--surface-muted);
+    border: 1px solid var(--border-strong);
+    border-radius: 7px;
+    padding: 2px 3px 2px 9px;
+  }
+  .review-agent-label {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+  .review-agent-input {
+    width: 136px;
+    padding: 3.5px 7px;
+    font-size: 12px;
+    border-radius: 5px;
+    border-color: var(--border);
+    background: var(--surface);
+  }
+
+  .spec-review-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+    padding: 8px 14px;
+    border-top: 1px solid var(--border);
+    background: var(--subnav-bg);
+    border-left: 3.5px solid var(--purple-border);
+  }
+  .spec-review-banner.status-approved {
+    border-left-color: var(--ok-text);
+  }
+  .spec-review-banner.status-changes_requested {
+    border-left-color: var(--warn-text);
+  }
+  .spec-review-banner.status-draft {
+    border-left-color: var(--purple-text);
+  }
+  .banner-stat {
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+  .banner-stat strong {
+    color: var(--text);
+    font-weight: 600;
+  }
+  .banner-dot {
+    color: var(--text-muted);
+    font-size: 12px;
+  }
+
   .spec-remote-banner {
-    margin-top: 10px;
     padding: 8px 12px;
     border-radius: 8px;
     background: var(--warn-bg);
@@ -927,20 +1277,106 @@
     font-size: 12.5px;
     gap: 10px;
   }
-  .spec-body-area {
-    margin-top: 12px;
+
+  .spec-workspace {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 348px;
+    gap: 14px;
+    align-items: start;
   }
+  .spec-doc-card {
+    min-width: 0;
+  }
+  .spec-doc-head {
+    padding-bottom: 10px;
+    margin-bottom: 10px;
+    border-bottom: 1px solid var(--border);
+    gap: 8px;
+  }
+  .spec-review-rail {
+    position: sticky;
+    top: 62px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    min-width: 0;
+  }
+  .rail-card-title {
+    font-size: 13.5px;
+    font-weight: 650;
+  }
+  .spec-submit-card {
+    border-color: var(--border-strong);
+    border-top: 3px solid var(--brand);
+    gap: 9px;
+  }
+  .staged-summary {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+  .submit-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .submit-btn {
+    flex: 1 1 auto;
+  }
+
+  .spec-tray-card {
+    border-color: var(--warn-border);
+    gap: 8px;
+  }
+  .spec-comments-card {
+    gap: 10px;
+  }
+  .comments-scroll {
+    max-height: 440px;
+    overflow-y: auto;
+    padding-right: 2px;
+  }
+  .spec-comment-item {
+    padding: 9px 10px;
+    border-radius: 7px;
+    background: var(--surface-muted);
+    border: 1px solid var(--border);
+  }
+  .spec-comment-item.draft {
+    border-left: 3px solid var(--warn-border);
+  }
+  .line-jump-btn {
+    padding: 1px 6px;
+    font-size: 11px;
+    border-radius: 5px;
+    background: var(--info-bg);
+    color: var(--info-text);
+    border: 1px solid var(--info-border);
+    box-shadow: none;
+  }
+  .line-jump-btn:hover:not(:disabled) {
+    background: var(--info-bg);
+    border-color: var(--info-text);
+  }
+
   .spec-empty {
-    padding: 20px;
+    padding: 28px 20px;
     text-align: center;
     border: 1px dashed var(--border-strong);
     border-radius: 8px;
+    background: var(--surface-muted);
+  }
+  .spec-empty-title {
+    margin: 0 0 5px;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text);
   }
   .spec-editor {
-    min-height: 360px;
+    min-height: 420px;
     font-family: var(--font-mono);
     font-size: 12.5px;
-    line-height: 1.5;
+    line-height: 1.55;
   }
   .spec-diff {
     border: 1px solid var(--border-strong);
@@ -949,10 +1385,10 @@
     overflow-x: auto;
     padding: 8px 0;
     font-size: 12px;
-    line-height: 1.45;
+    line-height: 1.48;
   }
   .diff-line {
-    padding: 1px 12px;
+    padding: 1.5px 12px;
     white-space: pre-wrap;
     word-break: break-word;
   }
@@ -969,22 +1405,28 @@
     color: var(--info-text);
     font-weight: 600;
   }
+
   .md-doc {
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 3px;
   }
   .md-block {
     border-radius: 7px;
     border: 1px solid transparent;
-    transition: border-color 120ms ease, background-color 120ms ease;
+    transition: border-color 140ms var(--ease-out), background-color 140ms var(--ease-out), box-shadow 140ms var(--ease-out);
   }
   .md-block.has-comments {
-    border-left: 3px solid var(--info-border);
+    border-left: 3px solid var(--warn-border);
+    background: var(--surface-muted);
   }
   .md-block.commenting {
     border-color: var(--running-border);
     background: var(--surface-muted);
+  }
+  .md-block.highlighted {
+    border-color: var(--running-border);
+    box-shadow: 0 0 0 3px var(--running-glow);
   }
   .md-block-hit {
     width: 100%;
@@ -996,40 +1438,51 @@
     display: flex;
     align-items: flex-start;
     justify-content: space-between;
-    gap: 8px;
+    gap: 10px;
     cursor: pointer;
     font-weight: 400;
+    border-radius: 6px;
   }
-  .md-block-hit:hover {
+  .md-block-hit:hover:not(:disabled) {
     background: var(--surface-muted);
+  }
+  .md-block-hit:active:not(:disabled) {
+    transform: none;
   }
   .md-block-inner {
     flex: 1;
     min-width: 0;
   }
   .md-comment-hint {
-    opacity: 0.4;
+    opacity: 0.36;
     font-size: 11px;
+    color: var(--text-muted);
     white-space: nowrap;
     flex: none;
     padding-top: 2px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    transition: opacity 120ms var(--ease-out), color 120ms var(--ease-out);
   }
   .md-block-hit:hover .md-comment-hint,
-  .md-block.has-comments .md-comment-hint {
+  .md-block.has-comments .md-comment-hint,
+  .md-block.commenting .md-comment-hint {
     opacity: 1;
+    color: var(--text-secondary);
   }
   .md-comment-popover {
     padding: 8px 10px 10px;
     border-top: 1px solid var(--border);
     gap: 6px;
   }
-  .md-h1 { font-size: 19px; font-weight: 700; margin: 4px 0; }
-  .md-h2 { font-size: 16.5px; font-weight: 700; margin: 4px 0; }
-  .md-h3 { font-size: 14.5px; font-weight: 600; margin: 3px 0; }
+  .md-h1 { font-size: 19px; font-weight: 700; margin: 4px 0; text-wrap: balance; }
+  .md-h2 { font-size: 16.5px; font-weight: 700; margin: 4px 0; text-transform: none; letter-spacing: -0.01em; color: var(--text); text-wrap: balance; }
+  .md-h3 { font-size: 14.5px; font-weight: 600; margin: 3px 0; text-wrap: balance; }
   .md-h4, .md-h5, .md-h6 { font-size: 13.5px; font-weight: 600; margin: 2px 0; }
-  .md-p { margin: 0; line-height: 1.5; }
+  .md-p { margin: 0; line-height: 1.55; text-wrap: pretty; }
   .md-list { margin: 2px 0; padding-left: 20px; }
-  .md-li { margin: 2px 0; line-height: 1.45; }
+  .md-li { margin: 2px 0; line-height: 1.48; }
   .md-task-item {
     list-style: none;
     margin-left: -18px;
@@ -1041,7 +1494,7 @@
     font-family: var(--font-mono);
     font-size: 0.9em;
     background: var(--surface-muted);
-    padding: 1px 4px;
+    padding: 1px 4.5px;
     border-radius: 4px;
     border: 1px solid var(--border);
   }
@@ -1054,7 +1507,7 @@
     overflow-x: auto;
     font-family: var(--font-mono);
     font-size: 12px;
-    line-height: 1.45;
+    line-height: 1.48;
     position: relative;
   }
   .md-code-lang {
@@ -1080,21 +1533,27 @@
     color: var(--info-text);
     text-decoration: underline;
   }
-  .spec-draft-comment {
-    border-left: 3px solid var(--warn-border);
-  }
   .spec-quote-preview {
     font-size: 11.5px;
     padding: 3px 7px;
-    margin: 4px 0;
+    margin: 5px 0 4px;
     border-left: 2px solid var(--border-strong);
-    background: var(--surface-muted);
+    background: var(--surface);
     border-radius: 0 4px 4px 0;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
   .resolved-comment {
-    opacity: 0.7;
+    opacity: 0.68;
+  }
+
+  @media (max-width: 1120px) {
+    .spec-workspace {
+      grid-template-columns: 1fr;
+    }
+    .spec-review-rail {
+      position: static;
+    }
   }
 </style>

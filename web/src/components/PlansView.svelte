@@ -1,5 +1,6 @@
 <script lang="ts">
   import { orderIssues } from "../lib/orderIssues";
+  import LedgerPanel from "./LedgerPanel.svelte";
   import SpecPanel from "./SpecPanel.svelte";
   import type {
     ApprovalStatus,
@@ -11,6 +12,7 @@
     PlanReviewResponse,
     PlanStatus,
     ProjectDetail,
+    ProjectEvent,
     ProjectSummary,
     Run,
     WorkflowDetail,
@@ -89,7 +91,7 @@
   function approvalLabel(status: ApprovalStatus): string {
     switch (status) {
       case "draft":
-        return "Draft";
+        return "Needs review";
       case "approved":
         return "Approved";
       case "changes_requested":
@@ -130,8 +132,25 @@
   let projectDetail = $state<ProjectDetail | null>(null);
   let projectStatus = $state<PlanStatus | null>(null);
   let loadingProject = $state(false);
-  let projectTab = $state<"issues" | "spec">("issues");
+  let projectTab = $state<"issues" | "spec" | "ledger">("issues");
+  let specMode = $state<"read" | "edit" | "diff">("read");
   let openSpecCommentCount = $state(0);
+  let loadedSpecVersion = $state<number | null>(null);
+  let loadedRevisionCount = $state(0);
+  let ledgerEntryCount = $state(0);
+
+  function openPlanSpec(targetMode: "read" | "edit" | "diff" = "read") {
+    specMode = targetMode;
+    projectTab = "spec";
+  }
+
+  function compactNotePreview(raw: string): string {
+    return raw
+      .split(/\r?\n/)
+      .map((line) => line.replace(/^\s*#{1,6}\s+/, "").trim())
+      .filter(Boolean)
+      .join(" · ");
+  }
 
   let error = $state("");
   let notice = $state("");
@@ -272,17 +291,21 @@
     loadingProject = true;
     try {
       const encoded = encodeURIComponent(projectId);
-      const [detail, status, wfRuns, reviewSummary] = await Promise.all([
-        api<ProjectDetail>(
-          "GET",
-          `/projects/${encoded}?include_archived=${includeArchived ? "true" : "false"}`,
-        ),
-        api<PlanStatus>("GET", `/projects/${encoded}/status`),
-        api<WorkflowRun[]>("GET", "/workflow-runs"),
-        api<PlanReviewResponse>("GET", `/projects/${encoded}/reviews`).catch(
-          () => null,
-        ),
-      ]);
+      const [detail, status, wfRuns, reviewSummary, projectEvents] =
+        await Promise.all([
+          api<ProjectDetail>(
+            "GET",
+            `/projects/${encoded}?include_archived=${includeArchived ? "true" : "false"}`,
+          ),
+          api<PlanStatus>("GET", `/projects/${encoded}/status`),
+          api<WorkflowRun[]>("GET", "/workflow-runs"),
+          api<PlanReviewResponse>("GET", `/projects/${encoded}/reviews`).catch(
+            () => null,
+          ),
+          api<ProjectEvent[]>("GET", `/projects/${encoded}/events`).catch(
+            () => null,
+          ),
+        ]);
       if (seq !== projectLoadSeq) return;
       projectDetail = detail;
       projectStatus = status;
@@ -291,7 +314,31 @@
         openSpecCommentCount = reviewSummary.comments.filter(
           (c) => c.status === "open",
         ).length;
+        loadedSpecVersion = reviewSummary.spec_version;
+        loadedRevisionCount = reviewSummary.revisions?.length ?? 0;
       }
+      const proj = detail.project;
+      const revCount =
+        reviewSummary && (reviewSummary.revisions?.length ?? 0) > 0
+          ? reviewSummary.revisions.length
+          : reviewSummary?.spec || proj.spec
+            ? 1
+            : 0;
+      const commentCount = reviewSummary?.comments?.length ?? 0;
+      const recordedReviews = Array.isArray(projectEvents)
+        ? projectEvents.filter(
+            (ev) =>
+              ev.kind === "plan_reviewed" || ev.kind === "approval_changed",
+          ).length
+        : 0;
+      const fallbackReview =
+        recordedReviews === 0 &&
+        (proj.approval_status !== "draft" ||
+          Boolean(proj.approval_note && proj.approval_note.trim()))
+          ? 1
+          : 0;
+      ledgerEntryCount =
+        recordedReviews + fallbackReview + revCount + commentCount;
     } catch (err) {
       if (seq !== projectLoadSeq) return;
       error = err instanceof Error ? err.message : String(err);
@@ -305,6 +352,7 @@
     const pid = selectedProjectId;
     const arch = showArchived;
     if (pid !== lastLoadedProjectId) {
+      const wasInitial = lastLoadedProjectId === null;
       lastLoadedProjectId = pid;
       showChangesBox = false;
       changesNote = "";
@@ -312,8 +360,14 @@
       editRepo = "";
       editDefaultBranch = "";
       newIssueMilestone = "";
-      projectTab = "issues";
+      specMode = "read";
       openSpecCommentCount = 0;
+      loadedSpecVersion = null;
+      loadedRevisionCount = 0;
+      ledgerEntryCount = 0;
+      if (wasInitial || selectedIssueId || !pid) {
+        projectTab = "issues";
+      }
       error = "";
     }
     if (!pid) {
@@ -323,6 +377,17 @@
       return;
     }
     void loadProject(pid, arch);
+  });
+
+  let lastTrackedIssueId: string | null = selectedIssueId;
+  $effect(() => {
+    const id = selectedIssueId;
+    if (id !== lastTrackedIssueId) {
+      lastTrackedIssueId = id;
+      if (id && (projectTab === "spec" || projectTab === "ledger")) {
+        projectTab = "issues";
+      }
+    }
   });
 
   async function loadIssueDetail(issueId: string) {
@@ -741,6 +806,29 @@
   function openProjectMenu(event: MouseEvent, project: ProjectSummary) {
     openContextMenu(event, project.name, [
       {
+        label: "Review Spec",
+        hint: `v${project.spec_version ?? 1}`,
+        action: () => {
+          selectProject(project.id);
+          openPlanSpec("read");
+        },
+      },
+      {
+        label: "View Spec Diff",
+        action: () => {
+          selectProject(project.id);
+          openPlanSpec("diff");
+        },
+      },
+      {
+        label: "View Review Ledger",
+        action: () => {
+          selectProject(project.id);
+          projectTab = "ledger";
+        },
+      },
+      { sep: true },
+      {
         label: "Approve plan",
         disabled: project.approval_status === "approved",
         action: () => setProjectApproval(project.id, "approved"),
@@ -890,7 +978,11 @@
   </button>
 {/snippet}
 
-<div class="plans-layout">
+<div
+  class="plans-layout"
+  class:spec-focus={Boolean(selectedProjectId) &&
+    (projectTab === "spec" || projectTab === "ledger")}
+>
   <!-- Left Rail -->
   <aside class="plans-rail">
     <div class="between" style="margin-bottom: 10px;">
@@ -933,6 +1025,7 @@
           <span class="pill {project.approval_status}">
             {approvalLabel(project.approval_status)}
           </span>
+          <span class="meta mono">v{project.spec_version ?? 1}</span>
           {#if project.archived_at}
             <span class="pill archived">archived</span>
           {/if}
@@ -1012,8 +1105,8 @@
     </div>
   </aside>
 
-  <!-- Main Column -->
-  <main class="plans-main-col">
+  <!-- Full-width header slot: stays anchored across Issues ↔ Spec switches -->
+  <div class="plans-header-slot">
     {#if error}
       <div class="error" role="alert">{error}</div>
     {/if}
@@ -1024,14 +1117,22 @@
     {#if selectedProjectId && (projectDetail || selectedProjectSummary)}
       {@const proj = projectDetail?.project ?? selectedProjectSummary!}
       {@const counts = projectStatus?.counts ?? selectedProjectSummary?.counts}
-      <div class="panel">
-        <div class="between" style="align-items: flex-start;">
-          <div style="min-width: 0; flex: 1;">
-            <div class="row" style="gap: 8px; margin-bottom: 4px;">
-              <h3 style="font-size: 16px;">{proj.name}</h3>
-              <span class="pill {proj.approval_status}">
-                {approvalLabel(proj.approval_status)}
-              </span>
+      {@const specVer = loadedSpecVersion ?? proj.spec_version ?? 1}
+      {@const totalIssues =
+        counts?.total ??
+        projectDetail?.issues.filter((i) => !i.archived_at).length ??
+        0}
+      {@const openIssues = counts
+        ? Math.max(0, counts.total - counts.done - counts.canceled)
+        : (projectDetail?.issues.filter(
+            (i) =>
+              !i.archived_at && i.state !== "done" && i.state !== "canceled",
+          ).length ?? 0)}
+      <div class="plan-header-shell">
+        <div class="plan-header-body">
+          <div class="plan-title-row">
+            <div class="plan-title-group">
+              <h3 class="plan-title">{proj.name}</h3>
               {#if proj.repo}
                 {@const href = repoHref(proj.repo)}
                 {@const label = `${proj.repo}@${proj.default_branch || "main"}`}
@@ -1049,172 +1150,355 @@
                   <span class="pill repo-badge mono">{label}</span>
                 {/if}
               {/if}
+              <button
+                type="button"
+                class="ghost small"
+                aria-expanded={showEditRepo}
+                onclick={() => openEditRepo(proj.repo, proj.default_branch)}
+              >
+                {proj.repo ? "Edit repo" : "+ Repo"}
+              </button>
               {#if proj.archived_at}
                 <span class="pill archived">archived</span>
               {/if}
             </div>
-            {#if proj.summary}
-              <div class="meta">{proj.summary}</div>
-            {/if}
-            {#if proj.approval_note}
-              <div class="meta" style="margin-top: 6px;">
-                <strong>Note:</strong> {proj.approval_note}
-              </div>
-            {/if}
+
+            <div class="plan-util-actions">
+              {#if doneCountInScope > 0}
+                <button
+                  type="button"
+                  class="ghost small"
+                  onclick={() => archiveDoneIssues(proj.id)}
+                >
+                  Archive done ({doneCountInScope})
+                </button>
+              {/if}
+              <button
+                type="button"
+                class="ghost small"
+                onclick={() => toggleProjectArchived(proj)}
+              >
+                {proj.archived_at ? "Unarchive" : "Archive"}
+              </button>
+            </div>
           </div>
 
-          <div class="row" style="gap: 6px;">
-            <button
-              type="button"
-              class="ok small"
-              disabled={submittingApproval || proj.approval_status === "approved"}
-              onclick={() => setProjectApproval(proj.id, "approved")}
+          {#if proj.summary || counts}
+            <div class="plan-meta-row">
+              {#if proj.summary}
+                <p class="plan-summary">{proj.summary}</p>
+              {/if}
+              {#if counts}
+                <div class="stat-strip compact" aria-label="Plan progress">
+                  <span class="stat-chip">ready <strong>{counts.ready}</strong></span>
+                  <span class="stat-chip">in progress <strong>{counts.in_progress}</strong></span>
+                  <span class="stat-chip">blocked <strong>{counts.blocked}</strong></span>
+                  <span class="stat-chip">done <strong>{counts.done}</strong></span>
+                  <span class="stat-chip">
+                    criteria <strong>{counts.criteria_done}/{counts.criteria_total}</strong>
+                  </span>
+                </div>
+              {/if}
+            </div>
+          {/if}
+
+          {#if proj.approval_note}
+            <div
+              class={[
+                "plan-note-strip",
+                "plan-note-compact",
+                proj.approval_status === "changes_requested" && "changes",
+                proj.approval_status === "approved" && "approved",
+              ]}
             >
-              Approve
-            </button>
-            <button
-              type="button"
-              class="warn small"
-              disabled={submittingApproval}
-              onclick={() => (showChangesBox = !showChangesBox)}
+              <span class="plan-note-label">
+                {proj.approval_status === "changes_requested"
+                  ? "Changes requested:"
+                  : proj.approval_status === "approved"
+                    ? "Approval note:"
+                    : "Review note:"}
+              </span>
+              <span class="plan-note-preview" title={proj.approval_note}>
+                {compactNotePreview(proj.approval_note)}
+              </span>
+              <button
+                type="button"
+                class="plan-note-link"
+                onclick={() => (projectTab = "ledger")}
+              >
+                View ledger →
+              </button>
+            </div>
+          {/if}
+
+          {#if showEditRepo}
+            <form
+              class="plan-drawer stack"
+              onsubmit={(e) => void saveProjectRepo(e, proj.id)}
             >
-              Request changes
-            </button>
-            <button
-              type="button"
-              class="small"
-              onclick={() => openEditRepo(proj.repo, proj.default_branch)}
+              <div class="grid-2">
+                <label class="field">
+                  Repository
+                  <input
+                    type="text"
+                    placeholder="phin-tech/infinite-monkeys or https://github.com/..."
+                    bind:value={editRepo}
+                  />
+                </label>
+                <label class="field">
+                  Default branch
+                  <input
+                    type="text"
+                    placeholder="main"
+                    bind:value={editDefaultBranch}
+                  />
+                </label>
+              </div>
+              <div class="row">
+                <button type="submit" class="primary small" disabled={savingRepo}>
+                  {savingRepo ? "Saving…" : "Save Repo"}
+                </button>
+                <button
+                  type="button"
+                  class="ghost small"
+                  onclick={() => (showEditRepo = false)}
+                >
+                  Cancel
+                </button>
+              </div>
+            </form>
+          {/if}
+
+          {#if showChangesBox}
+            <form
+              class="plan-drawer stack"
+              onsubmit={(e) => {
+                e.preventDefault();
+                void setProjectApproval(proj.id, "changes_requested", changesNote);
+              }}
             >
-              {proj.repo ? "Edit Repo" : "Add Repo"}
-            </button>
-            <button
-              type="button"
-              class="small"
-              onclick={() => toggleProjectArchived(proj)}
-            >
-              {proj.archived_at ? "Unarchive" : "Archive"}
-            </button>
-            <button
-              type="button"
-              class="small"
-              disabled={doneCountInScope === 0}
-              onclick={() => archiveDoneIssues(proj.id)}
-            >
-              Archive done ({doneCountInScope})
-            </button>
-          </div>
+              <label class="field">
+                Changes requested note
+                <textarea
+                  placeholder="Describe what needs to change before approval…"
+                  bind:value={changesNote}
+                ></textarea>
+              </label>
+              <div class="row">
+                <button type="submit" class="warn small" disabled={submittingApproval}>
+                  {submittingApproval ? "Sending…" : "Send request"}
+                </button>
+                <button
+                  type="button"
+                  class="ghost small"
+                  onclick={() => (showChangesBox = false)}
+                >
+                  Cancel
+                </button>
+              </div>
+            </form>
+          {/if}
         </div>
 
-        {#if showEditRepo}
-          <form
-            class="stack section-divider"
-            onsubmit={(e) => void saveProjectRepo(e, proj.id)}
-          >
-            <div class="grid-2">
-              <label class="field">
-                Repository
-                <input
-                  type="text"
-                  placeholder="phin-tech/infinite-monkeys or https://github.com/..."
-                  bind:value={editRepo}
-                />
-              </label>
-              <label class="field">
-                Default branch
-                <input
-                  type="text"
-                  placeholder="main"
-                  bind:value={editDefaultBranch}
-                />
-              </label>
-            </div>
-            <div class="row">
-              <button type="submit" class="primary small" disabled={savingRepo}>
-                {savingRepo ? "Saving…" : "Save Repo"}
-              </button>
-              <button type="button" class="ghost small" onclick={() => (showEditRepo = false)}>
-                Cancel
-              </button>
-            </div>
-          </form>
-        {/if}
-
-        {#if showChangesBox}
-          <form
-            class="stack section-divider"
-            onsubmit={(e) => {
-              e.preventDefault();
-              void setProjectApproval(proj.id, "changes_requested", changesNote);
-            }}
-          >
-            <label class="field">
-              Changes requested note
-              <textarea
-                placeholder="Describe what needs to change before approval…"
-                bind:value={changesNote}
-              ></textarea>
-            </label>
-            <div class="row">
-              <button type="submit" class="warn small" disabled={submittingApproval}>
-                {submittingApproval ? "Sending…" : "Send request"}
-              </button>
-              <button type="button" class="ghost small" onclick={() => (showChangesBox = false)}>
-                Cancel
-              </button>
-            </div>
-          </form>
-        {/if}
-
-        {#if counts}
-          <div class="stat-strip">
-            <span class="stat-chip">ready <strong>{counts.ready}</strong></span>
-            <span class="stat-chip">in progress <strong>{counts.in_progress}</strong></span>
-            <span class="stat-chip">blocked <strong>{counts.blocked}</strong></span>
-            <span class="stat-chip">done <strong>{counts.done}</strong></span>
-            <span class="stat-chip">
-              criteria <strong>{counts.criteria_done}/{counts.criteria_total}</strong>
-            </span>
-          </div>
-        {/if}
-
-        <div class="tabs" role="tablist" aria-label="Plan section" style="margin-top: 12px;">
-          <button
-            type="button"
-            class="tab"
-            role="tab"
-            aria-selected={projectTab === "issues"}
-            class:active={projectTab === "issues"}
-            onclick={() => (projectTab = "issues")}
-          >
-            Issues
-          </button>
-          <button
-            type="button"
-            class="tab"
-            role="tab"
-            aria-selected={projectTab === "spec"}
-            class:active={projectTab === "spec"}
-            onclick={() => (projectTab = "spec")}
-          >
-            Spec
-            {#if openSpecCommentCount > 0}
-              <span class="pill warn num" style="margin-left: 4px; padding: 0 6px; font-size: 11px;">
-                {openSpecCommentCount}
+        <!-- Unmistakable Plan-level Navigation Bar -->
+        <div class="plan-subnav">
+          <div class="plan-tabs" role="tablist" aria-label="Plan section">
+            <button
+              type="button"
+              class="plan-tab"
+              role="tab"
+              aria-selected={projectTab === "issues"}
+              class:active={projectTab === "issues"}
+              onclick={() => (projectTab = "issues")}
+            >
+              <svg class="plan-tab-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <line x1="9" y1="6" x2="20" y2="6" />
+                <line x1="9" y1="12" x2="20" y2="12" />
+                <line x1="9" y1="18" x2="20" y2="18" />
+                <polyline points="4 6 5 7 7 5" />
+                <polyline points="4 12 5 13 7 11" />
+                <circle cx="5.5" cy="18" r="1" fill="currentColor" stroke="none" />
+              </svg>
+              <span>Issues</span>
+              <span
+                class="tab-badge mono"
+                title="{openIssues} open of {totalIssues} total issues"
+              >
+                {openIssues}/{totalIssues}
               </span>
+            </button>
+
+            <button
+              type="button"
+              class="plan-tab"
+              role="tab"
+              aria-selected={projectTab === "spec"}
+              class:active={projectTab === "spec"}
+              onclick={() => (projectTab = "spec")}
+            >
+              <svg class="plan-tab-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                <polyline points="14 2 14 8 20 8" />
+                <line x1="8" y1="13" x2="16" y2="13" />
+                <line x1="8" y1="17" x2="13" y2="17" />
+              </svg>
+              <span>Spec</span>
+              <span class="tab-badge mono" title="Specification version {specVer}">
+                v{specVer}
+              </span>
+              {#if openSpecCommentCount > 0}
+                <span
+                  class="pill warn num"
+                  style="padding: 1px 6.5px; font-size: 11px;"
+                  title="{openSpecCommentCount} open review comment{openSpecCommentCount === 1 ? '' : 's'}"
+                >
+                  {openSpecCommentCount} open
+                </span>
+              {/if}
+            </button>
+
+            <button
+              type="button"
+              class={["plan-tab", projectTab === "ledger" && "active"]}
+              role="tab"
+              aria-selected={projectTab === "ledger"}
+              onclick={() => (projectTab = "ledger")}
+            >
+              <svg class="plan-tab-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="9" />
+                <polyline points="12 7 12 12 15.5 14" />
+              </svg>
+              <span>Ledger</span>
+              {#if ledgerEntryCount > 0}
+                <span
+                  class="tab-badge mono"
+                  title="{ledgerEntryCount} review & activity ledger entr{ledgerEntryCount === 1 ? 'y' : 'ies'}"
+                >
+                  {ledgerEntryCount}
+                </span>
+              {/if}
+            </button>
+          </div>
+
+          <div class="plan-subnav-actions">
+            <span class="pill {proj.approval_status}">
+              {approvalLabel(proj.approval_status)}
+            </span>
+            <span class="subnav-sep" aria-hidden="true"></span>
+            {#if projectTab !== "spec"}
+              {#if proj.approval_status !== "approved"}
+                <button
+                  type="button"
+                  class="primary small"
+                  onclick={() => openPlanSpec("read")}
+                >
+                  Review Spec
+                </button>
+                {#if specVer > 1 || loadedRevisionCount > 1}
+                  <button
+                    type="button"
+                    class="small"
+                    onclick={() => openPlanSpec("diff")}
+                  >
+                    View Diff
+                  </button>
+                {/if}
+                <button
+                  type="button"
+                  class="ok small"
+                  disabled={submittingApproval}
+                  onclick={() => setProjectApproval(proj.id, "approved")}
+                >
+                  Approve
+                </button>
+              {:else}
+                <button
+                  type="button"
+                  class="small"
+                  onclick={() =>
+                    openPlanSpec(
+                      specVer > 1 || loadedRevisionCount > 1 ? "diff" : "read",
+                    )}
+                >
+                  {specVer > 1 || loadedRevisionCount > 1
+                    ? "View Diff"
+                    : "View Spec"}
+                </button>
+                <button
+                  type="button"
+                  class="warn small"
+                  disabled={submittingApproval}
+                  onclick={() => (showChangesBox = !showChangesBox)}
+                >
+                  Request changes
+                </button>
+              {/if}
+            {:else}
+              <button
+                type="button"
+                class="small"
+                onclick={() =>
+                  (specMode = specMode === "diff" ? "read" : "diff")}
+              >
+                {specMode === "diff" ? "Read & Comment" : "View Diff"}
+              </button>
+              {#if proj.approval_status !== "approved"}
+                <button
+                  type="button"
+                  class="ok small"
+                  disabled={submittingApproval}
+                  onclick={() => setProjectApproval(proj.id, "approved")}
+                >
+                  Approve
+                </button>
+              {:else}
+                <button
+                  type="button"
+                  class="warn small"
+                  disabled={submittingApproval}
+                  onclick={() => (showChangesBox = !showChangesBox)}
+                >
+                  Request changes
+                </button>
+              {/if}
             {/if}
-          </button>
+          </div>
         </div>
       </div>
+    {/if}
+  </div>
 
+  <!-- Main Column -->
+  <main class="plans-main-col">
+    {#if selectedProjectId && (projectDetail || selectedProjectSummary)}
+      {@const proj = projectDetail?.project ?? selectedProjectSummary!}
       {#if projectTab === "spec"}
         <SpecPanel
           project={proj}
+          bind:mode={specMode}
           onProjectUpdated={refreshAll}
           onOpenCommentCountChange={(count) => (openSpecCommentCount = count)}
+          onSpecMetaChange={(meta) => {
+            openSpecCommentCount = meta.openCommentCount;
+            loadedSpecVersion = meta.specVersion;
+            loadedRevisionCount = meta.revisionCount;
+          }}
+        />
+      {:else if projectTab === "ledger"}
+        <LedgerPanel
+          project={proj}
+          onViewDiff={() => openPlanSpec("diff")}
+          onOpenSpec={() => openPlanSpec("read")}
+          onLedgerMetaChange={(meta) => {
+            ledgerEntryCount = meta.totalEntries;
+            openSpecCommentCount = meta.openCommentCount;
+            loadedSpecVersion = meta.specVersion;
+            loadedRevisionCount = meta.revisionCount;
+          }}
         />
       {:else}
       <!-- Quick Add Issue in Project -->
-      <details class="fold panel" style="margin: 12px 0;">
+      <details class="fold panel" style="margin: 0 0 12px;">
         <summary>Add Issue</summary>
         <form class="stack" style="margin-top: 10px;" onsubmit={addIssue}>
           <div class="row">
@@ -1391,7 +1675,8 @@
     {/if}
   </main>
 
-  <!-- Sticky Detail Column -->
+  <!-- Sticky Detail Column (Issues mode only) -->
+  {#if !(selectedProjectId && (projectTab === "spec" || projectTab === "ledger"))}
   <aside class="plans-detail-col">
     <div class="detail-sticky">
       {#if selectedIssue}
@@ -1682,4 +1967,63 @@
       {/if}
     </div>
   </aside>
+  {/if}
 </div>
+
+<style>
+  .plan-note-compact {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 4.5px 10px;
+    min-width: 0;
+  }
+  .plan-note-compact.approved {
+    background: var(--ok-bg);
+    border-color: var(--ok-border);
+    color: var(--ok-text);
+  }
+  .plan-note-label {
+    font-weight: 650;
+    white-space: nowrap;
+    flex: none;
+  }
+  .plan-note-preview {
+    flex: 1 1 auto;
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .plan-note-link {
+    flex: none;
+    white-space: nowrap;
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+    padding: 1px 5px;
+    border-radius: 5px;
+    font-size: 12px;
+    font-weight: 650;
+    color: var(--info-text);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    cursor: pointer;
+  }
+  .plan-note-link:hover:not(:disabled) {
+    background: var(--surface-hover);
+    border-color: transparent;
+  }
+  .plan-note-compact.changes .plan-note-link {
+    color: var(--warn-text);
+  }
+  .plan-note-compact.changes .plan-note-link:hover:not(:disabled) {
+    background: rgba(180, 83, 9, 0.12);
+  }
+  .plan-note-compact.approved .plan-note-link {
+    color: var(--ok-text);
+  }
+  .plan-note-compact.approved .plan-note-link:hover:not(:disabled) {
+    background: rgba(21, 117, 57, 0.11);
+  }
+</style>

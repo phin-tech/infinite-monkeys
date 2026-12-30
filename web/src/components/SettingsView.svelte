@@ -13,6 +13,8 @@
     SandboxMode,
   } from "../lib/types";
 
+  type SettingsSection = "profiles" | "agent_types" | "plugins";
+
   const DEFAULT_AGENT_TYPES: AgentType[] = [
     {
       id: "claude",
@@ -152,6 +154,8 @@
     },
   ];
 
+  let activeSection = $state<SettingsSection>("profiles");
+
   let profiles = $state<AgentProfile[]>([]);
   let agentTypes = $state<AgentType[]>(DEFAULT_AGENT_TYPES);
   let usingFallbackAgentTypes = $state(false);
@@ -163,7 +167,6 @@
   let notice = $state("");
 
   // Agent Type form state
-  let showAgentTypeForm = $state(false);
   let editingAgentTypeId = $state<string | null>(null);
   let savingAgentType = $state(false);
   let deletingAgentTypeId = $state<string | null>(null);
@@ -182,7 +185,7 @@
   let atSandboxOffArgs = $state("");
   let atExtraArgs = $state("");
 
-  // Create / Edit form state
+  // Create / Edit Profile form state
   let editingId = $state<string | null>(null);
   let label = $state("");
   let pluginId = $state("");
@@ -196,6 +199,33 @@
   let noticeTimer: ReturnType<typeof setTimeout> | null = null;
 
   let isRisky = $derived(permissionMode === "yolo" || sandbox === "off");
+  let defaultReviewProfile = $derived(
+    profiles.find((p) => p.is_default_review) ?? null,
+  );
+  let unrestrictedProfilesCount = $derived(
+    profiles.filter(
+      (p) => p.permission_mode === "yolo" || p.sandbox === "off",
+    ).length,
+  );
+
+  let profileCountsByAgentType = $derived.by(() => {
+    const counts = new Map<string, number>();
+    for (const p of profiles) {
+      counts.set(p.agent, (counts.get(p.agent) ?? 0) + 1);
+    }
+    return counts;
+  });
+
+  let profileCountsByPlugin = $derived.by(() => {
+    const counts = new Map<string, number>();
+    for (const p of profiles) {
+      const key = p.plugin_id ?? "__queue__";
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    return counts;
+  });
+
+  let queueProfileCount = $derived(profileCountsByPlugin.get("__queue__") ?? 0);
 
   function showNotice(msg: string) {
     notice = msg;
@@ -251,6 +281,21 @@
     effort = profile.effort ?? "";
     isDefaultReview = profile.is_default_review;
     error = "";
+    activeSection = "profiles";
+  }
+
+  function useAgentTypeInProfile(agentTypeId: string) {
+    resetForm();
+    agent = agentTypeId;
+    error = "";
+    activeSection = "profiles";
+  }
+
+  function usePluginInProfile(targetPluginId: string) {
+    resetForm();
+    pluginId = targetPluginId;
+    error = "";
+    activeSection = "profiles";
   }
 
   function parseArgs(raw: string): string[] {
@@ -264,7 +309,7 @@
     return args.join(" ");
   }
 
-  function resetAgentTypeForm(close = false) {
+  function resetAgentTypeForm() {
     editingAgentTypeId = null;
     atId = "";
     atLabel = "";
@@ -280,7 +325,6 @@
     atSandboxOffArgs = "";
     atExtraArgs = "";
     agentTypeError = "";
-    if (close) showAgentTypeForm = false;
   }
 
   function startEditAgentType(at: AgentType) {
@@ -299,7 +343,7 @@
     atSandboxOffArgs = formatArgs(at.sandbox_off_args);
     atExtraArgs = formatArgs(at.extra_args);
     agentTypeError = "";
-    showAgentTypeForm = true;
+    activeSection = "agent_types";
   }
 
   async function loadAll() {
@@ -379,7 +423,7 @@
         await api<AgentType>("POST", "/agent-types", payload);
         showNotice(`Created agent type "${trimmedId}".`);
       }
-      resetAgentTypeForm(true);
+      resetAgentTypeForm();
       await loadAll();
     } catch (err) {
       agentTypeError = err instanceof Error ? err.message : String(err);
@@ -399,7 +443,7 @@
     try {
       await api("DELETE", `/agent-types/${encodeURIComponent(at.id)}`);
       if (editingAgentTypeId === at.id) {
-        resetAgentTypeForm(true);
+        resetAgentTypeForm();
       }
       showNotice(`Deleted agent type "${at.id}".`);
       await loadAll();
@@ -493,507 +537,940 @@
   }
 </script>
 
-<div class="view stack" style="gap: 28px;">
-  <div class="settings-layout">
-  <section class="stack" style="gap: 12px; min-width: 0;">
-    <div class="between">
-      <div>
-        <h3 style="font-size: 16px;">Agent Profiles</h3>
-        <p class="meta" style="margin: 2px 0 0;">
-          Normalized runner, model, permission, sandbox, and effort presets for plan reviews and runs.
-        </p>
-      </div>
-      <button type="button" class="small ghost" onclick={() => void loadAll()} disabled={loading}>
-        {loading ? "Loading…" : "Refresh"}
-      </button>
-    </div>
-
-    {#if error}
-      <div class="error" role="alert" style="margin: 0;">{error}</div>
-    {/if}
-    {#if notice}
-      <div class="notice" role="status" style="margin: 0;">{notice}</div>
-    {/if}
-
-    {#if loading && profiles.length === 0}
-      <div class="panel">
-        <p class="meta" style="margin: 0;">Loading agent profiles…</p>
-      </div>
-    {:else if profiles.length === 0}
-      <div class="panel empty-profiles">
-        <p class="meta" style="margin: 0;">
-          No agent profiles saved yet. Create one using the form to configure reusable review and runner presets.
-        </p>
-      </div>
-    {:else}
-      <div class="stack" style="gap: 8px;">
-        {#each profiles as profile (profile.id)}
-          <div class="panel profile-card" class:editing={editingId === profile.id}>
-            <div class="between" style="align-items: flex-start; gap: 10px;">
-              <div style="min-width: 0;">
-                <div class="row" style="gap: 6px;">
-                  <strong class="profile-label">{profile.label}</strong>
-                  {#if profile.is_default_review}
-                    <span class="pill ok">Default review</span>
-                  {/if}
-                </div>
-                <div class="meta mono" style="margin-top: 2px;">
-                  {profile.id} · updated {formatTime(profile.updated_at)}
-                </div>
-              </div>
-              <div class="row" style="gap: 6px; flex: none;">
-                <button
-                  type="button"
-                  class="small"
-                  onclick={() => startEdit(profile)}
-                >
-                  Edit
-                </button>
-                <button
-                  type="button"
-                  class="small danger"
-                  disabled={deletingId === profile.id}
-                  onclick={() => void handleDelete(profile)}
-                >
-                  {deletingId === profile.id ? "Deleting…" : "Delete"}
-                </button>
-              </div>
-            </div>
-
-            <div class="row profile-badges">
-              <span class="pill mono">{profile.agent}</span>
-              {#if profile.model}
-                <span class="pill info mono">{profile.model}</span>
-              {/if}
-              <span class="pill">{pluginLabel(profile.plugin_id)}</span>
-              <span
-                class="pill"
-                class:warn={profile.permission_mode === "yolo"}
-                class:accent={profile.permission_mode === "auto_edit"}
-              >
-                {permissionLabel(profile.permission_mode)}
-              </span>
-              {#if profile.sandbox === "off"}
-                <span class="pill warn">Sandbox off</span>
-              {:else}
-                <span class="pill">Sandbox default</span>
-              {/if}
-              {#if profile.effort}
-                <span class="pill mono">effort: {profile.effort}</span>
-              {/if}
-            </div>
-          </div>
-        {/each}
-      </div>
-    {/if}
-  </section>
-
-  <aside class="panel detail-sticky">
-    <div class="between" style="margin-bottom: 12px;">
-      <h2>{editingId ? "Edit Profile" : "New Profile"}</h2>
-      {#if editingId}
-        <button type="button" class="small ghost" onclick={resetForm}>
-          Cancel edit
-        </button>
-      {/if}
-    </div>
-
-    <form class="stack" style="gap: 10px;" onsubmit={handleSubmit}>
-      <label class="field">
-        Label
-        <input
-          type="text"
-          required
-          placeholder="Claude Opus (Herdr)"
-          bind:value={label}
-        />
-      </label>
-
-      <label class="field">
-        Runner / Plugin
-        <select bind:value={pluginId}>
-          <option value="">MCP / Run Queue (none)</option>
-          {#each plugins as p (p.id)}
-            <option value={p.id}>{p.name} ({p.id})</option>
-          {/each}
-        </select>
-      </label>
-
-      <div class="grid-2">
-        <label class="field">
-          Agent
-          <input
-            type="text"
-            required
-            list="imk-agent-names"
-            placeholder="claude"
-            bind:value={agent}
-          />
-          <datalist id="imk-agent-names">
-            {#each agentTypes as at (at.id)}
-              <option value={at.id}>{at.label}</option>
-            {/each}
-          </datalist>
-        </label>
-
-        <label class="field">
-          Model (optional)
-          <input
-            type="text"
-            placeholder="claude-opus-4-6"
-            bind:value={model}
-          />
-        </label>
-      </div>
-
-      <label class="field">
-        Permissions
-        <select bind:value={permissionMode}>
-          <option value="ask">Ask before edits</option>
-          <option value="auto_edit">Auto-approve edits</option>
-          <option value="yolo">Live dangerously — skip approvals</option>
-        </select>
-      </label>
-
-      <div class="grid-2">
-        <label class="field">
-          Sandbox
-          <select bind:value={sandbox}>
-            <option value="default">Default sandbox</option>
-            <option value="off">Sandbox off</option>
-          </select>
-        </label>
-
-        <label class="field">
-          Effort
-          <select bind:value={effort}>
-            <option value="">CLI default</option>
-            <option value="low">Low</option>
-            <option value="medium">Medium</option>
-            <option value="high">High</option>
-          </select>
-        </label>
-      </div>
-
-      {#if isRisky}
-        <div class="risk-warning" role="note">
-          <strong>Heads up:</strong>
-          {#if permissionMode === "yolo" && sandbox === "off"}
-            This profile skips approval prompts and disables the sandbox. Use only in trusted environments.
-          {:else if permissionMode === "yolo"}
-            "Live dangerously" skips interactive approval prompts before running commands or editing files.
-          {:else}
-            Sandbox is disabled for this profile, allowing unrestricted filesystem and network access where supported.
+<div class="settings-shell">
+  <!-- Top Header & Section Sub-Nav -->
+  <div class="plan-header-shell">
+    <div class="plan-header-body">
+      <div class="plan-title-row">
+        <div class="plan-title-group">
+          <h3 class="plan-title">Settings</h3>
+          {#if defaultReviewProfile}
+            <span class="pill ok">
+              Default review: {defaultReviewProfile.label}
+            </span>
+          {/if}
+          {#if usingFallbackAgentTypes}
+            <span class="pill warn">Built-in CLI defaults</span>
           {/if}
         </div>
-      {/if}
 
-      <label class="row" style="gap: 7px; font-size: 13px; cursor: pointer;">
-        <input type="checkbox" bind:checked={isDefaultReview} />
-        <span>Default profile for plan reviews</span>
-      </label>
+        <div class="plan-util-actions">
+          <button
+            type="button"
+            class="ghost small"
+            onclick={() => void loadAll()}
+            disabled={loading}
+          >
+            {loading ? "Loading…" : "Refresh"}
+          </button>
+        </div>
+      </div>
 
-      <div class="row" style="margin-top: 4px;">
-        <button type="submit" class="primary" disabled={saving}>
-          {#if saving}
-            Saving…
-          {:else if editingId}
-            Save changes
-          {:else}
-            Create profile
-          {/if}
+      <div class="plan-meta-row">
+        <p class="plan-summary">
+          Normalized runner profiles, CLI binary flag templates, and discovered runner plugins for plan reviews and workflow runs.
+        </p>
+        <div class="stat-strip compact" aria-label="Settings overview">
+          <span class="stat-chip">
+            profiles <strong>{profiles.length}</strong>
+          </span>
+          <span class="stat-chip">
+            agent types <strong>{agentTypes.length}</strong>
+          </span>
+          <span class="stat-chip">
+            plugins <strong>{plugins.length}</strong>
+          </span>
+        </div>
+      </div>
+    </div>
+
+    <div class="plan-subnav">
+      <div class="plan-tabs" role="tablist" aria-label="Settings sections">
+        <button
+          type="button"
+          class={["plan-tab", { active: activeSection === "profiles" }]}
+          role="tab"
+          aria-selected={activeSection === "profiles"}
+          onclick={() => (activeSection = "profiles")}
+        >
+          <svg
+            class="plan-tab-icon"
+            viewBox="0 0 24 24"
+            width="15"
+            height="15"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+            <circle cx="9" cy="7" r="4" />
+            <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
+            <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+          </svg>
+          <span>Agent Profiles</span>
+          <span class="tab-badge mono">{profiles.length}</span>
         </button>
-        {#if editingId}
-          <button type="button" onclick={resetForm} disabled={saving}>
-            Cancel
+
+        <button
+          type="button"
+          class={["plan-tab", { active: activeSection === "agent_types" }]}
+          role="tab"
+          aria-selected={activeSection === "agent_types"}
+          onclick={() => (activeSection = "agent_types")}
+        >
+          <svg
+            class="plan-tab-icon"
+            viewBox="0 0 24 24"
+            width="15"
+            height="15"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <polyline points="4 17 10 11 4 5" />
+            <line x1="12" y1="19" x2="20" y2="19" />
+          </svg>
+          <span>Agent Types</span>
+          <span class="tab-badge mono">{agentTypes.length}</span>
+        </button>
+
+        <button
+          type="button"
+          class={["plan-tab", { active: activeSection === "plugins" }]}
+          role="tab"
+          aria-selected={activeSection === "plugins"}
+          onclick={() => (activeSection = "plugins")}
+        >
+          <svg
+            class="plan-tab-icon"
+            viewBox="0 0 24 24"
+            width="15"
+            height="15"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M12 2v4" />
+            <path d="m6.8 15-3.5 2" />
+            <path d="m20.7 17-3.5-2" />
+            <path d="M6.8 9 3.3 7" />
+            <path d="m20.7 7-3.5 2" />
+            <circle cx="12" cy="12" r="4" />
+          </svg>
+          <span>Runners / Plugins</span>
+          <span class="tab-badge mono">{plugins.length}</span>
+        </button>
+      </div>
+
+      <div class="plan-subnav-actions">
+        {#if activeSection === "profiles"}
+          {#if editingId}
+            <span class="pill info">Editing profile</span>
+            <span class="subnav-sep" aria-hidden="true"></span>
+            <button type="button" class="small" onclick={resetForm}>
+              + New Profile
+            </button>
+          {:else}
+            <span class={["pill", { ok: profiles.length > 0 }]}>
+              {profiles.length} saved
+            </span>
+          {/if}
+        {:else if activeSection === "agent_types"}
+          {#if editingAgentTypeId}
+            <span class="pill info mono">Editing {editingAgentTypeId}</span>
+            <span class="subnav-sep" aria-hidden="true"></span>
+            <button type="button" class="small" onclick={resetAgentTypeForm}>
+              + New Agent Type
+            </button>
+          {:else if usingFallbackAgentTypes}
+            <span class="pill warn">Built-in defaults</span>
+          {:else}
+            <span class="pill ok">Server definitions</span>
+          {/if}
+        {:else}
+          <span class={["pill", { ok: plugins.length > 0 }]}>
+            {plugins.length > 0
+              ? `${plugins.length} loaded`
+              : "MCP / Queue mode"}
+          </span>
+          <span class="subnav-sep" aria-hidden="true"></span>
+          <button
+            type="button"
+            class="primary small"
+            onclick={() => usePluginInProfile("")}
+          >
+            + New Profile
           </button>
         {/if}
       </div>
-    </form>
-  </aside>
+    </div>
   </div>
 
-  <section class="stack agent-types-section" style="gap: 12px; min-width: 0;">
-    <div class="between">
-      <div>
-        <h3 style="font-size: 16px;">Agent Types (CLI definitions)</h3>
-        <p class="meta" style="margin: 2px 0 0;">
-          Server-backed CLI binaries and flag templates used by runner plugins and profile suggestions.
-          {#if usingFallbackAgentTypes}
-            <span>Showing built-in defaults (no server definitions returned).</span>
-          {/if}
-        </p>
-      </div>
-      <div class="row" style="gap: 6px;">
-        <button
-          type="button"
-          class="small"
-          onclick={() => {
-            if (showAgentTypeForm && !editingAgentTypeId) {
-              resetAgentTypeForm(true);
-            } else {
-              resetAgentTypeForm(false);
-              showAgentTypeForm = true;
-            }
-          }}
-        >
-          {showAgentTypeForm && !editingAgentTypeId ? "Close form" : "+ New agent type"}
-        </button>
-      </div>
-    </div>
+  {#if error}
+    <div class="error" role="alert">{error}</div>
+  {/if}
+  {#if agentTypeError && activeSection === "agent_types"}
+    <div class="error" role="alert">{agentTypeError}</div>
+  {/if}
+  {#if notice}
+    <div class="notice" role="status">{notice}</div>
+  {/if}
 
-    {#if agentTypeError}
-      <div class="error" role="alert" style="margin: 0;">{agentTypeError}</div>
-    {/if}
-
-    {#if showAgentTypeForm}
-      <form class="panel stack" style="gap: 10px;" onsubmit={handleAgentTypeSubmit}>
-        <div class="between">
-          <strong style="font-size: 14px;">
-            {editingAgentTypeId ? `Edit Agent Type: ${editingAgentTypeId}` : "New Agent Type"}
-          </strong>
-          <button
-            type="button"
-            class="small ghost"
-            onclick={() => resetAgentTypeForm(true)}
-          >
-            Cancel
-          </button>
-        </div>
-
-        <div class="grid-3">
-          <label class="field">
-            ID
-            <input
-              type="text"
-              required
-              disabled={editingAgentTypeId !== null}
-              placeholder="claude"
-              bind:value={atId}
-            />
-          </label>
-          <label class="field">
-            Label
-            <input
-              type="text"
-              required
-              placeholder="Claude Code"
-              bind:value={atLabel}
-            />
-          </label>
-          <label class="field">
-            Binary
-            <input
-              type="text"
-              required
-              placeholder="claude"
-              bind:value={atBin}
-            />
-          </label>
-        </div>
-
-        <div class="grid-3">
-          <label class="field">
-            Subcommand
-            <input
-              type="text"
-              placeholder="exec (space or comma separated)"
-              bind:value={atSubcommand}
-            />
-          </label>
-          <label class="field">
-            Model flag
-            <input
-              type="text"
-              placeholder="--model"
-              bind:value={atModelFlag}
-            />
-          </label>
-          <label class="field">
-            Prompt flag
-            <input
-              type="text"
-              placeholder="-p"
-              bind:value={atPromptFlag}
-            />
-          </label>
-        </div>
-
-        <div class="grid-3">
-          <label class="field">
-            Effort flag
-            <input
-              type="text"
-              placeholder="--effort"
-              bind:value={atEffortFlag}
-            />
-          </label>
-          <label class="field">
-            MCP approve args
-            <input
-              type="text"
-              placeholder="--allowedTools mcp__imk"
-              bind:value={atMcpApproveArgs}
-            />
-          </label>
-          <label class="field">
-            Extra args
-            <input
-              type="text"
-              placeholder="--verbose"
-              bind:value={atExtraArgs}
-            />
-          </label>
-        </div>
-
-        <div class="grid-2">
-          <label class="field">
-            Ask mode args
-            <input
-              type="text"
-              placeholder="space or comma separated"
-              bind:value={atAskArgs}
-            />
-          </label>
-          <label class="field">
-            Auto-edit mode args
-            <input
-              type="text"
-              placeholder="--permission-mode acceptEdits"
-              bind:value={atAutoEditArgs}
-            />
-          </label>
-          <label class="field">
-            Yolo mode args
-            <input
-              type="text"
-              placeholder="--dangerously-skip-permissions"
-              bind:value={atYoloArgs}
-            />
-          </label>
-          <label class="field">
-            Sandbox off args
-            <input
-              type="text"
-              placeholder="--no-sandbox"
-              bind:value={atSandboxOffArgs}
-            />
-          </label>
-        </div>
-
-        <div class="row" style="gap: 8px; margin-top: 2px;">
-          <button type="submit" class="primary small" disabled={savingAgentType}>
-            {#if savingAgentType}
-              Saving…
-            {:else if editingAgentTypeId}
-              Save agent type
-            {:else}
-              Create agent type
+  {#if activeSection === "profiles"}
+    <!-- Agent Profiles Section -->
+    <div class="settings-workspace">
+      <section class="stack" style="gap: 10px; min-width: 0;">
+        <div class="milestone-head" style="margin-bottom: 0;">
+          <div class="row" style="gap: 8px;">
+            <h3>Agent Profiles</h3>
+            <span class="pill num">{profiles.length}</span>
+            {#if unrestrictedProfilesCount > 0}
+              <span class="pill warn num">
+                {unrestrictedProfilesCount} unrestricted
+              </span>
             {/if}
-          </button>
-          <button
-            type="button"
-            class="small"
-            disabled={savingAgentType}
-            onclick={() => resetAgentTypeForm(true)}
-          >
-            Cancel
-          </button>
+          </div>
+          <span class="meta">
+            Runner, model, permission, sandbox, and effort presets
+          </span>
         </div>
-      </form>
-    {/if}
 
-    <div class="agent-types-grid">
-      {#each agentTypes as at (at.id)}
-        <div class="panel profile-card" class:editing={editingAgentTypeId === at.id}>
+        {#if loading && profiles.length === 0}
+          <div class="panel">
+            <p class="meta" style="margin: 0;">Loading agent profiles…</p>
+          </div>
+        {:else if profiles.length === 0}
+          <div class="empty-box">
+            <p class="empty-box-title">No agent profiles saved yet</p>
+            <p class="meta" style="margin: 0;">
+              Create a profile in the panel on the right to configure reusable plan review and workflow runner presets.
+            </p>
+          </div>
+        {:else}
+          <div class="stack" style="gap: 8px;">
+            {#each profiles as profile (profile.id)}
+              <div
+                class={[
+                  "panel profile-card",
+                  { editing: editingId === profile.id },
+                ]}
+              >
+                <div class="between" style="align-items: flex-start; gap: 10px;">
+                  <div style="min-width: 0;">
+                    <div class="row" style="gap: 6px;">
+                      <strong class="profile-label">{profile.label}</strong>
+                      {#if profile.is_default_review}
+                        <span class="pill ok">Default review</span>
+                      {/if}
+                      {#if editingId === profile.id}
+                        <span class="pill info">Editing</span>
+                      {/if}
+                    </div>
+                    <div class="meta mono" style="margin-top: 2px;">
+                      {profile.id} · updated {formatTime(profile.updated_at)}
+                    </div>
+                  </div>
+                  <div class="row" style="gap: 6px; flex: none;">
+                    <button
+                      type="button"
+                      class="small"
+                      onclick={() => startEdit(profile)}
+                    >
+                      Edit
+                    </button>
+                    <button
+                      type="button"
+                      class="small danger"
+                      disabled={deletingId === profile.id}
+                      onclick={() => void handleDelete(profile)}
+                    >
+                      {deletingId === profile.id ? "Deleting…" : "Delete"}
+                    </button>
+                  </div>
+                </div>
+
+                <div class="row profile-badges">
+                  <span class="pill mono">{profile.agent}</span>
+                  {#if profile.model}
+                    <span class="pill info mono">{profile.model}</span>
+                  {/if}
+                  <span class="pill">{pluginLabel(profile.plugin_id)}</span>
+                  <span
+                    class={[
+                      "pill",
+                      {
+                        warn: profile.permission_mode === "yolo",
+                        accent: profile.permission_mode === "auto_edit",
+                      },
+                    ]}
+                  >
+                    {permissionLabel(profile.permission_mode)}
+                  </span>
+                  {#if profile.sandbox === "off"}
+                    <span class="pill warn">Sandbox off</span>
+                  {:else}
+                    <span class="pill">Sandbox default</span>
+                  {/if}
+                  {#if profile.effort}
+                    <span class="pill mono">effort: {profile.effort}</span>
+                  {/if}
+                </div>
+              </div>
+            {/each}
+          </div>
+        {/if}
+      </section>
+
+      <aside class="settings-rail">
+        <div class="panel settings-form-card stack">
+          <div class="between">
+            <h3 class="rail-card-title">
+              {editingId ? "Edit Profile" : "New Profile"}
+            </h3>
+            {#if editingId}
+              <button type="button" class="small ghost" onclick={resetForm}>
+                Cancel edit
+              </button>
+            {/if}
+          </div>
+
+          <p class="meta" style="margin: 0;">
+            Bind a runner plugin, agent CLI, model, and execution permissions into a named preset.
+          </p>
+
+          <form class="stack" style="gap: 10px;" onsubmit={handleSubmit}>
+            <label class="field">
+              Label
+              <input
+                type="text"
+                required
+                placeholder="Claude Opus (Herdr)"
+                bind:value={label}
+              />
+            </label>
+
+            <label class="field">
+              Runner / Plugin
+              <select bind:value={pluginId}>
+                <option value="">MCP / Run Queue (none)</option>
+                {#each plugins as p (p.id)}
+                  <option value={p.id}>{p.name} ({p.id})</option>
+                {/each}
+              </select>
+            </label>
+
+            <div class="grid-2">
+              <label class="field">
+                Agent
+                <input
+                  type="text"
+                  required
+                  list="imk-agent-names"
+                  placeholder="claude"
+                  bind:value={agent}
+                />
+                <datalist id="imk-agent-names">
+                  {#each agentTypes as at (at.id)}
+                    <option value={at.id}>{at.label}</option>
+                  {/each}
+                </datalist>
+              </label>
+
+              <label class="field">
+                Model (optional)
+                <input
+                  type="text"
+                  placeholder="claude-opus-4-6"
+                  bind:value={model}
+                />
+              </label>
+            </div>
+
+            <label class="field">
+              Permissions
+              <select bind:value={permissionMode}>
+                <option value="ask">Ask before edits</option>
+                <option value="auto_edit">Auto-approve edits</option>
+                <option value="yolo">Live dangerously — skip approvals</option>
+              </select>
+            </label>
+
+            <div class="grid-2">
+              <label class="field">
+                Sandbox
+                <select bind:value={sandbox}>
+                  <option value="default">Default sandbox</option>
+                  <option value="off">Sandbox off</option>
+                </select>
+              </label>
+
+              <label class="field">
+                Effort
+                <select bind:value={effort}>
+                  <option value="">CLI default</option>
+                  <option value="low">Low</option>
+                  <option value="medium">Medium</option>
+                  <option value="high">High</option>
+                </select>
+              </label>
+            </div>
+
+            {#if isRisky}
+              <div class="risk-warning" role="note">
+                <strong>Heads up:</strong>
+                {#if permissionMode === "yolo" && sandbox === "off"}
+                  This profile skips approval prompts and disables the sandbox. Use only in trusted environments.
+                {:else if permissionMode === "yolo"}
+                  "Live dangerously" skips interactive approval prompts before running commands or editing files.
+                {:else}
+                  Sandbox is disabled for this profile, allowing unrestricted filesystem and network access where supported.
+                {/if}
+              </div>
+            {/if}
+
+            <label
+              class="row"
+              style="gap: 7px; font-size: 13px; cursor: pointer;"
+            >
+              <input type="checkbox" bind:checked={isDefaultReview} />
+              <span>Default profile for plan reviews</span>
+            </label>
+
+            <div class="row" style="margin-top: 2px;">
+              <button type="submit" class="primary small" disabled={saving}>
+                {#if saving}
+                  Saving…
+                {:else if editingId}
+                  Save changes
+                {:else}
+                  Create profile
+                {/if}
+              </button>
+              {#if editingId}
+                <button
+                  type="button"
+                  class="small"
+                  onclick={resetForm}
+                  disabled={saving}
+                >
+                  Cancel
+                </button>
+              {/if}
+            </div>
+          </form>
+        </div>
+      </aside>
+    </div>
+  {:else if activeSection === "agent_types"}
+    <!-- Agent Types Section -->
+    <div class="settings-workspace">
+      <section class="stack" style="gap: 10px; min-width: 0;">
+        <div class="milestone-head" style="margin-bottom: 0;">
+          <div class="row" style="gap: 8px;">
+            <h3>Agent Types (CLI Definitions)</h3>
+            <span class="pill num">{agentTypes.length}</span>
+          </div>
+          <span class="meta">
+            Binaries and flag templates for runner plugins
+          </span>
+        </div>
+
+        {#if usingFallbackAgentTypes}
+          <div class="fallback-banner" role="status">
+            Showing built-in CLI defaults (no server definitions returned). Save or edit an agent type on the right to persist custom flags.
+          </div>
+        {/if}
+
+        <div class="stack" style="gap: 8px;">
+          {#each agentTypes as at (at.id)}
+            <div
+              class={[
+                "panel profile-card",
+                { editing: editingAgentTypeId === at.id },
+              ]}
+            >
+              <div class="between" style="align-items: flex-start; gap: 10px;">
+                <div style="min-width: 0;">
+                  <div class="row" style="gap: 6px;">
+                    <strong class="profile-label">{at.label}</strong>
+                    <span class="pill mono">{at.id}</span>
+                    {#if (profileCountsByAgentType.get(at.id) ?? 0) > 0}
+                      <span class="pill num">
+                        {profileCountsByAgentType.get(at.id)} profile{profileCountsByAgentType.get(at.id) === 1 ? "" : "s"}
+                      </span>
+                    {/if}
+                    {#if editingAgentTypeId === at.id}
+                      <span class="pill info">Editing</span>
+                    {/if}
+                  </div>
+                  <div class="meta mono" style="margin-top: 2px;">
+                    bin: {at.bin}{#if at.subcommand.length > 0} {at.subcommand.join(" ")}{/if}{#if at.updated_at > 0} · updated {formatTime(at.updated_at)}{/if}
+                  </div>
+                </div>
+                <div class="row" style="gap: 6px; flex: none;">
+                  <button
+                    type="button"
+                    class="ghost small"
+                    onclick={() => useAgentTypeInProfile(at.id)}
+                  >
+                    + Profile
+                  </button>
+                  <button
+                    type="button"
+                    class="small"
+                    onclick={() => startEditAgentType(at)}
+                  >
+                    Edit
+                  </button>
+                  <button
+                    type="button"
+                    class="small danger"
+                    disabled={deletingAgentTypeId === at.id}
+                    onclick={() => void handleDeleteAgentType(at)}
+                  >
+                    {deletingAgentTypeId === at.id ? "Deleting…" : "Delete"}
+                  </button>
+                </div>
+              </div>
+
+              <div class="row profile-badges">
+                {#if at.model_flag}
+                  <span class="pill mono">model: {at.model_flag}</span>
+                {/if}
+                {#if at.prompt_flag}
+                  <span class="pill mono">prompt: {at.prompt_flag}</span>
+                {/if}
+                {#if at.effort_flag}
+                  <span class="pill mono">effort: {at.effort_flag}</span>
+                {/if}
+                {#if at.mcp_approve_args.length > 0}
+                  <span class="pill info mono">
+                    mcp: {at.mcp_approve_args.join(" ")}
+                  </span>
+                {/if}
+                {#if at.ask_args.length > 0}
+                  <span class="pill mono">ask: {at.ask_args.join(" ")}</span>
+                {/if}
+                {#if at.auto_edit_args.length > 0}
+                  <span class="pill accent mono">
+                    auto_edit: {at.auto_edit_args.join(" ")}
+                  </span>
+                {/if}
+                {#if at.yolo_args.length > 0}
+                  <span class="pill warn mono">
+                    yolo: {at.yolo_args.join(" ")}
+                  </span>
+                {/if}
+                {#if at.sandbox_off_args.length > 0}
+                  <span class="pill warn mono">
+                    sandbox_off: {at.sandbox_off_args.join(" ")}
+                  </span>
+                {/if}
+                {#if at.extra_args.length > 0}
+                  <span class="pill mono">extra: {at.extra_args.join(" ")}</span>
+                {/if}
+                {#if !at.model_flag && !at.prompt_flag && !at.effort_flag && at.mcp_approve_args.length === 0 && at.ask_args.length === 0 && at.auto_edit_args.length === 0 && at.yolo_args.length === 0 && at.sandbox_off_args.length === 0 && at.extra_args.length === 0}
+                  <span class="meta" style="font-size: 12px;">
+                    No custom CLI flags configured.
+                  </span>
+                {/if}
+              </div>
+            </div>
+          {/each}
+        </div>
+      </section>
+
+      <aside class="settings-rail">
+        <div class="panel settings-form-card stack">
+          <div class="between">
+            <h3 class="rail-card-title">
+              {editingAgentTypeId
+                ? `Edit Agent Type: ${editingAgentTypeId}`
+                : "New Agent Type"}
+            </h3>
+            {#if editingAgentTypeId}
+              <button
+                type="button"
+                class="small ghost"
+                onclick={resetAgentTypeForm}
+              >
+                Cancel edit
+              </button>
+            {/if}
+          </div>
+
+          <p class="meta" style="margin: 0;">
+            Configure the CLI binary, subcommands, and flag templates mapped from profile permissions and sandbox settings.
+          </p>
+
+          <form
+            class="stack"
+            style="gap: 10px;"
+            onsubmit={handleAgentTypeSubmit}
+          >
+            <div class="grid-2">
+              <label class="field">
+                ID
+                <input
+                  type="text"
+                  required
+                  disabled={editingAgentTypeId !== null}
+                  placeholder="claude"
+                  bind:value={atId}
+                />
+              </label>
+              <label class="field">
+                Binary
+                <input
+                  type="text"
+                  required
+                  placeholder="claude"
+                  bind:value={atBin}
+                />
+              </label>
+            </div>
+
+            <label class="field">
+              Label
+              <input
+                type="text"
+                required
+                placeholder="Claude Code"
+                bind:value={atLabel}
+              />
+            </label>
+
+            <div class="grid-2">
+              <label class="field">
+                Subcommand
+                <input
+                  type="text"
+                  placeholder="exec (space/comma)"
+                  bind:value={atSubcommand}
+                />
+              </label>
+              <label class="field">
+                Extra args
+                <input
+                  type="text"
+                  placeholder="--verbose"
+                  bind:value={atExtraArgs}
+                />
+              </label>
+            </div>
+
+            <div class="grid-2">
+              <label class="field">
+                Model flag
+                <input
+                  type="text"
+                  placeholder="--model"
+                  bind:value={atModelFlag}
+                />
+              </label>
+              <label class="field">
+                Prompt flag
+                <input
+                  type="text"
+                  placeholder="-p"
+                  bind:value={atPromptFlag}
+                />
+              </label>
+            </div>
+
+            <div class="grid-2">
+              <label class="field">
+                Effort flag
+                <input
+                  type="text"
+                  placeholder="--effort"
+                  bind:value={atEffortFlag}
+                />
+              </label>
+              <label class="field">
+                MCP approve args
+                <input
+                  type="text"
+                  placeholder="--allowedTools mcp__imk"
+                  bind:value={atMcpApproveArgs}
+                />
+              </label>
+            </div>
+
+            <div class="grid-2">
+              <label class="field">
+                Ask mode args
+                <input
+                  type="text"
+                  placeholder="space or comma separated"
+                  bind:value={atAskArgs}
+                />
+              </label>
+              <label class="field">
+                Auto-edit mode args
+                <input
+                  type="text"
+                  placeholder="--permission-mode acceptEdits"
+                  bind:value={atAutoEditArgs}
+                />
+              </label>
+            </div>
+
+            <div class="grid-2">
+              <label class="field">
+                Yolo mode args
+                <input
+                  type="text"
+                  placeholder="--dangerously-skip-permissions"
+                  bind:value={atYoloArgs}
+                />
+              </label>
+              <label class="field">
+                Sandbox off args
+                <input
+                  type="text"
+                  placeholder="--no-sandbox"
+                  bind:value={atSandboxOffArgs}
+                />
+              </label>
+            </div>
+
+            <div class="row" style="margin-top: 2px;">
+              <button
+                type="submit"
+                class="primary small"
+                disabled={savingAgentType}
+              >
+                {#if savingAgentType}
+                  Saving…
+                {:else if editingAgentTypeId}
+                  Save agent type
+                {:else}
+                  Create agent type
+                {/if}
+              </button>
+              {#if editingAgentTypeId || atId || atLabel || atBin}
+                <button
+                  type="button"
+                  class="small"
+                  disabled={savingAgentType}
+                  onclick={resetAgentTypeForm}
+                >
+                  {editingAgentTypeId ? "Cancel" : "Reset"}
+                </button>
+              {/if}
+            </div>
+          </form>
+        </div>
+      </aside>
+    </div>
+  {:else}
+    <!-- Runners / Plugins Section -->
+    <div class="settings-workspace">
+      <section class="stack" style="gap: 10px; min-width: 0;">
+        <div class="milestone-head" style="margin-bottom: 0;">
+          <div class="row" style="gap: 8px;">
+            <h3>Runners &amp; Plugins</h3>
+            <span class="pill num">{plugins.length} loaded</span>
+          </div>
+          <span class="meta">
+            Built-in run queue and discovered plugin runners
+          </span>
+        </div>
+
+        <!-- Built-in MCP / Run Queue Card -->
+        <div class="panel profile-card">
           <div class="between" style="align-items: flex-start; gap: 10px;">
             <div style="min-width: 0;">
               <div class="row" style="gap: 6px;">
-                <strong class="profile-label">{at.label}</strong>
-                <span class="pill mono">{at.id}</span>
+                <strong class="profile-label">MCP / Run Queue</strong>
+                <span class="pill ok">Built-in</span>
+                <span class="pill num">
+                  {queueProfileCount} profile{queueProfileCount === 1 ? "" : "s"}
+                </span>
               </div>
-              <div class="meta mono" style="margin-top: 2px;">
-                bin: {at.bin}{#if at.subcommand.length > 0} {at.subcommand.join(" ")}{/if}{#if at.updated_at > 0} · updated {formatTime(at.updated_at)}{/if}
+              <div class="meta" style="margin-top: 3px;">
+                Pull-based execution queue consumed by connected MCP agents (<span class="mono">next_run</span> / <span class="mono">finish_run</span>) or external <span class="mono">monkeys plugin-worker</span> processes.
               </div>
             </div>
-            <div class="row" style="gap: 6px; flex: none;">
-              <button
-                type="button"
-                class="small"
-                onclick={() => startEditAgentType(at)}
-              >
-                Edit
-              </button>
-              <button
-                type="button"
-                class="small danger"
-                disabled={deletingAgentTypeId === at.id}
-                onclick={() => void handleDeleteAgentType(at)}
-              >
-                {deletingAgentTypeId === at.id ? "Deleting…" : "Delete"}
-              </button>
-            </div>
+            <button
+              type="button"
+              class="small"
+              onclick={() => usePluginInProfile("")}
+            >
+              Use in profile →
+            </button>
           </div>
 
           <div class="row profile-badges">
-            {#if at.model_flag}
-              <span class="pill mono">model: {at.model_flag}</span>
-            {/if}
-            {#if at.prompt_flag}
-              <span class="pill mono">prompt: {at.prompt_flag}</span>
-            {/if}
-            {#if at.effort_flag}
-              <span class="pill mono">effort: {at.effort_flag}</span>
-            {/if}
-            {#if at.mcp_approve_args.length > 0}
-              <span class="pill info mono">mcp: {at.mcp_approve_args.join(" ")}</span>
-            {/if}
-            {#if at.ask_args.length > 0}
-              <span class="pill mono">ask: {at.ask_args.join(" ")}</span>
-            {/if}
-            {#if at.auto_edit_args.length > 0}
-              <span class="pill accent mono">auto_edit: {at.auto_edit_args.join(" ")}</span>
-            {/if}
-            {#if at.yolo_args.length > 0}
-              <span class="pill warn mono">yolo: {at.yolo_args.join(" ")}</span>
-            {/if}
-            {#if at.sandbox_off_args.length > 0}
-              <span class="pill warn mono">sandbox_off: {at.sandbox_off_args.join(" ")}</span>
-            {/if}
-            {#if at.extra_args.length > 0}
-              <span class="pill mono">extra: {at.extra_args.join(" ")}</span>
-            {/if}
-            {#if !at.model_flag && !at.prompt_flag && !at.effort_flag && at.mcp_approve_args.length === 0 && at.ask_args.length === 0 && at.auto_edit_args.length === 0 && at.yolo_args.length === 0 && at.sandbox_off_args.length === 0 && at.extra_args.length === 0}
-              <span class="meta" style="font-size: 12px;">No custom CLI flags configured.</span>
-            {/if}
+            <span class="pill mono">next_run</span>
+            <span class="pill mono">finish_run</span>
+            <span class="pill info">pull queue</span>
           </div>
         </div>
-      {/each}
+
+        <!-- Discovered Server Plugins -->
+        {#if plugins.length === 0}
+          <div class="empty-box">
+            <p class="empty-box-title">No server plugins discovered</p>
+            <p class="meta" style="margin: 0;">
+              Start the server with <span class="mono">--plugins-dir &lt;dir&gt;</span> or set <span class="mono">MONKEYS_PLUGINS_DIR</span> to load local <span class="mono">plugin.json</span> runner manifests.
+            </p>
+          </div>
+        {:else}
+          <div class="stack" style="gap: 8px;">
+            {#each plugins as plugin (plugin.id)}
+              <div class="panel profile-card">
+                <div class="between" style="align-items: flex-start; gap: 10px;">
+                  <div style="min-width: 0;">
+                    <div class="row" style="gap: 6px;">
+                      <strong class="profile-label">{plugin.name}</strong>
+                      <span class="pill mono">{plugin.id}</span>
+                      <span class="pill ok">Loaded</span>
+                      {#if (profileCountsByPlugin.get(plugin.id) ?? 0) > 0}
+                        <span class="pill num">
+                          {profileCountsByPlugin.get(plugin.id)} profile{profileCountsByPlugin.get(plugin.id) === 1 ? "" : "s"}
+                        </span>
+                      {/if}
+                    </div>
+                    {#if plugin.description}
+                      <div class="meta" style="margin-top: 3px;">
+                        {plugin.description}
+                      </div>
+                    {/if}
+                  </div>
+                  <button
+                    type="button"
+                    class="small"
+                    onclick={() => usePluginInProfile(plugin.id)}
+                  >
+                    Use in profile →
+                  </button>
+                </div>
+
+                <div class="row profile-badges">
+                  {#if plugin.hooks.length > 0}
+                    {#each plugin.hooks as hook (hook)}
+                      <span class="pill info mono">hook: {hook}</span>
+                    {/each}
+                  {:else}
+                    <span class="meta" style="font-size: 12px;">
+                      No hooks advertised in manifest.
+                    </span>
+                  {/if}
+                </div>
+              </div>
+            {/each}
+          </div>
+        {/if}
+      </section>
+
+      <aside class="settings-rail">
+        <div class="panel settings-form-card stack">
+          <div class="between">
+            <h3 class="rail-card-title">Runner Discovery</h3>
+            <span class={["pill", { ok: plugins.length > 0 }]}>
+              {plugins.length} active
+            </span>
+          </div>
+
+          <p class="meta" style="margin: 0;">
+            Runner plugins execute queued workflow steps and automated specification reviews.
+          </p>
+
+          <div class="stack" style="gap: 8px;">
+            <div class="guide-card">
+              <div class="guide-title">1. Embedded server plugins</div>
+              <p class="meta" style="margin: 3px 0 6px;">
+                Place each plugin in its own subdirectory with a <span class="mono">plugin.json</span> manifest:
+              </p>
+              <code class="guide-cmd mono">monkeys serve --plugins-dir ./plugins</code>
+            </div>
+
+            <div class="guide-card">
+              <div class="guide-title">2. Remote or local worker</div>
+              <p class="meta" style="margin: 3px 0 6px;">
+                Poll and execute queued runs from any machine without exposing local credentials to the server:
+              </p>
+              <code class="guide-cmd mono">monkeys plugin-worker --plugins-dir ./plugins</code>
+            </div>
+
+            <div class="guide-card">
+              <div class="guide-title">3. Bind to an Agent Profile</div>
+              <p class="meta" style="margin: 3px 0 0;">
+                Pair any loaded plugin with an Agent Type, model, and permission policy in <strong>Agent Profiles</strong>.
+              </p>
+            </div>
+          </div>
+
+          <div class="row" style="margin-top: 2px;">
+            <button
+              type="button"
+              class="primary small"
+              onclick={() => usePluginInProfile(plugins[0]?.id ?? "")}
+            >
+              Create Profile →
+            </button>
+            <button
+              type="button"
+              class="small"
+              disabled={loading}
+              onclick={() => void loadAll()}
+            >
+              {loading ? "Refreshing…" : "Refresh"}
+            </button>
+          </div>
+        </div>
+      </aside>
     </div>
-  </section>
+  {/if}
 </div>
 
 <style>
-  .settings-layout {
+  .settings-shell {
+    padding: 14px 20px 32px;
+  }
+  .settings-workspace {
     display: grid;
-    grid-template-columns: minmax(320px, 1.35fr) minmax(300px, 1fr);
-    gap: 18px;
+    grid-template-columns: minmax(0, 1.32fr) minmax(336px, 0.92fr);
+    gap: 16px;
     align-items: start;
   }
-  .empty-profiles {
-    border-style: dashed;
-    border-color: var(--border-strong);
-    padding: 20px;
-    text-align: center;
+  .settings-rail {
+    position: sticky;
+    top: 62px;
+    max-height: calc(100vh - 78px);
+    overflow-y: auto;
+    min-width: 0;
   }
+  .settings-form-card {
+    border-color: var(--border-strong);
+    border-top: 3px solid var(--brand);
+    gap: 10px;
+  }
+  .rail-card-title {
+    font-size: 13.5px;
+    font-weight: 650;
+  }
+
   .profile-card {
     display: flex;
     flex-direction: column;
     gap: 10px;
+    transition: border-color 140ms var(--ease-out), box-shadow 140ms var(--ease-out);
   }
   .profile-card.editing {
-    border-color: var(--running-border);
-    box-shadow: 0 0 0 1px var(--running-border), var(--shadow-xs);
+    border-color: var(--brand-border);
+    box-shadow: inset 3px 0 0 var(--brand), var(--shadow-xs);
   }
   .profile-label {
     font-size: 14px;
@@ -1002,6 +1479,7 @@
   .profile-badges {
     gap: 6px;
   }
+
   .risk-warning {
     padding: 8px 10px;
     border-radius: 7px;
@@ -1011,26 +1489,63 @@
     font-size: 12.5px;
     line-height: 1.4;
   }
-  .agent-types-section {
-    border-top: 1px solid var(--border);
-    padding-top: 20px;
+  .fallback-banner {
+    padding: 8px 12px;
+    border-radius: 8px;
+    background: var(--warn-bg);
+    color: var(--warn-text);
+    border: 1px solid var(--warn-border);
+    font-size: 12.5px;
   }
-  .agent-types-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
-    gap: 10px;
+
+  .empty-box {
+    padding: 26px 20px;
+    text-align: center;
+    border: 1px dashed var(--border-strong);
+    border-radius: 8px;
+    background: var(--surface-muted);
   }
-  .grid-3 {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 10px;
+  .empty-box-title {
+    margin: 0 0 5px;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text);
   }
-  @media (max-width: 900px) {
-    .settings-layout {
+
+  .guide-card {
+    padding: 9px 11px;
+    border-radius: 7px;
+    background: var(--surface-muted);
+    border: 1px solid var(--border);
+  }
+  .guide-title {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text);
+  }
+  .guide-cmd {
+    display: block;
+    padding: 5px 8px;
+    border-radius: 5px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    color: var(--text);
+    word-break: break-all;
+  }
+
+  @media (max-width: 1020px) {
+    .settings-workspace {
       grid-template-columns: 1fr;
     }
-    .grid-3 {
-      grid-template-columns: 1fr;
+    .settings-rail {
+      position: static;
+      max-height: none;
+    }
+  }
+
+  @media (max-width: 760px) {
+    .settings-shell {
+      padding: 12px;
     }
   }
 </style>

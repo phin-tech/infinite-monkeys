@@ -1,4 +1,19 @@
 <script lang="ts">
+  import "@xyflow/svelte/dist/style.css";
+  import {
+    Background,
+    BackgroundVariant,
+    Controls,
+    MarkerType,
+    SvelteFlow,
+    type Connection,
+    type Edge,
+    type EdgeTypes,
+    type Node,
+    type NodeChangeset,
+    type NodeTypes,
+  } from "@xyflow/svelte";
+  import { tick, untrack } from "svelte";
   import { api, formatCost, formatTime, formatTokens } from "../lib/api";
   import { openContextMenu } from "../lib/contextMenu.svelte";
   import { routeUrl } from "../lib/router";
@@ -15,6 +30,16 @@
     WorkflowRun,
     WorkflowRunDetail,
   } from "../lib/types";
+  import WorkflowEdge from "./workflow/WorkflowEdge.svelte";
+  import WorkflowFinishNode from "./workflow/WorkflowFinishNode.svelte";
+  import WorkflowStepNode from "./workflow/WorkflowStepNode.svelte";
+  import type {
+    EdgeColorClass,
+    EdgeLimitClass,
+    WorkflowEdgeData,
+    WorkflowFinishNodeData,
+    WorkflowStepNodeData,
+  } from "./workflow/types";
 
   interface Props {
     projects: ProjectSummary[];
@@ -68,10 +93,29 @@
     return CHECK_PRESETS.find((p) => p.value === kind)?.label ?? kind;
   }
 
-  const NODE_WIDTH = 204;
-  const NODE_HEIGHT = 104;
+  const NODE_WIDTH = 212;
+  const NODE_HEIGHT = 108;
+  const FINISH_NODE_ID = "__workflow_finish__";
+
+  const nodeTypes: NodeTypes = {
+    workflowStep: WorkflowStepNode as unknown as NodeTypes[string],
+    workflowFinish: WorkflowFinishNode as unknown as NodeTypes[string],
+  };
+
+  const edgeTypes: EdgeTypes = {
+    workflowEdge: WorkflowEdge as unknown as EdgeTypes[string],
+  };
+
+  let stepUidCounter = 0;
+  function nextStepUid(): string {
+    stepUidCounter += 1;
+    return `wf_step_uid_${stepUidCounter}`;
+  }
+
+  type InspectorTab = "step" | "edges" | "settings" | "runs";
 
   interface DraftStep {
+    _uid: string;
     id?: string;
     step_key: string;
     name: string;
@@ -109,23 +153,12 @@
     edges: DraftEdge[];
   }
 
-  interface ComputedEdge {
-    index: number;
-    edge: DraftEdge;
-    path: string;
-    labelX: number;
-    labelY: number;
-    isLoopBack: boolean;
-    markerId: string;
-    colorClass: string;
-    terminalX: number | null;
-    terminalY: number | null;
-    usedCount: number;
-    maxCount: number | null;
-    limitLabel: string | null;
-    limitClass: string;
-    traversed: boolean;
-    exhausted: boolean;
+  interface WorkflowRunRollup {
+    total: number;
+    active: number;
+    waiting: number;
+    latestStartedAt: number;
+    latestStatus: WorkflowRun["status"] | null;
   }
 
   function makeNewWorkflow(): DraftWorkflow {
@@ -140,6 +173,7 @@
       budget_usd: "",
       steps: [
         {
+          _uid: nextStepUid(),
           step_key: "implement",
           name: "Implement",
           step_kind: "agent",
@@ -154,6 +188,7 @@
           pos_y: 120,
         },
         {
+          _uid: nextStepUid(),
           step_key: "review",
           name: "Review",
           step_kind: "agent",
@@ -197,7 +232,18 @@
     };
   }
 
-  function detailToDraft(detail: WorkflowDetail): DraftWorkflow {
+  function detailToDraft(
+    detail: WorkflowDetail,
+    previousSteps?: DraftStep[],
+  ): DraftWorkflow {
+    const prevUidByKey = new Map<string, string>();
+    if (previousSteps) {
+      for (const ps of previousSteps) {
+        if (ps.step_key && !prevUidByKey.has(ps.step_key)) {
+          prevUidByKey.set(ps.step_key, ps._uid);
+        }
+      }
+    }
     return {
       id: detail.workflow.id,
       name: detail.workflow.name,
@@ -212,6 +258,7 @@
           ? String(detail.workflow.budget_usd)
           : "",
       steps: detail.steps.map((s) => ({
+        _uid: prevUidByKey.get(s.step_key) ?? s.id ?? nextStepUid(),
         id: s.id,
         step_key: s.step_key,
         name: s.name,
@@ -289,11 +336,14 @@
   let fetchedRunWorkflow = $state<WorkflowDetail | null>(null);
   let issueComments = $state<Record<number, Comment>>({});
 
-  // Editor state
+  // Editor & layout state
   const initialDraft = makeNewWorkflow();
   let draft = $state<DraftWorkflow>(initialDraft);
   let lastSavedSnapshot = $state<string>(draftSnapshot(initialDraft));
   let selectedStepKey = $state<string>("implement");
+  let workflowSearch = $state("");
+  let inspectorTab = $state<InspectorTab>("step");
+  let inspectorOpen = $state(true);
   let startIssueId = $state("");
   let runScope = $state<"workflow" | "all">("all");
   let signalComment = $state("");
@@ -315,16 +365,68 @@
   let error = $state("");
   let notice = $state("");
 
-  // Dragging state
-  let draggingKey = $state<string | null>(null);
-  let dragOriginX = 0;
-  let dragOriginY = 0;
-  let dragStartClientX = 0;
-  let dragStartClientY = 0;
+  // Flow canvas state & theme sync
+  function detectColorMode(): "light" | "dark" {
+    if (typeof document !== "undefined") {
+      const attr = document.documentElement.dataset.theme;
+      if (attr === "dark" || attr === "light") return attr;
+    }
+    if (
+      typeof window !== "undefined" &&
+      window.matchMedia?.("(prefers-color-scheme: dark)").matches
+    ) {
+      return "dark";
+    }
+    return "light";
+  }
 
-  // Imperative refs for context menu & edge pill focus (non-$state to avoid mutation warnings)
-  let stepNameInput: HTMLInputElement | undefined = undefined;
-  let newEdgeToSelect: HTMLSelectElement | undefined = undefined;
+  let colorMode = $state<"light" | "dark">(detectColorMode());
+  let selectedEdgeIndex = $state<number | null>(null);
+  let finishPosOverride = $state<{ x: number; y: number } | null>(null);
+  let canvasSessionKey = $state(0);
+  let flowNodes = $state.raw<Node[]>([]);
+  let flowEdges = $state.raw<Edge[]>([]);
+
+  $effect(() => {
+    if (typeof document === "undefined") return;
+    const syncTheme = () => {
+      colorMode = detectColorMode();
+    };
+    syncTheme();
+    const observer = new MutationObserver(syncTheme);
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme"],
+    });
+    const mql = window.matchMedia?.("(prefers-color-scheme: dark)");
+    mql?.addEventListener?.("change", syncTheme);
+    return () => {
+      observer.disconnect();
+      mql?.removeEventListener?.("change", syncTheme);
+    };
+  });
+
+  function resolveCssColor(varName: string, fallback: string): string {
+    if (typeof document === "undefined") return fallback;
+    const value = getComputedStyle(document.documentElement)
+      .getPropertyValue(varName)
+      .trim();
+    return value || fallback;
+  }
+
+  const markerColors = $derived.by(() => {
+    const isDark = colorMode === "dark";
+    return {
+      default: resolveCssColor("--edge-default", isDark ? "#8a92a4" : "#979ba6"),
+      active: resolveCssColor("--edge-active", isDark ? "#3b82f6" : "#1c50b8"),
+      handoff: resolveCssColor("--edge-handoff", isDark ? "#eab308" : "#c46a0c"),
+      failed: resolveCssColor("--danger-text", isDark ? "#f4716c" : "#b8221e"),
+    };
+  });
+
+  // Imperative refs for context menu & edge pill focus
+  let stepNameInput = $state<HTMLInputElement | undefined>(undefined);
+  let newEdgeToSelect = $state<HTMLSelectElement | undefined>(undefined);
   let edgeMaxInputs: Record<number, HTMLInputElement | undefined> = {};
 
   const activeIssues = $derived(issues.filter((i) => !i.archived_at));
@@ -336,6 +438,60 @@
   const selectedStep = $derived(
     selectedStepIndex >= 0 ? draft.steps[selectedStepIndex] : draft.steps[0] ?? null,
   );
+
+  function projectName(id: string | null | undefined): string {
+    if (!id) return "Any project";
+    return projects.find((p) => p.id === id)?.name ?? id;
+  }
+
+  const filteredWorkflows = $derived.by(() => {
+    const q = workflowSearch.trim().toLowerCase();
+    if (!q) return workflows;
+    return workflows.filter((wf) => {
+      const proj = wf.workflow.project_id
+        ? projectName(wf.workflow.project_id).toLowerCase()
+        : "";
+      return (
+        wf.workflow.name.toLowerCase().includes(q) ||
+        wf.workflow.description.toLowerCase().includes(q) ||
+        (wf.workflow.trigger_state ?? "").toLowerCase().includes(q) ||
+        proj.includes(q)
+      );
+    });
+  });
+
+  const workflowRunStats = $derived.by(() => {
+    const map = new Map<string, WorkflowRunRollup>();
+    for (const r of workflowRuns) {
+      let entry = map.get(r.workflow_id);
+      if (!entry) {
+        entry = {
+          total: 0,
+          active: 0,
+          waiting: 0,
+          latestStartedAt: -1,
+          latestStatus: null,
+        };
+        map.set(r.workflow_id, entry);
+      }
+      entry.total += 1;
+      if (r.status === "waiting") {
+        entry.waiting += 1;
+        entry.active += 1;
+      } else if (
+        r.status === "running" ||
+        r.status === "paused_max_loops" ||
+        r.status === "paused_budget"
+      ) {
+        entry.active += 1;
+      }
+      if (r.started_at >= entry.latestStartedAt) {
+        entry.latestStartedAt = r.started_at;
+        entry.latestStatus = r.status;
+      }
+    }
+    return map;
+  });
 
   const visibleRuns = $derived(
     runScope === "workflow" && draft.id
@@ -385,26 +541,18 @@
       activeRunForCanvas.steps_runs.some((r) => r.via_edge_id !== null),
   );
 
-  const canvasBounds = $derived.by(() => {
-    let maxX = 820;
-    let maxY = 390;
-    for (const step of canvasDraft.steps) {
-      if (step.pos_x + NODE_WIDTH + 140 > maxX) {
-        maxX = step.pos_x + NODE_WIDTH + 140;
-      }
-      if (step.pos_y + NODE_HEIGHT + 120 > maxY) {
-        maxY = step.pos_y + NODE_HEIGHT + 120;
-      }
-    }
-    return { width: maxX, height: maxY };
-  });
+  const canvasViewKey = $derived(
+    showingReadOnlyRunPreview
+      ? `preview:${canvasDraft.id ?? "run"}`
+      : `edit:${canvasSessionKey}`,
+  );
 
   function stepByKey(key: string): DraftStep | undefined {
     return draft.steps.find((s) => s.step_key === key);
   }
 
-  function canvasStepByKey(key: string): DraftStep | undefined {
-    return canvasDraft.steps.find((s) => s.step_key === key);
+  function stepByUid(uid: string): DraftStep | undefined {
+    return draft.steps.find((s) => s._uid === uid);
   }
 
   function stepRunsFor(stepKey: string): Run[] {
@@ -497,220 +645,318 @@
     return count;
   }
 
-  const computedEdges = $derived.by((): ComputedEdge[] => {
-    const pairCounts = new Map<string, number>();
-    const pairSeen = new Map<string, number>();
-    const terminalCounts = new Map<string, number>();
-    const terminalSeen = new Map<string, number>();
+  function handleStepDoubleClick(stepKey: string): void {
+    if (!showingReadOnlyRunPreview) {
+      void focusStepNameInput(stepKey);
+    }
+  }
 
-    for (const edge of canvasDraft.edges) {
-      if (!edge.to_step) {
-        terminalCounts.set(
-          edge.from_step,
-          (terminalCounts.get(edge.from_step) ?? 0) + 1,
-        );
-      } else {
-        const key = `${edge.from_step}->${edge.to_step}`;
-        pairCounts.set(key, (pairCounts.get(key) ?? 0) + 1);
+  function handleEdgePillClick(edgeIndex: number): void {
+    selectedEdgeIndex = edgeIndex;
+    if (!showingReadOnlyRunPreview) {
+      void focusEdgeMaxInput(edgeIndex);
+    }
+  }
+
+  let lastFlowViewKey = "";
+
+  $effect.pre(() => {
+    const viewKey = canvasViewKey;
+    const readOnly = showingReadOnlyRunPreview;
+    const activeRun = activeRunForCanvas;
+    const anyTraversed = hasAnyTraversedEdge;
+    const colors = markerColors;
+    const selStepKey = selectedStepKey;
+    const selEdgeIdx = selectedEdgeIndex;
+    const finishOverride = readOnly ? null : finishPosOverride;
+
+    const prevNodes =
+      viewKey === lastFlowViewKey ? untrack(() => flowNodes) : [];
+    lastFlowViewKey = viewKey;
+    const prevById = new Map<string, Node>();
+    for (const pn of prevNodes) {
+      prevById.set(pn.id, pn);
+    }
+
+    const firstStepByKey = new Map<string, DraftStep>();
+    for (const step of canvasDraft.steps) {
+      if (step.step_key && !firstStepByKey.has(step.step_key)) {
+        firstStepByKey.set(step.step_key, step);
       }
     }
 
-    const result: ComputedEdge[] = [];
+    const terminalSources: DraftStep[] = [];
+    let anyFinishTraversed = false;
+    for (const edge of canvasDraft.edges) {
+      if (!edge.to_step) {
+        const src = firstStepByKey.get(edge.from_step);
+        if (src) {
+          terminalSources.push(src);
+          if (activeRun && edgeUsedCount(edge) > 0) {
+            anyFinishTraversed = true;
+          }
+        }
+      }
+    }
+
+    const showFinishNode =
+      terminalSources.length > 0 || (!readOnly && canvasDraft.steps.length > 0);
+
+    let finishPos = { x: 640, y: 157 };
+    if (finishOverride) {
+      finishPos = finishOverride;
+    } else if (canvasDraft.steps.length > 0) {
+      const maxStepX = canvasDraft.steps.reduce(
+        (acc, s) => Math.max(acc, s.pos_x),
+        60,
+      );
+      const refSteps =
+        terminalSources.length > 0 ? terminalSources : canvasDraft.steps;
+      const avgY =
+        refSteps.reduce((acc, s) => acc + s.pos_y, 0) / refSteps.length;
+      finishPos = {
+        x: Math.round(maxStepX + NODE_WIDTH + 116),
+        y: Math.round(avgY + (NODE_HEIGHT - 34) / 2),
+      };
+    }
+
+    const nextNodes: Node[] = canvasDraft.steps.map((step) => {
+      const prev = prevById.get(step._uid);
+      const isSelected = !readOnly && selStepKey === step.step_key;
+      const runState = stepVisualState(step.step_key);
+      const metrics = stepMetrics(step.step_key);
+      const data: WorkflowStepNodeData = {
+        stepKey: step.step_key,
+        name: step.name,
+        stepKind: step.step_kind,
+        checkLabel: checkPresetLabel(step.check_kind),
+        subWorkflowLabel: step.sub_workflow_id
+          ? workflowName(step.sub_workflow_id)
+          : "Select target workflow",
+        agentName: step.agent_name,
+        enterState: step.enter_state,
+        isEntry: step.is_entry,
+        isSelected,
+        readOnly,
+        runState,
+        metrics,
+        onDoubleClick: handleStepDoubleClick,
+      };
+
+      return {
+        id: step._uid,
+        type: "workflowStep",
+        position: prev?.dragging
+          ? prev.position
+          : { x: step.pos_x, y: step.pos_y },
+        data,
+        selected: isSelected,
+        draggable: !readOnly,
+        connectable: !readOnly,
+        selectable: true,
+        deletable: false,
+        initialWidth: NODE_WIDTH,
+        initialHeight: NODE_HEIGHT,
+        measured: prev?.measured,
+        dragging: prev?.dragging,
+        ariaLabel: step.name || step.step_key || "Workflow step",
+      };
+    });
+
+    if (showFinishNode) {
+      const prevFinish = prevById.get(FINISH_NODE_ID);
+      const finishCompleted =
+        activeRun?.workflow_run.status === "completed" || anyFinishTraversed;
+      const finishData: WorkflowFinishNodeData = {
+        completed: finishCompleted,
+        dimmed: anyTraversed && !finishCompleted,
+        readOnly,
+      };
+      nextNodes.push({
+        id: FINISH_NODE_ID,
+        type: "workflowFinish",
+        position: prevFinish?.dragging ? prevFinish.position : finishPos,
+        data: finishData,
+        selected: false,
+        draggable: !readOnly,
+        connectable: !readOnly,
+        selectable: false,
+        deletable: false,
+        initialWidth: 94,
+        initialHeight: 34,
+        measured: prevFinish?.measured,
+        dragging: prevFinish?.dragging,
+        ariaLabel: "Finish",
+      });
+    }
+
+    interface ResolvedEdgeEntry {
+      index: number;
+      edge: DraftEdge;
+      from: DraftStep;
+      to: DraftStep | null;
+      targetId: string;
+      isLoopBack: boolean;
+      span: number;
+    }
+
+    const resolvedEntries: ResolvedEdgeEntry[] = [];
+    const forwardPairCounts = new Map<string, number>();
+
     for (let index = 0; index < canvasDraft.edges.length; index++) {
       const edge = canvasDraft.edges[index];
-      const from = canvasStepByKey(edge.from_step);
+      const from = firstStepByKey.get(edge.from_step);
       if (!from) continue;
 
+      let to: DraftStep | null = null;
+      let targetId = FINISH_NODE_ID;
+      if (edge.to_step) {
+        to = firstStepByKey.get(edge.to_step) ?? null;
+        if (!to) continue;
+        targetId = to._uid;
+      } else if (!showFinishNode) {
+        continue;
+      }
+
+      const isLoopBack =
+        to !== null &&
+        (from._uid === to._uid ||
+          to.pos_x <= from.pos_x ||
+          edge.on_outcome === "changes_requested");
+
+      if (!isLoopBack) {
+        const pairKey = `${from._uid}->${targetId}`;
+        forwardPairCounts.set(pairKey, (forwardPairCounts.get(pairKey) ?? 0) + 1);
+      }
+
+      resolvedEntries.push({
+        index,
+        edge,
+        from,
+        to,
+        targetId,
+        isLoopBack,
+        span: to ? Math.abs(from.pos_x - to.pos_x) : 0,
+      });
+    }
+
+    // Sort loop-back edges by horizontal span so shorter inner loops sit above wider outer loops
+    const loopLaneByIndex = new Map<number, number>();
+    const loopEntries = resolvedEntries
+      .filter((entry) => entry.isLoopBack)
+      .sort((a, b) => a.span - b.span || a.index - b.index);
+    loopEntries.forEach((entry, lane) => {
+      loopLaneByIndex.set(entry.index, lane);
+    });
+
+    const forwardPairSeen = new Map<string, number>();
+    const nextEdges: Edge[] = [];
+
+    for (const entry of resolvedEntries) {
+      const { index, edge, from, targetId, isLoopBack } = entry;
       const usedCount = edgeUsedCount(edge);
       const maxCount = parseMaxTraversals(edge.max_traversals);
-      const traversed = activeRunForCanvas !== null && usedCount > 0;
+      const traversed = activeRun !== null && usedCount > 0;
       const exhausted =
-        maxCount !== null && activeRunForCanvas !== null && usedCount >= maxCount;
+        maxCount !== null && activeRun !== null && usedCount >= maxCount;
       const limitLabel =
         maxCount !== null
-          ? activeRunForCanvas
+          ? activeRun
             ? `${usedCount}/${maxCount}`
             : `max ${maxCount}`
           : traversed
             ? `×${usedCount}`
             : null;
 
-      let colorClass = "default";
-      let markerId = "wf-arrow-default";
-      if (edge.on_outcome === "changes_requested") {
+      let colorClass: EdgeColorClass = "default";
+      let markerColor = colors.default;
+      if (isLoopBack) {
+        if (edge.on_outcome === "failed") {
+          colorClass = "failed";
+          markerColor = colors.failed;
+        } else {
+          colorClass = "changes_requested";
+          markerColor = colors.handoff;
+        }
+      } else if (edge.on_outcome === "changes_requested") {
         colorClass = "changes_requested";
-        markerId = "wf-arrow-handoff";
+        markerColor = colors.handoff;
       } else if (edge.on_outcome === "failed") {
         colorClass = "failed";
-        markerId = "wf-arrow-failed";
+        markerColor = colors.failed;
       } else if (edge.on_outcome === "approved" || edge.on_outcome === "done") {
         colorClass = edge.on_outcome;
-        markerId = "wf-arrow-active";
+        markerColor = colors.active;
+      } else if (traversed) {
+        colorClass = "active";
+        markerColor = colors.active;
       }
 
-      if (!edge.to_step) {
-        const tTotal = terminalCounts.get(edge.from_step) ?? 1;
-        const tIdx = terminalSeen.get(edge.from_step) ?? 0;
-        terminalSeen.set(edge.from_step, tIdx + 1);
-
-        const isHandoffStyle = edge.on_outcome === "changes_requested";
-        const limitClass = exhausted
-          ? "exhausted"
-          : traversed
-            ? isHandoffStyle
-              ? "handoff"
-              : "active"
-            : activeRunForCanvas && maxCount !== null
-              ? "idle"
-              : "";
-
-        const x1 = from.pos_x + NODE_WIDTH;
-        const y1 = from.pos_y + NODE_HEIGHT / 2 + (tIdx - (tTotal - 1) / 2) * 18;
-        const tx = x1 + 88;
-        const ty = from.pos_y + NODE_HEIGHT / 2 + (tIdx - (tTotal - 1) / 2) * 44;
-        const c1x = x1 + 36;
-        const c2x = tx - 36;
-        const path = `M ${x1} ${y1} C ${c1x} ${y1}, ${c2x} ${ty}, ${tx} ${ty}`;
-        result.push({
-          index,
-          edge,
-          path,
-          labelX: (x1 + tx) / 2,
-          labelY: (y1 + ty) / 2 - 14,
-          isLoopBack: false,
-          markerId,
-          colorClass,
-          terminalX: tx + 6,
-          terminalY: ty - 12,
-          usedCount,
-          maxCount,
-          limitLabel,
-          limitClass,
-          traversed,
-          exhausted,
-        });
-        continue;
+      const isHandoffStyle =
+        isLoopBack || edge.on_outcome === "changes_requested";
+      let limitClass: EdgeLimitClass = "";
+      if (exhausted) {
+        limitClass = "exhausted";
+      } else if (traversed) {
+        limitClass = isHandoffStyle ? "handoff" : "active";
+      } else if (activeRun && maxCount !== null) {
+        limitClass = "idle";
       }
 
-      const to = canvasStepByKey(edge.to_step);
-      if (!to) continue;
-
-      const pairKey = `${edge.from_step}->${edge.to_step}`;
-      const total = pairCounts.get(pairKey) ?? 1;
-      const seen = pairSeen.get(pairKey) ?? 0;
-      pairSeen.set(pairKey, seen + 1);
-      const offset = (seen - (total - 1) / 2) * 24;
-
-      if (edge.from_step === edge.to_step) {
-        // Self-loop over the top of the node
-        const x1 = from.pos_x + NODE_WIDTH * 0.72;
-        const x2 = from.pos_x + NODE_WIDTH * 0.28;
-        const y = from.pos_y;
-        const arch = 54 + seen * 22;
-        const path = `M ${x1} ${y} C ${x1} ${y - arch}, ${x2} ${y - arch}, ${x2} ${y - 2}`;
-        const limitClass = exhausted
-          ? "exhausted"
-          : traversed
-            ? "handoff"
-            : activeRunForCanvas && maxCount !== null
-              ? "idle"
-              : "";
-        result.push({
-          index,
-          edge,
-          path,
-          labelX: from.pos_x + NODE_WIDTH / 2,
-          labelY: y - arch * 0.78,
-          isLoopBack: true,
-          markerId:
-            edge.on_outcome === "failed" ? "wf-arrow-failed" : "wf-arrow-handoff",
-          colorClass:
-            edge.on_outcome === "failed" ? "failed" : "changes_requested",
-          terminalX: null,
-          terminalY: null,
-          usedCount,
-          maxCount,
-          limitLabel,
-          limitClass,
-          traversed,
-          exhausted,
-        });
-        continue;
+      let parallelOffset = 0;
+      if (!isLoopBack) {
+        const pairKey = `${from._uid}->${targetId}`;
+        const total = forwardPairCounts.get(pairKey) ?? 1;
+        const seen = forwardPairSeen.get(pairKey) ?? 0;
+        forwardPairSeen.set(pairKey, seen + 1);
+        if (total > 1) {
+          parallelOffset = (seen - (total - 1) / 2) * 32;
+        }
       }
 
-      const isLoopBack =
-        to.pos_x <= from.pos_x || edge.on_outcome === "changes_requested";
+      const isSelected = !readOnly && selEdgeIdx === index;
+      const edgeData: WorkflowEdgeData = {
+        edgeIndex: index,
+        primaryText: edge.label || edge.on_outcome,
+        onOutcome: edge.on_outcome,
+        setState: edge.set_state,
+        colorClass,
+        isLoopBack,
+        loopLane: loopLaneByIndex.get(index) ?? 0,
+        parallelOffset,
+        limitLabel,
+        limitClass,
+        traversed,
+        dimmed: anyTraversed && !traversed,
+        readOnly,
+        isSelected,
+        onEditEdge: handleEdgePillClick,
+      };
 
-      if (isLoopBack) {
-        const x1 = from.pos_x + NODE_WIDTH / 2 + offset * 0.6;
-        const y1 = from.pos_y + NODE_HEIGHT;
-        const x2 = to.pos_x + NODE_WIDTH / 2 + offset * 0.6;
-        const y2 = to.pos_y + NODE_HEIGHT + 2;
-        const drop = 56 + seen * 26 + Math.min(40, Math.abs(from.pos_x - to.pos_x) * 0.08);
-        const lowY = Math.max(y1, y2) + drop;
-        const path = `M ${x1} ${y1} C ${x1} ${lowY}, ${x2} ${lowY}, ${x2} ${y2}`;
-        const limitClass = exhausted
-          ? "exhausted"
-          : traversed
-            ? "handoff"
-            : activeRunForCanvas && maxCount !== null
-              ? "idle"
-              : "";
-        result.push({
-          index,
-          edge,
-          path,
-          labelX: (x1 + x2) / 2,
-          labelY: lowY - 22,
-          isLoopBack: true,
-          markerId:
-            edge.on_outcome === "failed" ? "wf-arrow-failed" : "wf-arrow-handoff",
-          colorClass:
-            edge.on_outcome === "failed" ? "failed" : "changes_requested",
-          terminalX: null,
-          terminalY: null,
-          usedCount,
-          maxCount,
-          limitLabel,
-          limitClass,
-          traversed,
-          exhausted,
-        });
-      } else {
-        const x1 = from.pos_x + NODE_WIDTH;
-        const y1 = from.pos_y + NODE_HEIGHT / 2 + offset;
-        const x2 = to.pos_x - 2;
-        const y2 = to.pos_y + NODE_HEIGHT / 2 + offset;
-        const dx = Math.max(48, Math.abs(x2 - x1) * 0.45);
-        const path = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
-        const limitClass = exhausted
-          ? "exhausted"
-          : traversed
-            ? "active"
-            : activeRunForCanvas && maxCount !== null
-              ? "idle"
-              : "";
-        result.push({
-          index,
-          edge,
-          path,
-          labelX: (x1 + x2) / 2,
-          labelY: (y1 + y2) / 2 - 14,
-          isLoopBack: false,
-          markerId: traversed && edge.on_outcome !== "failed" ? "wf-arrow-active" : markerId,
-          colorClass: traversed && colorClass === "default" ? "active" : colorClass,
-          terminalX: null,
-          terminalY: null,
-          usedCount,
-          maxCount,
-          limitLabel,
-          limitClass,
-          traversed,
-          exhausted,
-        });
-      }
+      nextEdges.push({
+        id: edge.id ? `wf_edge_${index}_${edge.id}` : `wf_edge_${index}`,
+        type: "workflowEdge",
+        source: from._uid,
+        target: targetId,
+        sourceHandle: isLoopBack ? "bottom-source" : "right-source",
+        targetHandle: isLoopBack ? "bottom-target" : "left-target",
+        data: edgeData,
+        selected: isSelected,
+        selectable: !readOnly,
+        deletable: false,
+        zIndex: isSelected ? 20 : traversed ? 12 : isLoopBack ? 6 : 2,
+        markerEnd: {
+          type: MarkerType.ArrowClosed,
+          width: 16,
+          height: 16,
+          color: markerColor,
+        },
+        ariaLabel: `Edge ${from.step_key} to ${edge.to_step || "Finish"} on ${edge.on_outcome}`,
+      });
     }
-    return result;
+
+    flowNodes = nextNodes;
+    flowEdges = nextEdges;
   });
 
   function findWorkflowDetail(id: string): WorkflowDetail | undefined {
@@ -745,10 +991,23 @@
     return `${found.from_step}→${found.to_step || "Finish"} (${found.on_outcome})`;
   }
 
-  function applyDraft(next: DraftWorkflow): void {
+  function openInspector(tab: InspectorTab): void {
+    inspectorTab = tab;
+    inspectorOpen = true;
+  }
+
+  function applyDraft(
+    next: DraftWorkflow,
+    options?: { preserveViewport?: boolean },
+  ): void {
     draft = next;
     lastSavedSnapshot = draftSnapshot(next);
     confirmSwitchWorkflow = false;
+    selectedEdgeIndex = null;
+    if (!options?.preserveViewport) {
+      finishPosOverride = null;
+      canvasSessionKey += 1;
+    }
     selectedStepKey = next.steps.some((s) => s.step_key === selectedStepKey)
       ? selectedStepKey
       : (next.steps[0]?.step_key ?? "");
@@ -794,8 +1053,25 @@
     selectedStepKey = "implement";
     newEdgeFrom = "implement";
     newEdgeTo = "";
+    if (inspectorTab === "runs") {
+      inspectorTab = "step";
+    }
     lastSyncedWfId = null;
     onSelectWorkflow?.(null);
+  }
+
+  function revertDraft(): void {
+    confirmDelete = false;
+    error = "";
+    notice = "";
+    if (draft.id) {
+      const saved = findWorkflowDetail(draft.id);
+      if (saved) {
+        applyDraft(detailToDraft(saved));
+        return;
+      }
+    }
+    applyDraft(makeNewWorkflow());
   }
 
   function resetInspectedRunState(): void {
@@ -804,6 +1080,9 @@
     issueComments = {};
     signalComment = "";
     confirmSwitchWorkflow = false;
+    if (inspectorTab === "runs") {
+      inspectorTab = "step";
+    }
   }
 
   function clearInspectedRun(): void {
@@ -944,6 +1223,9 @@
     lastSyncedRunId = runId;
     onSelectWorkflowRun?.(runId);
     await loadWorkflowRun(runId);
+    if (wfRunDetail) {
+      inspectorTab = "runs";
+    }
   }
 
   let initialized = false;
@@ -962,7 +1244,9 @@
         await loadAll(targetRunId ? null : targetWfId !== null ? targetWfId : undefined);
         if (targetRunId) {
           await loadWorkflowRun(targetRunId);
-          if (!wfRunDetail && draft.id === null && workflows.length > 0) {
+          if (wfRunDetail) {
+            inspectorTab = "runs";
+          } else if (draft.id === null && workflows.length > 0) {
             applyDraft(detailToDraft(workflows[0]));
           }
         } else if (targetWfId && draft.id !== targetWfId) {
@@ -1094,7 +1378,7 @@
       const saved = draft.id
         ? await api<WorkflowDetail>("PUT", `/workflows/${draft.id}`, payload)
         : await api<WorkflowDetail>("POST", "/workflows", payload);
-      applyDraft(detailToDraft(saved));
+      applyDraft(detailToDraft(saved, draft.steps), { preserveViewport: true });
       workflows = workflows.some((w) => w.workflow.id === saved.workflow.id)
         ? workflows.map((w) => (w.workflow.id === saved.workflow.id ? saved : w))
         : [...workflows, saved];
@@ -1243,7 +1527,9 @@
       key = `step_${n}`;
     }
     const maxX = draft.steps.reduce((acc, s) => Math.max(acc, s.pos_x), 40);
+    const nextX = maxX + 272;
     draft.steps.push({
+      _uid: nextStepUid(),
       step_key: key,
       name: `Step ${n}`,
       step_kind: "agent",
@@ -1253,10 +1539,18 @@
       prompt_template: "Process {{issue.id}}: {{issue.title}}",
       enter_state: "",
       is_entry: draft.steps.length === 0,
-      pos_x: maxX + 260,
+      pos_x: nextX,
       pos_y: 120,
     });
+    if (finishPosOverride && finishPosOverride.x < nextX + NODE_WIDTH + 60) {
+      finishPosOverride = {
+        x: nextX + NODE_WIDTH + 116,
+        y: finishPosOverride.y,
+      };
+    }
     selectedStepKey = key;
+    selectedEdgeIndex = null;
+    openInspector("step");
   }
 
   function addCheckStep(): void {
@@ -1268,7 +1562,9 @@
       key = `check_${n}`;
     }
     const maxX = draft.steps.reduce((acc, s) => Math.max(acc, s.pos_x), 40);
+    const nextX = maxX + 272;
     draft.steps.push({
+      _uid: nextStepUid(),
       step_key: key,
       name: "Check PR",
       step_kind: "check",
@@ -1278,10 +1574,18 @@
       prompt_template: "",
       enter_state: "",
       is_entry: draft.steps.length === 0,
-      pos_x: maxX + 260,
+      pos_x: nextX,
       pos_y: 120,
     });
+    if (finishPosOverride && finishPosOverride.x < nextX + NODE_WIDTH + 60) {
+      finishPosOverride = {
+        x: nextX + NODE_WIDTH + 116,
+        y: finishPosOverride.y,
+      };
+    }
     selectedStepKey = key;
+    selectedEdgeIndex = null;
+    openInspector("step");
   }
 
   function removeStep(stepKey: string): void {
@@ -1347,6 +1651,11 @@
 
   function removeEdge(index: number): void {
     draft.edges = draft.edges.filter((_, idx) => idx !== index);
+    if (selectedEdgeIndex === index) {
+      selectedEdgeIndex = null;
+    } else if (selectedEdgeIndex !== null && selectedEdgeIndex > index) {
+      selectedEdgeIndex -= 1;
+    }
   }
 
   function updateEdgeMax(index: number, raw: string): void {
@@ -1355,13 +1664,34 @@
     edge.max_traversals = raw;
   }
 
-  function focusEdgeMaxInput(index: number): void {
+  async function focusStepNameInput(stepKey: string): Promise<void> {
+    selectedStepKey = stepKey;
+    openInspector("step");
+    await tick();
+    stepNameInput?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    stepNameInput?.focus();
+  }
+
+  async function focusEdgeMaxInput(index: number): Promise<void> {
+    openInspector("edges");
+    await tick();
     const input = edgeMaxInputs[index];
     if (input) {
-      input.scrollIntoView({ behavior: "smooth", block: "center" });
+      input.scrollIntoView({ behavior: "smooth", block: "nearest" });
       input.focus();
       input.select();
     }
+  }
+
+  async function focusNewEdgeFromStep(stepKey: string): Promise<void> {
+    newEdgeFrom = stepKey;
+    openInspector("edges");
+    await tick();
+    newEdgeToSelect?.scrollIntoView({
+      behavior: "smooth",
+      block: "nearest",
+    });
+    newEdgeToSelect?.focus();
   }
 
   function openNodeMenu(event: MouseEvent, step: DraftStep): void {
@@ -1371,9 +1701,7 @@
       {
         label: "Edit Step",
         action: () => {
-          selectedStepKey = step.step_key;
-          stepNameInput?.scrollIntoView({ behavior: "smooth", block: "center" });
-          stepNameInput?.focus();
+          void focusStepNameInput(step.step_key);
         },
       },
       {
@@ -1404,12 +1732,7 @@
       {
         label: "Add Outgoing Edge from Here",
         action: () => {
-          newEdgeFrom = step.step_key;
-          newEdgeToSelect?.scrollIntoView({
-            behavior: "smooth",
-            block: "center",
-          });
-          newEdgeToSelect?.focus();
+          void focusNewEdgeFromStep(step.step_key);
         },
       },
       { sep: true },
@@ -1423,921 +1746,392 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Pointer dragging for canvas nodes
+  // SvelteFlow interaction handlers
   // ---------------------------------------------------------------------------
-  function onNodePointerDown(event: PointerEvent, step: DraftStep): void {
+  function commitNodePosition(nodeId: string, x: number, y: number): void {
     if (showingReadOnlyRunPreview) return;
-    if (event.button !== 0) return;
-    const target = event.target as HTMLElement | null;
-    if (target?.closest("button, input, select, textarea")) return;
-
-    selectedStepKey = step.step_key;
-    draggingKey = step.step_key;
-    dragOriginX = step.pos_x;
-    dragOriginY = step.pos_y;
-    dragStartClientX = event.clientX;
-    dragStartClientY = event.clientY;
-    (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
-  }
-
-  function onNodePointerMove(event: PointerEvent, step: DraftStep): void {
-    if (draggingKey !== step.step_key) return;
-    const dx = event.clientX - dragStartClientX;
-    const dy = event.clientY - dragStartClientY;
-    step.pos_x = Math.max(12, Math.round(dragOriginX + dx));
-    step.pos_y = Math.max(12, Math.round(dragOriginY + dy));
-  }
-
-  function onNodePointerUp(event: PointerEvent, step: DraftStep): void {
-    if (draggingKey !== step.step_key) return;
-    draggingKey = null;
-    const el = event.currentTarget as HTMLElement;
-    if (el.hasPointerCapture(event.pointerId)) {
-      el.releasePointerCapture(event.pointerId);
+    const rx = Math.round(x);
+    const ry = Math.round(y);
+    if (nodeId === FINISH_NODE_ID) {
+      finishPosOverride = { x: rx, y: ry };
+      return;
     }
+    const step = stepByUid(nodeId);
+    if (step) {
+      step.pos_x = rx;
+      step.pos_y = ry;
+    }
+  }
+
+  function handleFlowNodesChange(changes: NodeChangeset<Node>): void {
+    if (showingReadOnlyRunPreview) return;
+    for (const change of changes.getByType("position")) {
+      if (change.position && !change.dragging) {
+        commitNodePosition(change.id, change.position.x, change.position.y);
+      }
+    }
+  }
+
+  function handleFlowNodeClick({ node }: { node: Node }): void {
+    if (node.id === FINISH_NODE_ID) return;
+    selectedEdgeIndex = null;
+    const step = canvasDraft.steps.find((s) => s._uid === node.id);
+    if (!step) return;
+    if (!showingReadOnlyRunPreview) {
+      selectedStepKey = step.step_key;
+      if (inspectorTab !== "step") {
+        inspectorTab = "step";
+      }
+    }
+  }
+
+  function handleFlowNodeDragStart({
+    targetNode,
+  }: {
+    targetNode: Node | null;
+  }): void {
+    if (showingReadOnlyRunPreview || !targetNode) return;
+    if (targetNode.id === FINISH_NODE_ID) return;
+    const step = stepByUid(targetNode.id);
+    if (step) {
+      selectedStepKey = step.step_key;
+      selectedEdgeIndex = null;
+    }
+  }
+
+  function handleFlowNodeDragStop({ nodes }: { nodes: Node[] }): void {
+    if (showingReadOnlyRunPreview) return;
+    for (const n of nodes) {
+      commitNodePosition(n.id, n.position.x, n.position.y);
+    }
+  }
+
+  function handleFlowNodeContextMenu({
+    node,
+    event,
+  }: {
+    node: Node;
+    event: MouseEvent;
+  }): void {
+    if (showingReadOnlyRunPreview || node.id === FINISH_NODE_ID) return;
+    const step = stepByUid(node.id);
+    if (step) {
+      openNodeMenu(event, step);
+    }
+  }
+
+  function handleFlowEdgeClick({ edge }: { edge: Edge }): void {
+    const data = edge.data as WorkflowEdgeData | undefined;
+    if (!data) return;
+    selectedEdgeIndex = data.edgeIndex;
+    if (!showingReadOnlyRunPreview) {
+      void focusEdgeMaxInput(data.edgeIndex);
+    }
+  }
+
+  function handleFlowEdgeContextMenu({
+    edge,
+    event,
+  }: {
+    edge: Edge;
+    event: MouseEvent;
+  }): void {
+    if (showingReadOnlyRunPreview) return;
+    const data = edge.data as WorkflowEdgeData | undefined;
+    if (!data) return;
+    const idx = data.edgeIndex;
+    const draftEdge = draft.edges[idx];
+    if (!draftEdge) return;
+    selectedEdgeIndex = idx;
+    const header = `${draftEdge.from_step} → ${draftEdge.to_step || "Finish"}`;
+    openContextMenu(event, header, [
+      {
+        label: "Edit Max Traversals",
+        action: () => {
+          void focusEdgeMaxInput(idx);
+        },
+      },
+      { sep: true },
+      {
+        label: "Remove Edge",
+        danger: true,
+        action: () => removeEdge(idx),
+      },
+    ]);
+  }
+
+  function handleFlowPaneClick(): void {
+    selectedEdgeIndex = null;
+  }
+
+  function handleBeforeConnect(connection: Connection): false {
+    if (showingReadOnlyRunPreview) return false;
+    const fromStep = stepByUid(connection.source);
+    if (!fromStep) return false;
+
+    const toStep =
+      connection.target === FINISH_NODE_ID
+        ? null
+        : (stepByUid(connection.target) ?? null);
+    if (connection.target !== FINISH_NODE_ID && !toStep) return false;
+
+    const isBottomLoop =
+      connection.sourceHandle === "bottom-source" ||
+      connection.targetHandle === "bottom-target" ||
+      (toStep !== null &&
+        (toStep._uid === fromStep._uid || toStep.pos_x <= fromStep.pos_x));
+
+    let outcome: RunOutcome = "done";
+    if (isBottomLoop && toStep !== null) {
+      outcome = "changes_requested";
+    } else if (toStep === null) {
+      outcome =
+        fromStep.step_kind === "wait" ||
+        fromStep.step_key.toLowerCase().includes("review")
+          ? "approved"
+          : "done";
+    }
+
+    draft.edges.push({
+      from_step: fromStep.step_key,
+      to_step: toStep ? toStep.step_key : "",
+      on_outcome: outcome,
+      set_state: "",
+      label: "",
+      max_traversals: isBottomLoop ? "3" : "",
+    });
+    selectedEdgeIndex = draft.edges.length - 1;
+    openInspector("edges");
+    return false;
   }
 </script>
 
-<div class="view">
-  {#if error}
-    <div class="error" role="alert">{error}</div>
-  {/if}
-  {#if notice}
-    <div class="notice">{notice}</div>
-  {/if}
+<div class="wf-workspace">
+  <!-- Left Sidebar: Workflows list + Recent Runs -->
+  <aside class="wf-rail" aria-label="Workflows sidebar">
+    <div class="wf-rail-head">
+      <div class="row" style="gap: 6px;">
+        <h2 class="wf-rail-title">Workflows</h2>
+        <span class="tab-badge">{workflows.length}</span>
+      </div>
+      <button
+        type="button"
+        class="small primary wf-new-btn"
+        onclick={startNewWorkflow}
+      >
+        + New
+      </button>
+    </div>
 
-  <!-- Toolbar -->
-  <div class="panel wf-toolbar">
-    <div class="between" style="gap: 10px;">
-      <div class="row" style="gap: 8px;">
-        <select
-          aria-label="Select workflow"
-          value={draft.id ?? "__new__"}
-          onchange={(e) => selectWorkflow(e.currentTarget.value)}
-        >
-          {#if draft.id === null}
-            <option value="__new__">{draft.name || "New workflow"} (unsaved)</option>
-          {/if}
-          {#each workflows as wf (wf.workflow.id)}
-            <option value={wf.workflow.id}>{wf.workflow.name}</option>
-          {/each}
-        </select>
-        <button onclick={startNewWorkflow}>+ New Workflow</button>
-        <button class="primary" onclick={saveWorkflow} disabled={saving}>
-          {saving ? "Saving…" : "Save Workflow"}
-        </button>
-        {#if draft.id}
-          {#if confirmDelete}
-            <span class="meta" style="color: var(--danger-text);">Delete?</span>
-            <button class="small danger" onclick={deleteWorkflow}>Confirm</button>
-            <button
-              class="small"
-              onclick={() => {
-                confirmDelete = false;
-              }}
-            >
-              Cancel
-            </button>
-          {:else}
-            <button
-              class="danger"
-              onclick={() => {
-                confirmDelete = true;
-              }}
-            >
-              Delete
-            </button>
-          {/if}
+    {#if workflows.length > 0 || workflowSearch.length > 0}
+      <div class="wf-search-wrap">
+        <input
+          type="search"
+          class="wf-search-input"
+          aria-label="Filter workflows"
+          placeholder="Filter workflows…"
+          bind:value={workflowSearch}
+        />
+        {#if workflowSearch}
+          <button
+            type="button"
+            class="ghost small wf-search-clear"
+            aria-label="Clear workflow filter"
+            onclick={() => {
+              workflowSearch = "";
+            }}
+          >
+            ×
+          </button>
         {/if}
       </div>
+    {/if}
 
-      <div class="row" style="gap: 8px;">
-        <select
-          aria-label="Issue to start workflow on"
-          bind:value={startIssueId}
-          style="max-width: 260px;"
-        >
-          {#if activeIssues.length === 0}
-            <option value="">No active issues</option>
-          {:else}
-            {#each activeIssues as issue (issue.id)}
-              <option value={issue.id}>{issue.id} · {issue.title}</option>
-            {/each}
-          {/if}
-        </select>
+    <div class="wf-cards-list">
+      {#if draft.id === null}
         <button
-          class="ok"
-          onclick={startOnIssue}
-          disabled={!draft.id || !startIssueId}
+          type="button"
+          class="card wf-card selected"
+          onclick={() => selectWorkflow("__new__")}
         >
-          Start on Issue
+          <div class="wf-card-top">
+            <span
+              class="wf-status-dot"
+              class:enabled={draft.enabled}
+              aria-hidden="true"
+            ></span>
+            <span class="wf-card-name">
+              {draft.name.trim() || "Untitled workflow"}
+            </span>
+            <span class="pill draft wf-mini-pill">New</span>
+          </div>
+          <div class="wf-card-meta">
+            <span class={draft.enabled ? "wf-state-on" : "wf-state-off"}>
+              {draft.enabled ? "Enabled" : "Disabled"}
+            </span>
+            <span>·</span>
+            <span class="mono">
+              {draft.steps.length} {draft.steps.length === 1 ? "step" : "steps"}
+            </span>
+            {#if draft.trigger_state}
+              <span>·</span>
+              <span class="mono">→ {draft.trigger_state}</span>
+            {/if}
+          </div>
         </button>
-      </div>
-    </div>
-  </div>
+      {/if}
 
-  <div class="workflows-layout">
-    <!-- Left column: Settings + Canvas + Step & Edge Editors -->
-    <div class="stack" style="gap: 14px; min-width: 0;">
-      <!-- Settings bar -->
-      <details class="panel fold" open={draft.id === null}>
-        <summary>Workflow settings · {draft.enabled ? "Enabled" : "Disabled"} · {draft.trigger_state || "Manual / trigger only"}</summary>
-        <div class="row" style="margin-top: 10px; gap: 10px; align-items: flex-end;">
-          <label class="field" style="flex: 2; min-width: 160px;">
-            <span>Name</span>
-            <input type="text" bind:value={draft.name} placeholder="Workflow name" />
-          </label>
-          <label class="field" style="min-width: 130px;">
-            <span>Trigger state</span>
-            <select bind:value={draft.trigger_state}>
-              <option value="">Manual / trigger only</option>
-              {#each ISSUE_STATES as st (st)}
-                <option value={st}>{st}</option>
-              {/each}
-            </select>
-          </label>
-          <label class="field" style="min-width: 130px;">
-            <span>Project scope</span>
-            <select bind:value={draft.project_id}>
-              <option value="">Any project</option>
-              {#each projects as proj (proj.id)}
-                <option value={proj.id}>{proj.name}</option>
-              {/each}
-            </select>
-          </label>
-          <label class="field" style="width: 86px;">
-            <span>Max loops</span>
-            <input type="number" min="1" step="1" bind:value={draft.max_loops} />
-          </label>
-          <label class="field" style="width: 112px;">
-            <span>Budget USD</span>
-            <input
-              type="number"
-              min="0"
-              step="0.01"
-              bind:value={draft.budget_usd}
-              placeholder="unlimited"
-            />
-          </label>
-          <label class="switch" style="padding-bottom: 7px;">
-            <input type="checkbox" bind:checked={draft.enabled} />
-            <span class="switch-track"></span>
-            <span>{draft.enabled ? "Enabled" : "Disabled"}</span>
-          </label>
-        </div>
-      </details>
-
-      <!-- Visual SVG + HTML Node-Graph Canvas -->
-      <div class="wf-canvas-panel">
-        {#if wfRunDetail}
-          {@const wr = wfRunDetail.workflow_run}
-          {@const isPaused =
-            wr.status === "paused_max_loops" || wr.status === "paused_budget"}
-          {@const isCancelable =
-            wr.status === "running" || wr.status === "waiting" || isPaused}
-          <div
-            class="wf-run-banner status-{wr.status}"
-            role="region"
-            aria-label="Inspecting workflow run {wr.id}"
+      {#if workflows.length === 0 && !loading}
+        <p class="meta wf-empty-note">
+          No saved workflows yet. Configure your steps on the canvas and save.
+        </p>
+      {:else if filteredWorkflows.length === 0}
+        <div class="wf-empty-note">
+          <p class="meta" style="margin: 0 0 6px;">
+            No workflows match “{workflowSearch}”.
+          </p>
+          <button
+            type="button"
+            class="small"
+            onclick={() => {
+              workflowSearch = "";
+            }}
           >
-            <div class="between" style="gap: 10px;">
-              <div class="row" style="gap: 7px;">
-                <span class="wf-run-banner-eyebrow">Inspecting Run</span>
-                <span class="mono" style="font-weight: 650;">{wr.id}</span>
-                <span class="pill {wr.status}">{wr.status}</span>
-                <span class="meta">{workflowName(wr.workflow_id)}</span>
-                {#if showingReadOnlyRunPreview}
+            Clear filter
+          </button>
+        </div>
+      {:else}
+        {#each filteredWorkflows as wf (wf.workflow.id)}
+          {@const isSelected = draft.id === wf.workflow.id}
+          {@const isPreviewed =
+            showingReadOnlyRunPreview &&
+            wfRunDetail?.workflow_run.workflow_id === wf.workflow.id}
+          {@const displayName = isSelected
+            ? draft.name.trim() || wf.workflow.name
+            : wf.workflow.name}
+          {@const isEnabled = isSelected ? draft.enabled : wf.workflow.enabled}
+          {@const stepCount = isSelected ? draft.steps.length : wf.steps.length}
+          {@const triggerState = isSelected
+            ? draft.trigger_state
+            : (wf.workflow.trigger_state ?? "")}
+          {@const runStats = workflowRunStats.get(wf.workflow.id)}
+          <button
+            type="button"
+            class="card wf-card"
+            class:selected={isSelected}
+            class:previewing={isPreviewed}
+            onclick={() => selectWorkflow(wf.workflow.id)}
+          >
+            <div class="wf-card-top">
+              <span
+                class="wf-status-dot"
+                class:enabled={isEnabled}
+                class:running={Boolean(runStats && runStats.active > 0)}
+                aria-hidden="true"
+              ></span>
+              <span class="wf-card-name">{displayName}</span>
+              {#if isSelected && dirty}
+                <span class="wf-dirty-pill" title="Unsaved changes">Edited</span>
+              {/if}
+            </div>
+
+            <div class="wf-card-meta">
+              <span class={isEnabled ? "wf-state-on" : "wf-state-off"}>
+                {isEnabled ? "Enabled" : "Disabled"}
+              </span>
+              <span>·</span>
+              <span class="mono">
+                {stepCount} {stepCount === 1 ? "step" : "steps"}
+              </span>
+              {#if triggerState}
+                <span>·</span>
+                <span class="mono" title="Trigger state">→ {triggerState}</span>
+              {/if}
+
+              {#if runStats && runStats.total > 0}
+                <span class="spacer"></span>
+                {#if runStats.waiting > 0}
+                  <span class="pill waiting wf-mini-pill">
+                    {runStats.waiting} waiting
+                  </span>
+                {:else if runStats.active > 0}
+                  <span class="pill running wf-mini-pill">
+                    {runStats.active} active
+                  </span>
+                {:else}
                   <span
-                    class="pill warn"
-                    title="Your unsaved draft edits are kept in the editor below"
+                    class="wf-run-count mono"
+                    title="Latest run: {runStats.latestStatus ?? 'unknown'}"
                   >
-                    Read-only preview
+                    <span
+                      class="wf-run-dot status-{runStats.latestStatus ?? 'none'}"
+                      aria-hidden="true"
+                    ></span>
+                    {runStats.total} {runStats.total === 1 ? "run" : "runs"}
                   </span>
                 {/if}
-              </div>
-              <div class="row" style="gap: 6px;">
-                {#if showingReadOnlyRunPreview}
-                  {#if confirmSwitchWorkflow}
-                    <span class="meta" style="color: var(--danger-text);">Discard draft?</span>
-                    <button
-                      class="small danger"
-                      onclick={switchEditorToRunWorkflow}
-                    >
-                      Discard &amp; switch
-                    </button>
-                    <button
-                      class="small"
-                      onclick={() => {
-                        confirmSwitchWorkflow = false;
-                      }}
-                    >
-                      Cancel
-                    </button>
-                  {:else}
-                    <button
-                      class="small"
-                      onclick={() => {
-                        confirmSwitchWorkflow = true;
-                      }}
-                    >
-                      Edit workflow
-                    </button>
-                  {/if}
-                {/if}
-                {#if isPaused}
-                  <button
-                    class="small ok"
-                    onclick={() => resumeWorkflowRun(wr.id)}
-                  >
-                    Resume
-                  </button>
-                {/if}
-                {#if isCancelable}
-                  <button
-                    class="small danger"
-                    onclick={() => cancelWorkflowRun(wr.id)}
-                  >
-                    Cancel
-                  </button>
-                {/if}
-                <button
-                  class="small"
-                  onclick={() => copyRunLink(wr.id)}
-                >
-                  Copy Link
-                </button>
-                <button class="small ghost" onclick={clearInspectedRun}>
-                  Clear run
-                </button>
-              </div>
-            </div>
-
-            <div class="row meta mono" style="gap: 10px;">
-              <button
-                class="small ghost mono"
-                style="padding: 1px 6px; color: var(--info-text);"
-                onclick={() => onOpenIssue(wr.issue_id)}
-              >
-                {wr.issue_id}
-              </button>
-              <span>Loop {wr.loop_count} / {workflowMaxLoops(wr.workflow_id)}</span>
-              <span>
-                {formatTokens(wr.total_input_tokens + wr.total_output_tokens)} tok
-              </span>
-              <span>{formatCost(wr.total_cost_usd)}</span>
-              {#if wr.current_step}
-                <span class="pill mono">step: {wr.current_step}</span>
               {/if}
             </div>
+          </button>
+        {/each}
+      {/if}
+    </div>
 
-            {#if wr.status === "waiting"}
-              <div class="wf-run-banner-gate">
-                <span
-                  style="font-size: 12px; font-weight: 600; color: var(--warn-text);"
-                >
-                  Signal Gate · {wr.current_step ?? "wait"}
-                </span>
-                <input
-                  type="text"
-                  bind:value={signalComment}
-                  placeholder="Optional feedback comment…"
-                />
-                <div class="row" style="gap: 6px; flex-wrap: nowrap;">
-                  <button
-                    class="small ok"
-                    disabled={signaling}
-                    onclick={() => signalGate("approved")}
-                  >
-                    Approve
-                  </button>
-                  <button
-                    class="small warn"
-                    disabled={signaling}
-                    onclick={() => signalGate("changes_requested")}
-                  >
-                    Request changes
-                  </button>
-                  <button
-                    class="small danger"
-                    disabled={signaling}
-                    onclick={() => signalGate("failed")}
-                  >
-                    Fail
-                  </button>
-                </div>
-              </div>
-            {/if}
-          </div>
-        {/if}
-
-        <section
-          class="canvas-shell wf-canvas"
-          class:has-banner={Boolean(wfRunDetail)}
-          class:wf-canvas-readonly={showingReadOnlyRunPreview}
-          aria-label={showingReadOnlyRunPreview
-            ? "Read-only workflow run graph preview"
-            : "Workflow graph canvas"}
-        >
-          <div
-            class="canvas-inner"
-            style="width: {canvasBounds.width}px; height: {canvasBounds.height}px;"
-          >
-            <svg
-              class="canvas-edges"
-              width={canvasBounds.width}
-              height={canvasBounds.height}
-              viewBox="0 0 {canvasBounds.width} {canvasBounds.height}"
-            >
-              <defs>
-                <marker
-                  id="wf-arrow-default"
-                  viewBox="0 0 10 10"
-                  refX="8"
-                  refY="5"
-                  markerWidth="6"
-                  markerHeight="6"
-                  orient="auto-start-reverse"
-                >
-                  <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--edge-default)" />
-                </marker>
-                <marker
-                  id="wf-arrow-active"
-                  viewBox="0 0 10 10"
-                  refX="8"
-                  refY="5"
-                  markerWidth="6"
-                  markerHeight="6"
-                  orient="auto-start-reverse"
-                >
-                  <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--edge-active)" />
-                </marker>
-                <marker
-                  id="wf-arrow-handoff"
-                  viewBox="0 0 10 10"
-                  refX="8"
-                  refY="5"
-                  markerWidth="6"
-                  markerHeight="6"
-                  orient="auto-start-reverse"
-                >
-                  <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--edge-handoff)" />
-                </marker>
-                <marker
-                  id="wf-arrow-failed"
-                  viewBox="0 0 10 10"
-                  refX="8"
-                  refY="5"
-                  markerWidth="6"
-                  markerHeight="6"
-                  orient="auto-start-reverse"
-                >
-                  <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--danger-text)" />
-                </marker>
-              </defs>
-
-              {#each computedEdges as ce (ce.index)}
-                <path
-                  class="edge-path {ce.colorClass}"
-                  class:traversed={ce.traversed}
-                  class:dimmed={hasAnyTraversedEdge && !ce.traversed}
-                  d={ce.path}
-                  marker-end="url(#{ce.markerId})"
-                />
-                {@const primaryText = ce.edge.label || ce.edge.on_outcome}
-                {@const primaryW = Math.max(48, primaryText.length * 6.5 + 14)}
-                {@const limitW = ce.limitLabel
-                  ? Math.max(38, ce.limitLabel.length * 6.5 + 12)
-                  : 0}
-                {@const totalW = ce.limitLabel ? primaryW + limitW + 4 : primaryW}
-                {@const startX = ce.labelX - totalW / 2}
-                {#if showingReadOnlyRunPreview}
-                  <g
-                    class="edge-pill-group readonly"
-                    class:dimmed={hasAnyTraversedEdge && !ce.traversed}
-                  >
-                    <rect
-                      class="edge-label-bg"
-                      x={startX}
-                      y={ce.labelY - 10}
-                      width={primaryW}
-                      height={20}
-                      rx="10"
-                    />
-                    <text
-                      class="edge-label-text"
-                      x={startX + primaryW / 2}
-                      y={ce.labelY}
-                    >
-                      {primaryText}
-                    </text>
-                    {#if ce.limitLabel}
-                      <rect
-                        class="edge-limit-bg {ce.limitClass}"
-                        x={startX + primaryW + 4}
-                        y={ce.labelY - 10}
-                        width={limitW}
-                        height={20}
-                        rx="10"
-                      />
-                      <text
-                        class="edge-limit-text {ce.limitClass}"
-                        x={startX + primaryW + 4 + limitW / 2}
-                        y={ce.labelY}
-                      >
-                        {ce.limitLabel}
-                      </text>
-                    {/if}
-                  </g>
-                {:else}
-                  <g
-                    class="edge-pill-group"
-                    class:dimmed={hasAnyTraversedEdge && !ce.traversed}
-                    role="button"
-                    tabindex="0"
-                    aria-label="Edit edge {primaryText} max traversals"
-                    onclick={() => focusEdgeMaxInput(ce.index)}
-                    onkeydown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        focusEdgeMaxInput(ce.index);
-                      }
-                    }}
-                  >
-                    <title>Click to edit max traversals</title>
-                    <rect
-                      class="edge-label-bg"
-                      x={startX}
-                      y={ce.labelY - 10}
-                      width={primaryW}
-                      height={20}
-                      rx="10"
-                    />
-                    <text
-                      class="edge-label-text"
-                      x={startX + primaryW / 2}
-                      y={ce.labelY}
-                    >
-                      {primaryText}
-                    </text>
-                    {#if ce.limitLabel}
-                      <rect
-                        class="edge-limit-bg {ce.limitClass}"
-                        x={startX + primaryW + 4}
-                        y={ce.labelY - 10}
-                        width={limitW}
-                        height={20}
-                        rx="10"
-                      />
-                      <text
-                        class="edge-limit-text {ce.limitClass}"
-                        x={startX + primaryW + 4 + limitW / 2}
-                        y={ce.labelY}
-                      >
-                        {ce.limitLabel}
-                      </text>
-                    {/if}
-                  </g>
-                {/if}
-              {/each}
-            </svg>
-
-            <!-- Terminal Finish badges -->
-            {#each computedEdges as ce (ce.index)}
-              {#if ce.terminalX !== null && ce.terminalY !== null}
-                <div
-                  class="wf-terminal"
-                  style="left: {ce.terminalX}px; top: {ce.terminalY}px;"
-                >
-                  Finish
-                </div>
-              {/if}
-            {/each}
-
-            <!-- Step nodes -->
-            {#each canvasDraft.steps as step, idx (idx)}
-              {@const runState = stepVisualState(step.step_key)}
-              {@const metrics = stepMetrics(step.step_key)}
-              <div
-                class="wf-node {runState ? runState.className : ''}"
-                class:selected={!showingReadOnlyRunPreview &&
-                  selectedStepKey === step.step_key}
-                class:dragging={draggingKey === step.step_key}
-                class:gate-step={step.step_kind === "wait"}
-                class:check-step={step.step_kind === "check"}
-                class:subworkflow-step={step.step_kind === "sub_workflow"}
-                role="group"
-                aria-label={step.name || step.step_key}
-                style="left: {step.pos_x}px; top: {step.pos_y}px;"
-                onpointerdown={(e) => onNodePointerDown(e, step)}
-                onpointermove={(e) => onNodePointerMove(e, step)}
-                onpointerup={(e) => onNodePointerUp(e, step)}
-                onpointercancel={(e) => onNodePointerUp(e, step)}
-                oncontextmenu={(e) => openNodeMenu(e, step)}
-              >
-                <div class="wf-node-head">
-                  <span class="meta mono">{step.step_key}</span>
-                  <div class="row" style="gap: 4px; flex-wrap: nowrap;">
-                    {#if step.is_entry}
-                      <span class="pill info">entry</span>
-                    {/if}
-                    {#if step.step_kind === "wait"}
-                      <span class="pill warn">GATE</span>
-                    {:else if step.step_kind === "check"}
-                      <span class="pill ok">CHECK · $0</span>
-                    {:else if step.step_kind === "sub_workflow"}
-                      <span class="pill accent">SUB-WF</span>
-                    {/if}
-                    {#if runState}
-                      <span class="pill {runState.badgeClass}">{runState.badge}</span>
-                    {/if}
-                  </div>
-                </div>
-
-                <div class="wf-node-title">{step.name || step.step_key}</div>
-                {#if step.step_kind === "check"}
-                  <div class="meta" style="color: var(--ok-text); font-weight: 500;">
-                    {checkPresetLabel(step.check_kind)}
-                  </div>
-                  {#if step.enter_state}
-                    <div class="meta mono">→ {step.enter_state}</div>
-                  {/if}
-                {:else if step.step_kind === "sub_workflow"}
-                  <div class="meta" style="color: var(--purple-text); font-weight: 500;">
-                    {step.sub_workflow_id
-                      ? workflowName(step.sub_workflow_id)
-                      : "Select target workflow"}
-                  </div>
-                  {#if step.enter_state}
-                    <div class="meta mono">→ {step.enter_state}</div>
-                  {/if}
-                {:else}
-                  <div class="meta mono">
-                    {#if step.step_kind === "wait"}
-                      Wait / Gate · $0
-                    {:else}
-                      {step.agent_name || "unassigned"}
-                    {/if}
-                    {#if step.enter_state}
-                      · → {step.enter_state}
-                    {/if}
-                  </div>
-                {/if}
-
-                {#if metrics.attempts > 0}
-                  <div class="wf-node-metrics">
-                    <span class="pill mono">{formatTokens(metrics.tokens)} tok</span>
-                    <span class="pill mono">{formatCost(metrics.cost)}</span>
-                    {#if metrics.attempts > 1}
-                      <span class="meta mono">×{metrics.attempts}</span>
-                    {/if}
-                  </div>
-                {/if}
-              </div>
-            {/each}
-          </div>
-        </section>
-      </div>
-
-      <!-- Step Editor -->
-      <section class="panel">
-        <div class="between" style="margin-bottom: 10px;">
-          <h2 style="margin-bottom: 0;">Step Editor</h2>
-          <div class="row" style="gap: 6px;">
-            <button class="small" onclick={addStep}>+ Add Step</button>
-            <button class="small ok" onclick={addCheckStep}>+ Add Check</button>
-            {#if selectedStep}
-              <button
-                class="small danger"
-                disabled={draft.steps.length <= 1}
-                onclick={() => removeStep(selectedStep.step_key)}
-              >
-                Remove Step
-              </button>
-            {/if}
-          </div>
+    <!-- Recent Runs section in sidebar -->
+    <div class="wf-rail-runs">
+      <div class="wf-rail-runs-head">
+        <div class="row" style="gap: 5px;">
+          <h2 class="wf-rail-title">Recent Runs</h2>
+          <span class="tab-badge">{visibleRuns.length}</span>
         </div>
-
-        <div class="filter-pills" style="margin-bottom: 10px;">
-          {#each draft.steps as step, idx (idx)}
+        <div class="row" style="gap: 4px;">
+          <div class="wf-scope-toggle" role="group" aria-label="Filter runs">
             <button
-              class="filter-pill"
-              class:active={selectedStepKey === step.step_key}
+              type="button"
+              class="wf-scope-btn"
+              class:active={runScope === "all"}
               onclick={() => {
-                selectedStepKey = step.step_key;
+                runScope = "all";
               }}
             >
-              {step.step_key}
-              {#if step.step_kind === "wait"}
-                (gate)
-              {:else if step.step_kind === "check"}
-                (check)
-              {:else if step.step_kind === "sub_workflow"}
-                (sub-wf)
-              {/if}
+              All
             </button>
-          {/each}
-        </div>
-
-        {#if selectedStep}
-          <div class="stack">
-            <div class="grid-3">
-              <label class="field">
-                <span>Step key</span>
-                <input
-                  type="text"
-                  class="mono"
-                  value={selectedStep.step_key}
-                  oninput={(e) =>
-                    renameStepKey(
-                      selectedStepIndex >= 0 ? selectedStepIndex : 0,
-                      e.currentTarget.value,
-                    )}
-                />
-              </label>
-              <label class="field">
-                <span>Name</span>
-                <input
-                  type="text"
-                  bind:value={selectedStep.name}
-                  bind:this={stepNameInput}
-                />
-              </label>
-              <label class="field">
-                <span>Step kind</span>
-                <select
-                  value={selectedStep.step_kind}
-                  onchange={(e) =>
-                    setStepKind(
-                      selectedStep.step_key,
-                      e.currentTarget.value as StepKind,
-                    )}
-                >
-                  <option value="agent">Agent step</option>
-                  <option value="check">Built-in Check ($0)</option>
-                  <option value="wait">Wait / Gate ($0)</option>
-                  <option value="sub_workflow">Sub-Workflow</option>
-                </select>
-              </label>
-            </div>
-
-            {#if selectedStep.step_kind === "check"}
-              <label class="field">
-                <span>Check preset</span>
-                <select
-                  value={selectedStep.check_kind ?? "has_pr"}
-                  onchange={(e) => {
-                    selectedStep.check_kind = e.currentTarget
-                      .value as BuiltinCheck;
-                  }}
-                >
-                  {#each CHECK_PRESETS as preset (preset.value)}
-                    <option value={preset.value}>{preset.label}</option>
-                  {/each}
-                </select>
-              </label>
-            {:else if selectedStep.step_kind === "sub_workflow"}
-              <label class="field">
-                <span>Target Workflow</span>
-                <select bind:value={selectedStep.sub_workflow_id}>
-                  <option value="">Choose a workflow…</option>
-                  {#each subWorkflowChoices as wf (wf.workflow.id)}
-                    <option value={wf.workflow.id}>{wf.workflow.name}</option>
-                  {/each}
-                </select>
-              </label>
-            {/if}
-
-            <div class="grid-3">
-              <label class="field">
-                <span>
-                  {selectedStep.step_kind === "wait" ||
-                  selectedStep.step_kind === "check" ||
-                  selectedStep.step_kind === "sub_workflow"
-                    ? "Agent name (optional)"
-                    : "Agent name"}
-                </span>
-                <input
-                  type="text"
-                  class="mono"
-                  bind:value={selectedStep.agent_name}
-                  placeholder={selectedStep.step_kind === "check"
-                    ? "Built-in ($0)"
-                    : selectedStep.step_kind === "wait"
-                      ? "optional (wait gate)"
-                      : selectedStep.step_kind === "sub_workflow"
-                        ? "optional (sub-workflow)"
-                        : "builder"}
-                />
-              </label>
-              <label class="field">
-                <span>Enter state</span>
-                <select bind:value={selectedStep.enter_state}>
-                  <option value="">Keep state</option>
-                  {#each ISSUE_STATES as st (st)}
-                    <option value={st}>{st}</option>
-                  {/each}
-                </select>
-              </label>
-              <div class="field" style="justify-content: flex-end;">
-                <label class="switch" style="padding: 6px 0;">
-                  <input
-                    type="checkbox"
-                    checked={selectedStep.is_entry}
-                    onchange={() => setEntryStep(selectedStep.step_key)}
-                  />
-                  <span class="switch-track"></span>
-                  <span>Entry step</span>
-                </label>
-              </div>
-            </div>
-
-            <label class="field">
-              <span>Prompt template</span>
-              <textarea
-                rows="3"
-                bind:value={selectedStep.prompt_template}
-                placeholder={"Instructions for {{issue.id}}: {{issue.title}}"}
-              ></textarea>
-            </label>
+            <button
+              type="button"
+              class="wf-scope-btn"
+              class:active={runScope === "workflow"}
+              disabled={!draft.id}
+              onclick={() => {
+                runScope = "workflow";
+              }}
+            >
+              Current
+            </button>
           </div>
-        {/if}
-      </section>
-
-      <!-- Edges Editor -->
-      <section class="panel">
-        <h2 style="margin-bottom: 10px;">Edges Editor</h2>
-
-        {#if draft.edges.length === 0}
-          <p class="meta" style="margin: 0 0 10px;">No edges configured yet.</p>
-        {:else}
-          <div class="stack" style="gap: 6px; margin-bottom: 12px;">
-            {#each draft.edges as edge, idx (idx)}
-              {@const maxVal = parseMaxTraversals(edge.max_traversals)}
-              {@const showEdgeStats =
-                activeRunForCanvas !== null && !showingReadOnlyRunPreview}
-              {@const usedVal = showEdgeStats ? edgeUsedCount(edge) : 0}
-              {@const exhausted =
-                maxVal !== null && showEdgeStats && usedVal >= maxVal}
-              <div class="edge-row">
-                <div class="row" style="gap: 6px; min-width: 0;">
-                  <span class="mono" style="font-weight: 600;">{edge.from_step}</span>
-                  <span class="meta">→</span>
-                  <span class="mono" style="font-weight: 600;">
-                    {edge.to_step || "Finish"}
-                  </span>
-                  <span class="pill {edge.on_outcome}">{edge.on_outcome}</span>
-                  {#if edge.set_state}
-                    <span class="pill">set: {edge.set_state}</span>
-                  {/if}
-                  {#if edge.label}
-                    <span class="meta">"{edge.label}"</span>
-                  {/if}
-                  {#if showEdgeStats && maxVal !== null}
-                    <span
-                      class="pill mono"
-                      class:bad={exhausted}
-                      class:warn={!exhausted && edge.on_outcome === "changes_requested"}
-                      class:info={!exhausted && edge.on_outcome !== "changes_requested" && usedVal > 0}
-                    >
-                      {usedVal}/{maxVal}
-                    </span>
-                  {:else if showEdgeStats && usedVal > 0}
-                    <span
-                      class="pill mono"
-                      class:warn={edge.on_outcome === "changes_requested"}
-                      class:info={edge.on_outcome !== "changes_requested"}
-                    >
-                      ×{usedVal}
-                    </span>
-                  {/if}
-                </div>
-                <div class="row" style="gap: 6px; flex-wrap: nowrap;">
-                  <label class="edge-row-max">
-                    <span>Max</span>
-                    <input
-                      type="number"
-                      min="1"
-                      step="1"
-                      placeholder="∞"
-                      class:exhausted={exhausted}
-                      value={edge.max_traversals}
-                      oninput={(e) => updateEdgeMax(idx, e.currentTarget.value)}
-                      bind:this={edgeMaxInputs[idx]}
-                    />
-                  </label>
-                  <button
-                    class="small ghost"
-                    aria-label="Remove edge"
-                    onclick={() => removeEdge(idx)}
-                  >
-                    ×
-                  </button>
-                </div>
-              </div>
-            {/each}
-          </div>
-        {/if}
-
-        <form class="stack section-divider" onsubmit={addEdge}>
-          <div class="meta" style="font-weight: 600;">Add Edge</div>
-          <div class="grid-3">
-            <label class="field">
-              <span>From step</span>
-              <select bind:value={newEdgeFrom}>
-                {#each draft.steps as s, idx (idx)}
-                  <option value={s.step_key}>{s.step_key}</option>
-                {/each}
-              </select>
-            </label>
-            <label class="field">
-              <span>To step</span>
-              <select bind:value={newEdgeTo} bind:this={newEdgeToSelect}>
-                <option value="">Finish (complete)</option>
-                {#each draft.steps as s, idx (idx)}
-                  <option value={s.step_key}>{s.step_key}</option>
-                {/each}
-              </select>
-            </label>
-            <label class="field">
-              <span>On outcome</span>
-              <select bind:value={newEdgeOutcome}>
-                {#each OUTCOMES as oc (oc)}
-                  <option value={oc}>{oc}</option>
-                {/each}
-              </select>
-            </label>
-          </div>
-          <div class="grid-3">
-            <label class="field">
-              <span>Set state</span>
-              <select bind:value={newEdgeSetState}>
-                <option value="">Keep state</option>
-                {#each ISSUE_STATES as st (st)}
-                  <option value={st}>{st}</option>
-                {/each}
-              </select>
-            </label>
-            <label class="field">
-              <span>Max traversals</span>
-              <input
-                type="number"
-                min="1"
-                step="1"
-                bind:value={newEdgeMax}
-                placeholder="∞"
-              />
-            </label>
-            <label class="field">
-              <span>Label (optional)</span>
-              <input type="text" bind:value={newEdgeLabel} placeholder="retry" />
-            </label>
-          </div>
-          <div class="row">
-            <button type="submit" class="small">Add Edge</button>
-          </div>
-        </form>
-      </section>
-    </div>
-
-    <!-- Right column: Live Workflow Runs Inspector -->
-    <aside class="panel detail-sticky">
-      <div class="between" style="margin-bottom: 10px;">
-        <h2 style="margin-bottom: 0;">Workflow Runs ({visibleRuns.length})</h2>
-        <div class="row" style="gap: 6px;">
           <button
-            class="small"
-            class:primary={runScope === "all"}
-            onclick={() => {
-              runScope = "all";
-            }}
+            type="button"
+            class="small ghost wf-refresh-btn"
+            aria-label="Refresh workflow runs"
+            title="Refresh workflow runs"
+            onclick={loadWorkflowRuns}
+            disabled={loading}
           >
-            All
-          </button>
-          <button
-            class="small"
-            class:primary={runScope === "workflow"}
-            disabled={!draft.id}
-            onclick={() => {
-              runScope = "workflow";
-            }}
-          >
-            This workflow
-          </button>
-          <button class="small" onclick={loadWorkflowRuns} disabled={loading}>
-            Refresh
+            ↻
           </button>
         </div>
       </div>
 
       {#if visibleRuns.length === 0}
-        <p class="meta" style="margin: 6px 0 12px;">No workflow runs yet.</p>
+        <p class="meta wf-empty-note" style="margin-top: 4px;">
+          No workflow runs yet.
+        </p>
       {:else}
-        <div style="margin-bottom: 12px;">
+        <div class="wf-runs-list">
           {#each visibleRuns as run (run.id)}
             {@const totalTok =
               (run.total_input_tokens || 0) + (run.total_output_tokens || 0)}
             <div
-              class="run-item clickable"
+              class="wf-run-card"
               class:selected={wfRunDetail?.workflow_run.id === run.id}
               role="button"
               tabindex="0"
@@ -2349,20 +2143,20 @@
                 }
               }}
             >
-              <div class="between" style="margin-bottom: 4px;">
-                <div class="row" style="gap: 5px;">
-                  <span class="pill {run.status}">{run.status}</span>
-                  <span class="meta mono">
-                    Loop {run.loop_count} / {workflowMaxLoops(run.workflow_id)}
-                  </span>
+              <div class="between" style="gap: 6px; margin-bottom: 3px;">
+                <div class="row" style="gap: 4px; min-width: 0;">
+                  <span class="pill {run.status} wf-mini-pill">{run.status}</span>
+                  {#if run.current_step}
+                    <span class="meta mono wf-truncate">{run.current_step}</span>
+                  {/if}
                 </div>
-                <span class="meta">{formatTime(run.started_at)}</span>
+                <span class="meta wf-run-time">{formatTime(run.started_at)}</span>
               </div>
 
-              <div class="row" style="gap: 6px; margin-bottom: 4px;">
+              <div class="row" style="gap: 5px; margin-bottom: 2px;">
                 <button
-                  class="small ghost mono"
-                  style="padding: 1px 6px; color: var(--info-text);"
+                  type="button"
+                  class="small ghost mono wf-issue-link"
                   onclick={(e) => {
                     e.stopPropagation();
                     onOpenIssue(run.issue_id);
@@ -2370,16 +2164,20 @@
                 >
                   {run.issue_id}
                 </button>
-                <span class="meta">{workflowName(run.workflow_id)}</span>
-                {#if run.current_step}
-                  <span class="pill mono">{run.current_step}</span>
+                {#if runScope === "all"}
+                  <span class="meta wf-truncate">{workflowName(run.workflow_id)}</span>
                 {/if}
               </div>
 
-              <div class="meta mono row" style="gap: 6px;">
-                <span>{formatTokens(totalTok)} tok · {formatCost(run.total_cost_usd)}</span>
+              <div class="meta mono row" style="gap: 5px; font-size: 10.5px;">
+                <span>L{run.loop_count}/{workflowMaxLoops(run.workflow_id)}</span>
+                <span>·</span>
+                <span>{formatTokens(totalTok)} tok</span>
+                <span>·</span>
+                <span>{formatCost(run.total_cost_usd)}</span>
                 {#if run.parent_workflow_run_id}
                   <button
+                    type="button"
                     class="pill accent dag-jump-pill"
                     title="Jump to parent run {run.parent_workflow_run_id}"
                     onclick={(e) => {
@@ -2388,7 +2186,7 @@
                         void selectWorkflowRun(run.parent_workflow_run_id);
                     }}
                   >
-                    ↳ child of {shortRunId(run.parent_workflow_run_id)}
+                    ↳ {shortRunId(run.parent_workflow_run_id)}
                   </button>
                 {/if}
               </div>
@@ -2396,92 +2194,1644 @@
           {/each}
         </div>
       {/if}
+    </div>
+  </aside>
 
-      {#if wfRunDetail}
-        {@const wr = wfRunDetail.workflow_run}
-        <div class="section-divider">
-          <div class="between" style="margin-bottom: 6px;">
-            <div class="row" style="gap: 6px;">
-              <h3 style="font-size: 13px;">Run {wr.id}</h3>
-              <span class="pill {wr.status}">{wr.status}</span>
-            </div>
-            <button class="small ghost" onclick={clearInspectedRun}>
-              Clear
-            </button>
-          </div>
+  <!-- Main Editor / Canvas Column -->
+  <main class="wf-main">
+    <!-- Top Header: Workflow Name, Status/Settings Trigger, Start on Issue, Save/Delete -->
+    <div class="wf-editor-header">
+      <div class="wf-title-cluster">
+        <input
+          type="text"
+          class="wf-title-input"
+          aria-label="Workflow name"
+          bind:value={draft.name}
+          placeholder="Workflow name…"
+        />
 
-          <div class="row meta mono" style="gap: 8px; margin-bottom: 8px;">
-            <button
-              class="small ghost mono"
-              style="padding: 1px 6px; color: var(--info-text);"
-              onclick={() => onOpenIssue(wr.issue_id)}
-            >
-              {wr.issue_id}
-            </button>
-            <span>Loop {wr.loop_count} / {workflowMaxLoops(wr.workflow_id)}</span>
-            <span>
-              {formatTokens(wr.total_input_tokens + wr.total_output_tokens)} tok
-            </span>
-            <span>{formatCost(wr.total_cost_usd)}</span>
-          </div>
+        <label class="switch" title="Enable or disable automatic triggers">
+          <input type="checkbox" bind:checked={draft.enabled} />
+          <span class="switch-track"></span>
+          <span>{draft.enabled ? "Enabled" : "Disabled"}</span>
+        </label>
 
-          <div class="section-divider">
-            <h2 style="margin-bottom: 8px;">
-              Step Attempts ({wfRunDetail.steps_runs.length})
-            </h2>
-            {#if wfRunDetail.steps_runs.length === 0}
-              <p class="meta" style="margin: 0;">No step attempts recorded yet.</p>
+        <button
+          type="button"
+          class="wf-meta-trigger"
+          class:active={inspectorOpen && inspectorTab === "settings"}
+          title="Edit workflow trigger, project scope, loop cap, and budget"
+          onclick={() => openInspector("settings")}
+        >
+          <span>{draft.trigger_state ? `on ${draft.trigger_state}` : "manual"}</span>
+          <span class="wf-dot-sep">·</span>
+          <span>{projectName(draft.project_id)}</span>
+          <span class="wf-dot-sep">·</span>
+          <span class="mono">max {draft.max_loops}</span>
+          {#if draft.budget_usd.trim()}
+            <span class="wf-dot-sep">·</span>
+            <span class="mono">${draft.budget_usd.trim()}</span>
+          {/if}
+        </button>
+
+        {#if draft.id === null}
+          <span class="pill draft">Unsaved new</span>
+        {:else if dirty}
+          <span class="pill warn">Unsaved</span>
+        {/if}
+      </div>
+
+      <div class="wf-actions-cluster">
+        <div class="wf-launch-group">
+          <select
+            aria-label="Issue to start workflow on"
+            class="wf-issue-select"
+            bind:value={startIssueId}
+          >
+            {#if activeIssues.length === 0}
+              <option value="">No active issues</option>
             {:else}
-              <div class="stack" style="gap: 6px;">
-                {#each wfRunDetail.steps_runs as sr (sr.id)}
-                  {@const linkedComment =
-                    sr.comment_id !== null
-                      ? issueComments[sr.comment_id]
-                      : undefined}
-                  <div class="run-item" style="margin-bottom: 0;">
-                    <div class="between" style="margin-bottom: 4px;">
-                      <div class="row" style="gap: 5px;">
-                        <span class="mono" style="font-weight: 600;">
-                          {sr.step_key ?? "step"}
-                        </span>
-                        <span class="meta mono">#{sr.attempt}</span>
-                        <span class="pill {sr.status}">{sr.status}</span>
-                        {#if sr.outcome}
-                          <span class="pill {sr.outcome}">{sr.outcome}</span>
-                        {/if}
-                      </div>
-                      <span class="meta">{formatTime(sr.created_at)}</span>
-                    </div>
+              {#each activeIssues as issue (issue.id)}
+                <option value={issue.id}>{issue.id} · {issue.title}</option>
+              {/each}
+            {/if}
+          </select>
+          <button
+            type="button"
+            class="small ok"
+            onclick={startOnIssue}
+            disabled={!draft.id || !startIssueId}
+          >
+            Start on Issue
+          </button>
+        </div>
 
-                    <div class="row meta mono" style="gap: 8px;">
-                      <span>{sr.agent_name}</span>
-                      <span>
-                        {formatTokens(sr.input_tokens + sr.output_tokens)} tok
-                      </span>
-                      <span>{formatCost(sr.cost_usd)}</span>
-                      {#if sr.via_edge_id}
-                        <span>via {edgeLabelForId(sr.via_edge_id)}</span>
-                      {/if}
-                    </div>
+        <span class="subnav-sep" aria-hidden="true"></span>
 
-                    {#if linkedComment}
-                      <div class="comment-body meta" style="margin-top: 6px; padding-top: 6px; border-top: 1px dashed var(--border);">
-                        {linkedComment.body}
-                      </div>
-                    {/if}
+        {#if dirty}
+          <button type="button" class="small ghost" onclick={revertDraft}>
+            Revert
+          </button>
+        {/if}
 
-                    {#if sr.error}
-                      <div class="meta" style="color: var(--danger-text); margin-top: 4px; word-break: break-word;">
-                        {sr.error}
-                      </div>
-                    {/if}
-                  </div>
-                {/each}
-              </div>
+        <button
+          type="button"
+          class="small primary"
+          onclick={saveWorkflow}
+          disabled={saving}
+        >
+          {saving ? "Saving…" : "Save Workflow"}
+        </button>
+
+        {#if draft.id}
+          {#if confirmDelete}
+            <span class="meta" style="color: var(--danger-text);">Delete?</span>
+            <button type="button" class="small danger" onclick={deleteWorkflow}>
+              Confirm
+            </button>
+            <button
+              type="button"
+              class="small"
+              onclick={() => {
+                confirmDelete = false;
+              }}
+            >
+              Cancel
+            </button>
+          {:else}
+            <button
+              type="button"
+              class="small danger"
+              onclick={() => {
+                confirmDelete = true;
+              }}
+            >
+              Delete
+            </button>
+          {/if}
+        {/if}
+      </div>
+    </div>
+
+    {#if error || notice}
+      <div class="wf-feedback-bar">
+        {#if error}
+          <div class="error wf-alert" role="alert">
+            <span>{error}</span>
+            <button
+              type="button"
+              class="small ghost"
+              aria-label="Dismiss error"
+              onclick={() => {
+                error = "";
+              }}
+            >
+              ×
+            </button>
+          </div>
+        {/if}
+        {#if notice}
+          <div class="notice wf-alert" role="status">
+            <span>{notice}</span>
+            <button
+              type="button"
+              class="small ghost"
+              aria-label="Dismiss notice"
+              onclick={() => {
+                notice = "";
+              }}
+            >
+              ×
+            </button>
+          </div>
+        {/if}
+      </div>
+    {/if}
+
+    <!-- Live Run Banner (when inspecting a workflow run) -->
+    {#if wfRunDetail}
+      {@const wr = wfRunDetail.workflow_run}
+      {@const isPaused =
+        wr.status === "paused_max_loops" || wr.status === "paused_budget"}
+      {@const isCancelable =
+        wr.status === "running" || wr.status === "waiting" || isPaused}
+      <div
+        class="wf-run-banner wf-run-strip status-{wr.status}"
+        role="region"
+        aria-label="Inspecting workflow run {wr.id}"
+      >
+        <div class="between" style="gap: 10px;">
+          <div class="row" style="gap: 7px;">
+            <span class="wf-run-banner-eyebrow">Inspecting Run</span>
+            <span class="mono" style="font-weight: 650;">{wr.id}</span>
+            <span class="pill {wr.status}">{wr.status}</span>
+            <span class="meta">{workflowName(wr.workflow_id)}</span>
+            {#if showingReadOnlyRunPreview}
+              <span
+                class="pill warn"
+                title="Your unsaved draft edits are preserved in the editor"
+              >
+                Read-only preview
+              </span>
             {/if}
           </div>
+          <div class="row" style="gap: 6px;">
+            {#if showingReadOnlyRunPreview}
+              {#if confirmSwitchWorkflow}
+                <span class="meta" style="color: var(--danger-text);">
+                  Discard draft?
+                </span>
+                <button
+                  type="button"
+                  class="small danger"
+                  onclick={switchEditorToRunWorkflow}
+                >
+                  Discard &amp; switch
+                </button>
+                <button
+                  type="button"
+                  class="small"
+                  onclick={() => {
+                    confirmSwitchWorkflow = false;
+                  }}
+                >
+                  Cancel
+                </button>
+              {:else}
+                <button
+                  type="button"
+                  class="small"
+                  onclick={() => {
+                    confirmSwitchWorkflow = true;
+                  }}
+                >
+                  Edit workflow
+                </button>
+              {/if}
+            {/if}
+            <button
+              type="button"
+              class="small"
+              onclick={() => openInspector("runs")}
+            >
+              Attempts ({wfRunDetail.steps_runs.length})
+            </button>
+            {#if isPaused}
+              <button
+                type="button"
+                class="small ok"
+                onclick={() => resumeWorkflowRun(wr.id)}
+              >
+                Resume
+              </button>
+            {/if}
+            {#if isCancelable}
+              <button
+                type="button"
+                class="small danger"
+                onclick={() => cancelWorkflowRun(wr.id)}
+              >
+                Cancel
+              </button>
+            {/if}
+            <button
+              type="button"
+              class="small"
+              onclick={() => copyRunLink(wr.id)}
+            >
+              Copy Link
+            </button>
+            <button type="button" class="small ghost" onclick={clearInspectedRun}>
+              Clear run
+            </button>
+          </div>
+        </div>
+
+        <div class="row meta mono" style="gap: 10px;">
+          <button
+            type="button"
+            class="small ghost mono"
+            style="padding: 1px 6px; color: var(--info-text);"
+            onclick={() => onOpenIssue(wr.issue_id)}
+          >
+            {wr.issue_id}
+          </button>
+          <span>Loop {wr.loop_count} / {workflowMaxLoops(wr.workflow_id)}</span>
+          <span>
+            {formatTokens(wr.total_input_tokens + wr.total_output_tokens)} tok
+          </span>
+          <span>{formatCost(wr.total_cost_usd)}</span>
+          {#if wr.current_step}
+            <span class="pill mono">step: {wr.current_step}</span>
+          {/if}
+        </div>
+
+        {#if wr.status === "waiting"}
+          <div class="wf-run-banner-gate">
+            <span
+              style="font-size: 12px; font-weight: 600; color: var(--warn-text);"
+            >
+              Signal Gate · {wr.current_step ?? "wait"}
+            </span>
+            <input
+              type="text"
+              aria-label="Signal gate feedback comment"
+              bind:value={signalComment}
+              placeholder="Optional feedback comment…"
+            />
+            <div class="row" style="gap: 6px; flex-wrap: nowrap;">
+              <button
+                type="button"
+                class="small ok"
+                disabled={signaling}
+                onclick={() => signalGate("approved")}
+              >
+                Approve
+              </button>
+              <button
+                type="button"
+                class="small warn"
+                disabled={signaling}
+                onclick={() => signalGate("changes_requested")}
+              >
+                Request changes
+              </button>
+              <button
+                type="button"
+                class="small danger"
+                disabled={signaling}
+                onclick={() => signalGate("failed")}
+              >
+                Fail
+              </button>
+            </div>
+          </div>
+        {/if}
+      </div>
+    {/if}
+
+    <!-- Full-Width & Full-Height DAG Canvas Stage -->
+    <div class="wf-canvas-stage">
+      {#if !showingReadOnlyRunPreview}
+        <div class="wf-canvas-floating-bar">
+          <button type="button" class="small" onclick={addStep}>
+            + Step
+          </button>
+          <button type="button" class="small ok" onclick={addCheckStep}>
+            + Check ($0)
+          </button>
+          <span class="wf-canvas-hint meta">
+            Drag nodes · Right-click for actions
+          </span>
         </div>
       {/if}
-    </aside>
-  </div>
+
+      <section
+        class={[
+          "wf-flow-shell",
+          "wf-canvas-fill",
+          { "wf-canvas-readonly": showingReadOnlyRunPreview },
+        ]}
+        aria-label={showingReadOnlyRunPreview
+          ? "Read-only workflow run graph preview"
+          : "Workflow graph canvas"}
+      >
+        {#key canvasViewKey}
+          <SvelteFlow
+            class="wf-svelte-flow"
+            bind:nodes={flowNodes}
+            bind:edges={flowEdges}
+            {nodeTypes}
+            {edgeTypes}
+            forceColorMode={colorMode}
+            fitView
+            fitViewOptions={{ padding: 0.26, maxZoom: 1 }}
+            minZoom={0.35}
+            maxZoom={1.75}
+            nodesDraggable={!showingReadOnlyRunPreview}
+            nodesConnectable={!showingReadOnlyRunPreview}
+            elementsSelectable={true}
+            clickConnect={false}
+            zoomOnDoubleClick={false}
+            deleteKey={null}
+            onnodeschange={handleFlowNodesChange}
+            onnodeclick={handleFlowNodeClick}
+            onnodedragstart={handleFlowNodeDragStart}
+            onnodedragstop={handleFlowNodeDragStop}
+            onnodecontextmenu={handleFlowNodeContextMenu}
+            onedgeclick={handleFlowEdgeClick}
+            onedgecontextmenu={handleFlowEdgeContextMenu}
+            onpaneclick={handleFlowPaneClick}
+            onbeforeconnect={handleBeforeConnect}
+          >
+            <Background
+              variant={BackgroundVariant.Dots}
+              gap={18}
+              size={1.35}
+              bgColor="var(--bg-dag)"
+              patternColor="var(--paper-dot)"
+            />
+            <Controls
+              position="bottom-left"
+              showLock={false}
+              fitViewOptions={{ padding: 0.26, maxZoom: 1 }}
+            />
+          </SvelteFlow>
+        {/key}
+      </section>
+    </div>
+
+    <!-- Collapsible Step / Edge / Settings / Run Attempts Inspector Dock -->
+    <section class="wf-inspector" aria-label="Workflow inspector">
+      <div class="wf-inspector-bar">
+        <div class="plan-tabs" role="tablist" aria-label="Inspector sections">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={inspectorOpen && inspectorTab === "step"}
+            class="plan-tab wf-inspector-tab"
+            class:active={inspectorOpen && inspectorTab === "step"}
+            onclick={() => openInspector("step")}
+          >
+            <span>Step</span>
+            {#if selectedStep}
+              <span class="tab-badge mono">{selectedStep.step_key}</span>
+            {/if}
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={inspectorOpen && inspectorTab === "edges"}
+            class="plan-tab wf-inspector-tab"
+            class:active={inspectorOpen && inspectorTab === "edges"}
+            onclick={() => openInspector("edges")}
+          >
+            <span>Edges</span>
+            <span class="tab-badge">{draft.edges.length}</span>
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={inspectorOpen && inspectorTab === "settings"}
+            class="plan-tab wf-inspector-tab"
+            class:active={inspectorOpen && inspectorTab === "settings"}
+            onclick={() => openInspector("settings")}
+          >
+            <span>Settings</span>
+          </button>
+
+          {#if wfRunDetail}
+            <button
+              type="button"
+              role="tab"
+              aria-selected={inspectorOpen && inspectorTab === "runs"}
+              class="plan-tab wf-inspector-tab"
+              class:active={inspectorOpen && inspectorTab === "runs"}
+              onclick={() => openInspector("runs")}
+            >
+              <span>Run Attempts</span>
+              <span class="tab-badge">{wfRunDetail.steps_runs.length}</span>
+            </button>
+          {/if}
+        </div>
+
+        <div class="row" style="gap: 6px;">
+          {#if inspectorOpen && inspectorTab === "step" && selectedStep}
+            <button
+              type="button"
+              class="small danger"
+              disabled={draft.steps.length <= 1}
+              onclick={() => removeStep(selectedStep.step_key)}
+            >
+              Remove Step
+            </button>
+          {/if}
+          <button
+            type="button"
+            class="small ghost"
+            aria-expanded={inspectorOpen}
+            onclick={() => {
+              inspectorOpen = !inspectorOpen;
+            }}
+          >
+            {inspectorOpen ? "▾ Hide Inspector" : "▴ Show Inspector"}
+          </button>
+        </div>
+      </div>
+
+      {#if inspectorOpen}
+        <div class="wf-inspector-body">
+          {#if inspectorTab === "step"}
+            <div class="wf-step-bar">
+              <div class="filter-pills" style="margin-bottom: 0;">
+                {#each draft.steps as step, idx (idx)}
+                  <button
+                    type="button"
+                    class="filter-pill"
+                    class:active={selectedStepKey === step.step_key}
+                    onclick={() => {
+                      selectedStepKey = step.step_key;
+                    }}
+                  >
+                    {step.step_key}
+                    {#if step.step_kind === "wait"}
+                      (gate)
+                    {:else if step.step_kind === "check"}
+                      (check)
+                    {:else if step.step_kind === "sub_workflow"}
+                      (sub-wf)
+                    {/if}
+                  </button>
+                {/each}
+              </div>
+              <div class="row" style="gap: 6px;">
+                <button type="button" class="small" onclick={addStep}>
+                  + Add Step
+                </button>
+                <button type="button" class="small ok" onclick={addCheckStep}>
+                  + Add Check
+                </button>
+              </div>
+            </div>
+
+            {#if selectedStep}
+              <div class="wf-step-editor-grid">
+                <div class="stack" style="gap: 8px;">
+                  <div class="grid-3">
+                    <label class="field">
+                      <span>Step key</span>
+                      <input
+                        type="text"
+                        class="mono"
+                        value={selectedStep.step_key}
+                        oninput={(e) =>
+                          renameStepKey(
+                            selectedStepIndex >= 0 ? selectedStepIndex : 0,
+                            e.currentTarget.value,
+                          )}
+                      />
+                    </label>
+                    <label class="field">
+                      <span>Name</span>
+                      <input
+                        type="text"
+                        bind:value={selectedStep.name}
+                        bind:this={stepNameInput}
+                      />
+                    </label>
+                    <label class="field">
+                      <span>Step kind</span>
+                      <select
+                        value={selectedStep.step_kind}
+                        onchange={(e) =>
+                          setStepKind(
+                            selectedStep.step_key,
+                            e.currentTarget.value as StepKind,
+                          )}
+                      >
+                        <option value="agent">Agent step</option>
+                        <option value="check">Built-in Check ($0)</option>
+                        <option value="wait">Wait / Gate ($0)</option>
+                        <option value="sub_workflow">Sub-Workflow</option>
+                      </select>
+                    </label>
+                  </div>
+
+                  {#if selectedStep.step_kind === "check"}
+                    <label class="field">
+                      <span>Check preset</span>
+                      <select
+                        value={selectedStep.check_kind ?? "has_pr"}
+                        onchange={(e) => {
+                          selectedStep.check_kind = e.currentTarget
+                            .value as BuiltinCheck;
+                        }}
+                      >
+                        {#each CHECK_PRESETS as preset (preset.value)}
+                          <option value={preset.value}>{preset.label}</option>
+                        {/each}
+                      </select>
+                    </label>
+                  {:else if selectedStep.step_kind === "sub_workflow"}
+                    <label class="field">
+                      <span>Target Workflow</span>
+                      <select bind:value={selectedStep.sub_workflow_id}>
+                        <option value="">Choose a workflow…</option>
+                        {#each subWorkflowChoices as wf (wf.workflow.id)}
+                          <option value={wf.workflow.id}>
+                            {wf.workflow.name}
+                          </option>
+                        {/each}
+                      </select>
+                    </label>
+                  {/if}
+
+                  <div class="grid-3">
+                    <label class="field">
+                      <span>
+                        {selectedStep.step_kind === "wait" ||
+                        selectedStep.step_kind === "check" ||
+                        selectedStep.step_kind === "sub_workflow"
+                          ? "Agent name (optional)"
+                          : "Agent name"}
+                      </span>
+                      <input
+                        type="text"
+                        class="mono"
+                        bind:value={selectedStep.agent_name}
+                        placeholder={selectedStep.step_kind === "check"
+                          ? "Built-in ($0)"
+                          : selectedStep.step_kind === "wait"
+                            ? "optional (wait gate)"
+                            : selectedStep.step_kind === "sub_workflow"
+                              ? "optional (sub-workflow)"
+                              : "builder"}
+                      />
+                    </label>
+                    <label class="field">
+                      <span>Enter state</span>
+                      <select bind:value={selectedStep.enter_state}>
+                        <option value="">Keep state</option>
+                        {#each ISSUE_STATES as st (st)}
+                          <option value={st}>{st}</option>
+                        {/each}
+                      </select>
+                    </label>
+                    <div class="field" style="justify-content: flex-end;">
+                      <label class="switch" style="padding: 6px 0;">
+                        <input
+                          type="checkbox"
+                          checked={selectedStep.is_entry}
+                          onchange={() => setEntryStep(selectedStep.step_key)}
+                        />
+                        <span class="switch-track"></span>
+                        <span>Entry step</span>
+                      </label>
+                    </div>
+                  </div>
+                </div>
+
+                <label class="field wf-prompt-field">
+                  <span>Prompt template</span>
+                  <textarea
+                    rows="4"
+                    bind:value={selectedStep.prompt_template}
+                    placeholder={"Instructions for {{issue.id}}: {{issue.title}}"}
+                  ></textarea>
+                </label>
+              </div>
+            {/if}
+          {:else if inspectorTab === "edges"}
+            <div class="wf-edges-editor-grid">
+              <div>
+                <div class="meta" style="font-weight: 600; margin-bottom: 6px;">
+                  Configured Edges ({draft.edges.length})
+                </div>
+                {#if draft.edges.length === 0}
+                  <p class="meta" style="margin: 0;">No edges configured yet.</p>
+                {:else}
+                  <div class="stack" style="gap: 6px;">
+                    {#each draft.edges as edge, idx (idx)}
+                      {@const maxVal = parseMaxTraversals(edge.max_traversals)}
+                      {@const showEdgeStats =
+                        activeRunForCanvas !== null &&
+                        !showingReadOnlyRunPreview}
+                      {@const usedVal = showEdgeStats ? edgeUsedCount(edge) : 0}
+                      {@const exhausted =
+                        maxVal !== null && showEdgeStats && usedVal >= maxVal}
+                      <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+                      <div
+                        class={[
+                          "edge-row",
+                          { "wf-edge-row-selected": selectedEdgeIndex === idx },
+                        ]}
+                        onclick={() => {
+                          selectedEdgeIndex = idx;
+                        }}
+                      >
+                        <div class="row" style="gap: 6px; min-width: 0;">
+                          <span class="mono" style="font-weight: 600;">
+                            {edge.from_step}
+                          </span>
+                          <span class="meta">→</span>
+                          <span class="mono" style="font-weight: 600;">
+                            {edge.to_step || "Finish"}
+                          </span>
+                          <span class="pill {edge.on_outcome}">
+                            {edge.on_outcome}
+                          </span>
+                          {#if edge.set_state}
+                            <span class="pill">set: {edge.set_state}</span>
+                          {/if}
+                          {#if edge.label}
+                            <span class="meta">"{edge.label}"</span>
+                          {/if}
+                          {#if showEdgeStats && maxVal !== null}
+                            <span
+                              class="pill mono"
+                              class:bad={exhausted}
+                              class:warn={!exhausted &&
+                                edge.on_outcome === "changes_requested"}
+                              class:info={!exhausted &&
+                                edge.on_outcome !== "changes_requested" &&
+                                usedVal > 0}
+                            >
+                              {usedVal}/{maxVal}
+                            </span>
+                          {:else if showEdgeStats && usedVal > 0}
+                            <span
+                              class="pill mono"
+                              class:warn={edge.on_outcome ===
+                                "changes_requested"}
+                              class:info={edge.on_outcome !==
+                                "changes_requested"}
+                            >
+                              ×{usedVal}
+                            </span>
+                          {/if}
+                        </div>
+                        <div class="row" style="gap: 6px; flex-wrap: nowrap;">
+                          <label class="edge-row-max">
+                            <span>Max</span>
+                            <input
+                              type="number"
+                              min="1"
+                              step="1"
+                              placeholder="∞"
+                              class:exhausted={exhausted}
+                              value={edge.max_traversals}
+                              oninput={(e) =>
+                                updateEdgeMax(idx, e.currentTarget.value)}
+                              bind:this={edgeMaxInputs[idx]}
+                            />
+                          </label>
+                          <button
+                            type="button"
+                            class="small ghost"
+                            aria-label="Remove edge"
+                            onclick={() => removeEdge(idx)}
+                          >
+                            ×
+                          </button>
+                        </div>
+                      </div>
+                    {/each}
+                  </div>
+                {/if}
+              </div>
+
+              <form class="wf-add-edge-form stack" onsubmit={addEdge}>
+                <div class="meta" style="font-weight: 600;">Add Edge</div>
+                <div class="grid-3">
+                  <label class="field">
+                    <span>From step</span>
+                    <select bind:value={newEdgeFrom}>
+                      {#each draft.steps as s, idx (idx)}
+                        <option value={s.step_key}>{s.step_key}</option>
+                      {/each}
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>To step</span>
+                    <select bind:value={newEdgeTo} bind:this={newEdgeToSelect}>
+                      <option value="">Finish (complete)</option>
+                      {#each draft.steps as s, idx (idx)}
+                        <option value={s.step_key}>{s.step_key}</option>
+                      {/each}
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>On outcome</span>
+                    <select bind:value={newEdgeOutcome}>
+                      {#each OUTCOMES as oc (oc)}
+                        <option value={oc}>{oc}</option>
+                      {/each}
+                    </select>
+                  </label>
+                </div>
+                <div class="grid-3">
+                  <label class="field">
+                    <span>Set state</span>
+                    <select bind:value={newEdgeSetState}>
+                      <option value="">Keep state</option>
+                      {#each ISSUE_STATES as st (st)}
+                        <option value={st}>{st}</option>
+                      {/each}
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>Max traversals</span>
+                    <input
+                      type="number"
+                      min="1"
+                      step="1"
+                      bind:value={newEdgeMax}
+                      placeholder="∞"
+                    />
+                  </label>
+                  <label class="field">
+                    <span>Label (optional)</span>
+                    <input
+                      type="text"
+                      bind:value={newEdgeLabel}
+                      placeholder="retry"
+                    />
+                  </label>
+                </div>
+                <div class="row">
+                  <button type="submit" class="small">Add Edge</button>
+                </div>
+              </form>
+            </div>
+          {:else if inspectorTab === "settings"}
+            <div class="wf-settings-grid">
+              <label class="field">
+                <span>Workflow name</span>
+                <input
+                  type="text"
+                  bind:value={draft.name}
+                  placeholder="Workflow name"
+                />
+              </label>
+              <label class="field">
+                <span>Description</span>
+                <input
+                  type="text"
+                  bind:value={draft.description}
+                  placeholder="Optional summary of what this workflow automates"
+                />
+              </label>
+              <label class="field">
+                <span>Trigger state</span>
+                <select bind:value={draft.trigger_state}>
+                  <option value="">Manual / trigger only</option>
+                  {#each ISSUE_STATES as st (st)}
+                    <option value={st}>{st}</option>
+                  {/each}
+                </select>
+              </label>
+              <label class="field">
+                <span>Project scope</span>
+                <select bind:value={draft.project_id}>
+                  <option value="">Any project</option>
+                  {#each projects as proj (proj.id)}
+                    <option value={proj.id}>{proj.name}</option>
+                  {/each}
+                </select>
+              </label>
+              <label class="field">
+                <span>Max loops</span>
+                <input
+                  type="number"
+                  min="1"
+                  step="1"
+                  bind:value={draft.max_loops}
+                />
+              </label>
+              <label class="field">
+                <span>Budget USD</span>
+                <input
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  bind:value={draft.budget_usd}
+                  placeholder="unlimited"
+                />
+              </label>
+            </div>
+          {:else if inspectorTab === "runs" && wfRunDetail}
+            {@const wr = wfRunDetail.workflow_run}
+            <div>
+              <div class="between" style="margin-bottom: 8px;">
+                <div class="row" style="gap: 8px;">
+                  <h3 style="font-size: 13px;">
+                    Step Attempts for Run <span class="mono">{wr.id}</span>
+                  </h3>
+                  <span class="pill {wr.status}">{wr.status}</span>
+                  <button
+                    type="button"
+                    class="small ghost mono"
+                    style="padding: 1px 6px; color: var(--info-text);"
+                    onclick={() => onOpenIssue(wr.issue_id)}
+                  >
+                    {wr.issue_id}
+                  </button>
+                  <span class="meta mono">
+                    Loop {wr.loop_count} / {workflowMaxLoops(wr.workflow_id)} ·
+                    {formatTokens(
+                      wr.total_input_tokens + wr.total_output_tokens,
+                    )} tok · {formatCost(wr.total_cost_usd)}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  class="small ghost"
+                  onclick={clearInspectedRun}
+                >
+                  Clear run
+                </button>
+              </div>
+
+              {#if wfRunDetail.steps_runs.length === 0}
+                <p class="meta" style="margin: 0;">
+                  No step attempts recorded yet.
+                </p>
+              {:else}
+                <div class="wf-attempts-grid">
+                  {#each wfRunDetail.steps_runs as sr (sr.id)}
+                    {@const linkedComment =
+                      sr.comment_id !== null
+                        ? issueComments[sr.comment_id]
+                        : undefined}
+                    <div class="run-item" style="margin-bottom: 0;">
+                      <div class="between" style="margin-bottom: 4px;">
+                        <div class="row" style="gap: 5px;">
+                          <span class="mono" style="font-weight: 600;">
+                            {sr.step_key ?? "step"}
+                          </span>
+                          <span class="meta mono">#{sr.attempt}</span>
+                          <span class="pill {sr.status}">{sr.status}</span>
+                          {#if sr.outcome}
+                            <span class="pill {sr.outcome}">{sr.outcome}</span>
+                          {/if}
+                        </div>
+                        <span class="meta">{formatTime(sr.created_at)}</span>
+                      </div>
+
+                      <div class="row meta mono" style="gap: 8px;">
+                        <span>{sr.agent_name}</span>
+                        <span>
+                          {formatTokens(sr.input_tokens + sr.output_tokens)} tok
+                        </span>
+                        <span>{formatCost(sr.cost_usd)}</span>
+                        {#if sr.via_edge_id}
+                          <span>via {edgeLabelForId(sr.via_edge_id)}</span>
+                        {/if}
+                      </div>
+
+                      {#if linkedComment}
+                        <div
+                          class="comment-body meta"
+                          style="margin-top: 6px; padding-top: 6px; border-top: 1px dashed var(--border);"
+                        >
+                          {linkedComment.body}
+                        </div>
+                      {/if}
+
+                      {#if sr.error}
+                        <div
+                          class="meta"
+                          style="color: var(--danger-text); margin-top: 4px; word-break: break-word;"
+                        >
+                          {sr.error}
+                        </div>
+                      {/if}
+                    </div>
+                  {/each}
+                </div>
+              {/if}
+            </div>
+          {/if}
+        </div>
+      {/if}
+    </section>
+  </main>
 </div>
+
+<style>
+  .wf-workspace {
+    display: flex;
+    align-items: stretch;
+    height: calc(100vh - 49px);
+    height: calc(100dvh - 49px);
+    min-height: 540px;
+    overflow: hidden;
+    background: var(--bg);
+  }
+
+  /* Left Sidebar */
+  .wf-rail {
+    width: 264px;
+    flex: 0 0 264px;
+    background: var(--bg-rail);
+    border-right: 1px solid var(--border);
+    padding: 12px 12px 18px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .wf-rail-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .wf-rail-title {
+    margin: 0;
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-muted);
+  }
+
+  .wf-new-btn {
+    padding: 3px 9px;
+    font-size: 12px;
+  }
+
+  .wf-search-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+
+  .wf-search-input {
+    width: 100%;
+    padding: 5px 26px 5px 9px;
+    font-size: 12.5px;
+    border-radius: 7px;
+    background: var(--surface);
+    border: 1px solid var(--border-strong);
+  }
+
+  .wf-search-clear {
+    position: absolute;
+    right: 3px;
+    padding: 1px 6px;
+    font-size: 13px;
+    line-height: 1;
+  }
+
+  .wf-cards-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .wf-rail .wf-card {
+    margin-bottom: 0;
+    padding: 9px 11px;
+    background: var(--surface);
+    border-color: var(--border);
+    border-radius: 9px;
+  }
+
+  .wf-rail .wf-card:hover {
+    background: var(--surface);
+    border-color: var(--border-strong);
+    box-shadow: var(--shadow-sm);
+  }
+
+  .wf-rail .wf-card.selected {
+    background: var(--surface);
+    border-color: var(--brand-border);
+    box-shadow: inset 3px 0 0 var(--brand), var(--shadow-xs);
+  }
+
+  .wf-rail .wf-card.previewing {
+    border-color: var(--info-border);
+    box-shadow: inset 3px 0 0 var(--running-border), var(--shadow-xs);
+  }
+
+  .wf-card-top {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    margin-bottom: 4px;
+  }
+
+  .wf-status-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: var(--border-strong);
+  }
+
+  .wf-status-dot.enabled {
+    background: var(--ok-text);
+  }
+
+  .wf-status-dot.running {
+    background: var(--running-border);
+    box-shadow: 0 0 0 2.5px var(--running-glow);
+  }
+
+  .wf-card-name {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .wf-dirty-pill {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 999px;
+    color: var(--warn-text);
+    background: var(--warn-bg);
+    border: 1px solid var(--warn-border);
+    flex-shrink: 0;
+  }
+
+  .wf-card-meta {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+
+  .wf-state-on {
+    color: var(--ok-text);
+    font-weight: 500;
+  }
+
+  .wf-state-off {
+    color: var(--text-muted);
+  }
+
+  .wf-mini-pill {
+    padding: 1px 6px;
+    font-size: 10.5px;
+    line-height: 1.3;
+  }
+
+  .wf-run-count {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+
+  .wf-run-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--text-muted);
+  }
+
+  .wf-run-dot.status-completed {
+    background: var(--ok-text);
+  }
+
+  .wf-run-dot.status-failed {
+    background: var(--danger-text);
+  }
+
+  .wf-run-dot.status-running {
+    background: var(--running-border);
+  }
+
+  .wf-run-dot.status-waiting,
+  .wf-run-dot.status-paused_max_loops,
+  .wf-run-dot.status-paused_budget {
+    background: var(--warn-text);
+  }
+
+  .wf-empty-note {
+    margin: 2px 0;
+    font-size: 12px;
+    line-height: 1.4;
+  }
+
+  /* Sidebar Recent Runs */
+  .wf-rail-runs {
+    margin-top: 4px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .wf-rail-runs-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .wf-scope-toggle {
+    display: inline-flex;
+    align-items: center;
+    background: var(--surface-pill);
+    border: 1px solid var(--border-strong);
+    border-radius: 6px;
+    padding: 1.5px;
+    gap: 1px;
+  }
+
+  .wf-scope-btn {
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+    padding: 2px 6px;
+    font-size: 11px;
+    font-weight: 500;
+    border-radius: 4.5px;
+    color: var(--text-secondary);
+  }
+
+  .wf-scope-btn:hover:not(:disabled) {
+    background: transparent;
+    color: var(--text);
+  }
+
+  .wf-scope-btn.active {
+    background: var(--surface-pill-active);
+    color: var(--text);
+    font-weight: 600;
+    box-shadow: var(--shadow-xs);
+  }
+
+  .wf-refresh-btn {
+    padding: 2px 6px;
+    font-size: 13px;
+    line-height: 1;
+  }
+
+  .wf-runs-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .wf-run-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 7px 9px;
+    cursor: pointer;
+    box-shadow: var(--shadow-xs);
+    transition:
+      border-color 140ms var(--ease-out),
+      background-color 140ms var(--ease-out),
+      box-shadow 140ms var(--ease-out);
+  }
+
+  .wf-run-card:hover {
+    border-color: var(--border-strong);
+    box-shadow: var(--shadow-sm);
+  }
+
+  .wf-run-card.selected {
+    border-color: var(--running-border);
+    background: var(--info-bg);
+    box-shadow: inset 3px 0 0 var(--running-border), var(--shadow-xs);
+  }
+
+  .wf-run-time {
+    font-size: 10.5px;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .wf-issue-link {
+    padding: 0 4px;
+    font-size: 11px;
+    color: var(--info-text);
+  }
+
+  .wf-truncate {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+
+  /* Main Editor Column */
+  .wf-main {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg);
+  }
+
+  .wf-editor-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 14px;
+    flex-wrap: wrap;
+    padding: 8px 16px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+
+  .wf-title-cluster {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    min-width: 0;
+    flex: 1 1 320px;
+  }
+
+  .wf-title-input {
+    font-size: 15px;
+    font-weight: 650;
+    letter-spacing: -0.015em;
+    padding: 4px 8px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text);
+    min-width: 170px;
+    max-width: 280px;
+  }
+
+  .wf-title-input:hover {
+    border-color: var(--border-strong);
+    background: var(--surface-muted);
+  }
+
+  .wf-title-input:focus {
+    border-color: var(--running-border);
+    background: var(--surface);
+  }
+
+  .wf-meta-trigger {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    background: var(--surface-muted);
+    border: 1px solid var(--border);
+    box-shadow: none;
+  }
+
+  .wf-meta-trigger:hover:not(:disabled),
+  .wf-meta-trigger.active {
+    color: var(--text);
+    background: var(--surface-hover);
+    border-color: var(--border-strong);
+  }
+
+  .wf-dot-sep {
+    opacity: 0.55;
+  }
+
+  .wf-actions-cluster {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .wf-launch-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .wf-issue-select {
+    max-width: 220px;
+    padding: 4px 8px;
+    font-size: 12px;
+  }
+
+  .wf-feedback-bar {
+    padding: 6px 16px 0;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+
+  .wf-alert {
+    margin: 0 0 6px;
+    padding: 6px 10px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .wf-run-strip {
+    border-radius: 0;
+    border-top: 0;
+    border-right: 0;
+    border-bottom: 1px solid var(--border-strong);
+    flex-shrink: 0;
+  }
+
+  /* Canvas Stage */
+  .wf-canvas-stage {
+    position: relative;
+    flex: 1;
+    min-height: 220px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .wf-canvas-floating-bar {
+    position: absolute;
+    top: 10px;
+    right: 14px;
+    z-index: 15;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 8px;
+    background: var(--surface);
+    border: 1px solid var(--border-strong);
+    border-radius: 9px;
+    box-shadow: var(--shadow-sm);
+  }
+
+  .wf-canvas-hint {
+    padding: 0 4px;
+    font-size: 11px;
+  }
+
+  .wf-flow-shell.wf-canvas-fill {
+    position: relative;
+    flex: 1;
+    width: 100%;
+    height: 100%;
+    min-height: 220px;
+    background: var(--bg-dag);
+    box-shadow: inset 0 1px 3px rgba(17, 19, 24, 0.05);
+  }
+
+  .wf-flow-shell :global(.wf-svelte-flow.svelte-flow) {
+    --xy-background-color: var(--bg-dag);
+    --xy-background-pattern-color: var(--paper-dot);
+    --xy-edge-stroke: var(--edge-default);
+    --xy-edge-stroke-width: 2;
+    --xy-edge-stroke-selected: var(--edge-active);
+    --xy-connectionline-stroke: var(--running-border);
+    --xy-connectionline-stroke-width: 2;
+    --xy-node-color: var(--text);
+    --xy-node-background-color: var(--surface);
+    --xy-node-border: 1.5px solid var(--border-strong);
+    --xy-node-border-radius: 10px;
+    --xy-handle-background-color: var(--surface);
+    --xy-handle-border-color: var(--edge-default);
+    --xy-selection-background-color: var(--running-glow);
+    --xy-selection-border: 1px dashed var(--running-border);
+    --xy-controls-button-background-color: var(--surface);
+    --xy-controls-button-background-color-hover: var(--surface-hover);
+    --xy-controls-button-color: var(--text-secondary);
+    --xy-controls-button-color-hover: var(--text);
+    --xy-controls-button-border-color: var(--border);
+    --xy-controls-box-shadow: var(--shadow-sm);
+    --xy-edge-label-background-color: transparent;
+    --xy-edge-label-color: var(--text-secondary);
+    --xy-attribution-background-color: transparent;
+    background-color: var(--bg-dag);
+  }
+
+  .wf-flow-shell :global(.svelte-flow__node:focus),
+  .wf-flow-shell :global(.svelte-flow__node:focus-visible),
+  .wf-flow-shell :global(.svelte-flow__edge:focus),
+  .wf-flow-shell :global(.svelte-flow__edge:focus-visible) {
+    outline: none;
+  }
+
+  .wf-flow-shell :global(.svelte-flow__controls) {
+    margin: 12px 14px;
+    border-radius: 9px;
+    overflow: hidden;
+    border: 1px solid var(--border-strong);
+    background: var(--surface);
+    box-shadow: var(--shadow-sm);
+  }
+
+  .wf-flow-shell :global(.svelte-flow__controls-button) {
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border: 0;
+    border-bottom: 1px solid var(--border);
+    border-radius: 0;
+    background: var(--surface);
+    color: var(--text-secondary);
+    box-shadow: none;
+    transform: none;
+  }
+
+  .wf-flow-shell :global(.svelte-flow__controls-button:last-child) {
+    border-bottom: 0;
+  }
+
+  .wf-flow-shell :global(.svelte-flow__controls-button:hover:not(:disabled)) {
+    background: var(--surface-hover);
+    color: var(--text);
+    border-color: var(--border);
+  }
+
+  .wf-flow-shell :global(.svelte-flow__controls-button svg) {
+    max-width: 12px;
+    max-height: 12px;
+    fill: currentColor;
+  }
+
+  .wf-flow-shell :global(.svelte-flow__attribution) {
+    padding: 2px 6px;
+    font-size: 9.5px;
+    opacity: 0.6;
+  }
+
+  .wf-flow-shell :global(.svelte-flow__attribution a) {
+    color: var(--text-muted);
+  }
+
+  .edge-row.wf-edge-row-selected {
+    border-color: var(--running-border);
+    background: var(--info-bg);
+    box-shadow: 0 0 0 1px var(--running-border);
+  }
+
+  /* Bottom Collapsible Inspector Dock */
+  .wf-inspector {
+    flex-shrink: 0;
+    background: var(--surface);
+    border-top: 1px solid var(--border-strong);
+    display: flex;
+    flex-direction: column;
+  }
+
+  .wf-inspector-bar {
+    display: flex;
+    align-items: stretch;
+    justify-content: space-between;
+    gap: 8px 12px;
+    flex-wrap: wrap;
+    padding: 0 14px;
+    background: var(--subnav-bg);
+    min-height: 40px;
+  }
+
+  .wf-inspector-tab {
+    padding: 8px 13px;
+    font-size: 12.5px;
+  }
+
+  .wf-inspector-body {
+    border-top: 1px solid var(--border);
+    padding: 12px 16px 14px;
+    max-height: 268px;
+    overflow-y: auto;
+  }
+
+  .wf-step-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+  }
+
+  .wf-step-editor-grid {
+    display: grid;
+    grid-template-columns: minmax(300px, 1.25fr) minmax(240px, 1fr);
+    gap: 14px;
+    align-items: stretch;
+  }
+
+  .wf-prompt-field {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .wf-prompt-field textarea {
+    flex: 1;
+    min-height: 108px;
+  }
+
+  .wf-edges-editor-grid {
+    display: grid;
+    grid-template-columns: minmax(280px, 1.15fr) minmax(280px, 1fr);
+    gap: 16px;
+    align-items: start;
+  }
+
+  .wf-add-edge-form {
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: var(--surface-muted);
+    border: 1px solid var(--border);
+  }
+
+  .wf-settings-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px 12px;
+  }
+
+  .wf-attempts-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+    gap: 8px;
+  }
+
+  @media (max-width: 960px) {
+    .wf-workspace {
+      flex-direction: column;
+      height: auto;
+      min-height: calc(100vh - 49px);
+      overflow: visible;
+    }
+
+    .wf-rail {
+      width: 100%;
+      flex: none;
+      max-height: 320px;
+      border-right: 0;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .wf-canvas-stage,
+    .wf-flow-shell.wf-canvas-fill {
+      min-height: 420px;
+      height: 420px;
+    }
+
+    .wf-inspector-body {
+      max-height: none;
+    }
+
+    .wf-step-editor-grid,
+    .wf-edges-editor-grid {
+      grid-template-columns: 1fr;
+    }
+
+    .wf-settings-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+
+  @media (max-width: 640px) {
+    .wf-settings-grid {
+      grid-template-columns: 1fr;
+    }
+
+    .wf-canvas-hint {
+      display: none;
+    }
+  }
+</style>

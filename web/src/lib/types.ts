@@ -150,6 +150,16 @@ export interface Comment {
   created_at: number;
 }
 
+export interface ProjectEvent {
+  id: number;
+  project: string | null;
+  issue: string | null;
+  actor: string;
+  kind: string;
+  detail: Record<string, unknown>;
+  created_at: number;
+}
+
 export interface MilestoneRollup {
   milestone: Milestone | null;
   total: number;
