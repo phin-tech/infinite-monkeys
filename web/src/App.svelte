@@ -166,10 +166,12 @@
   <PlansView
     {projects}
     {issues}
+    {workflows}
     {showArchived}
     {selectedIssueId}
     onToggleShowArchived={handleToggleShowArchived}
     onSelectIssue={(id) => (selectedIssueId = id)}
+    onOpenWorkflowRun={openWorkflowRunFromElsewhere}
     onRefresh={refreshAll}
   />
 {:else if activeTab === "schedules"}

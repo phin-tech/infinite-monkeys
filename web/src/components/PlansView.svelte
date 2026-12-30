@@ -9,9 +9,13 @@
     PlanStatus,
     ProjectDetail,
     ProjectSummary,
+    Run,
+    WorkflowDetail,
+    WorkflowRun,
   } from "../lib/types";
   import {
     api,
+    formatCost,
     formatTime,
     leaseText,
     parseCheckboxes,
@@ -21,18 +25,22 @@
   let {
     projects,
     issues,
+    workflows,
     showArchived,
     selectedIssueId,
     onToggleShowArchived,
     onSelectIssue,
+    onOpenWorkflowRun,
     onRefresh,
   }: {
     projects: ProjectSummary[];
     issues: Issue[];
+    workflows: WorkflowDetail[];
     showArchived: boolean;
     selectedIssueId: string | null;
     onToggleShowArchived: (v: boolean) => void;
     onSelectIssue: (id: string | null) => void;
+    onOpenWorkflowRun: (workflowRunId: string) => void;
     onRefresh: () => Promise<void>;
   } = $props();
 
@@ -155,6 +163,11 @@
   // Issue detail state
   let comments = $state<Comment[]>([]);
   let attachments = $state<Attachment[]>([]);
+  let allWorkflowRuns = $state<WorkflowRun[]>([]);
+  let issueWorkflowRuns = $state<WorkflowRun[]>([]);
+  let selectedWorkflowId = $state("");
+  let startingWorkflow = $state(false);
+  let lastStartedRun = $state<WorkflowRun | null>(null);
   let loadingDetail = $state(false);
   let detailError = $state("");
   let newComment = $state("");
@@ -164,6 +177,22 @@
   let addingAttachment = $state(false);
   let busyAction = $state(false);
   let busyCheckIndex = $state<number | null>(null);
+
+  function workflowName(workflowId: string): string {
+    return (
+      workflows.find((w) => w.workflow.id === workflowId)?.workflow.name ??
+      workflowId
+    );
+  }
+
+  function latestRunForIssue(issueId: string): WorkflowRun | null {
+    const fromIssue = selectedIssueId === issueId ? issueWorkflowRuns : [];
+    const fromAll = allWorkflowRuns.filter((r) => r.issue_id === issueId);
+    const candidates = [...fromIssue, ...fromAll];
+    if (candidates.length === 0) return null;
+    candidates.sort((a, b) => b.started_at - a.started_at);
+    return candidates[0];
+  }
 
   let projectLoadSeq = 0;
   let detailLoadSeq = 0;
@@ -200,12 +229,27 @@
     }
   }
 
+  // Keep selectedWorkflowId defaulted to an available workflow.
+  $effect(() => {
+    if (workflows.length === 0) {
+      selectedWorkflowId = "";
+      return;
+    }
+    if (
+      !selectedWorkflowId ||
+      !workflows.some((w) => w.workflow.id === selectedWorkflowId)
+    ) {
+      selectedWorkflowId = workflows[0].workflow.id;
+    }
+  });
+
   // Keep selectedProjectId valid if the project disappears when hiding archived plans.
   $effect(() => {
     if (selectedProjectId && !projects.some((p) => p.id === selectedProjectId)) {
       selectedProjectId = null;
       projectDetail = null;
       projectStatus = null;
+      allWorkflowRuns = [];
     }
   });
 
@@ -214,16 +258,18 @@
     loadingProject = true;
     try {
       const encoded = encodeURIComponent(projectId);
-      const [detail, status] = await Promise.all([
+      const [detail, status, wfRuns] = await Promise.all([
         api<ProjectDetail>(
           "GET",
           `/projects/${encoded}?include_archived=${includeArchived ? "true" : "false"}`,
         ),
         api<PlanStatus>("GET", `/projects/${encoded}/status`),
+        api<WorkflowRun[]>("GET", "/workflow-runs"),
       ]);
       if (seq !== projectLoadSeq) return;
       projectDetail = detail;
       projectStatus = status;
+      allWorkflowRuns = wfRuns;
     } catch (err) {
       if (seq !== projectLoadSeq) return;
       error = err instanceof Error ? err.message : String(err);
@@ -238,6 +284,7 @@
     if (!pid) {
       projectDetail = null;
       projectStatus = null;
+      allWorkflowRuns = [];
       return;
     }
     void loadProject(pid, arch);
@@ -249,13 +296,15 @@
     detailError = "";
     try {
       const encoded = encodeURIComponent(issueId);
-      const [loadedComments, loadedAttachments] = await Promise.all([
+      const [loadedComments, loadedAttachments, loadedRuns] = await Promise.all([
         api<Comment[]>("GET", `/issues/${encoded}/comments`),
         api<Attachment[]>("GET", `/issues/${encoded}/attachments`),
+        api<WorkflowRun[]>("GET", `/workflow-runs?issue_id=${encoded}`),
       ]);
       if (seq !== detailLoadSeq) return;
       comments = loadedComments;
       attachments = loadedAttachments;
+      issueWorkflowRuns = loadedRuns;
     } catch (err) {
       if (seq !== detailLoadSeq) return;
       detailError = err instanceof Error ? err.message : String(err);
@@ -266,9 +315,11 @@
 
   $effect(() => {
     const id = selectedIssueId;
+    lastStartedRun = null;
     if (!id) {
       comments = [];
       attachments = [];
+      issueWorkflowRuns = [];
       detailError = "";
       return;
     }
@@ -340,6 +391,18 @@
       groups.push({ milestone: null, items: unassigned });
     }
     return groups;
+  });
+
+  let projectWorkflowRuns = $derived.by(() => {
+    if (
+      !selectedProjectId ||
+      !projectDetail ||
+      projectDetail.project.id !== selectedProjectId
+    ) {
+      return [];
+    }
+    const issueIds = new Set(projectDetail.issues.map((i) => i.id));
+    return allWorkflowRuns.filter((r) => issueIds.has(r.issue_id));
   });
 
   let selectedIssueCheckboxes = $derived(
@@ -610,6 +673,34 @@
     addingAttachment = false;
   }
 
+  async function startWorkflowOnIssue(issueId: string) {
+    if (!selectedWorkflowId) return;
+    const wfId = selectedWorkflowId;
+    const wfName = workflowName(wfId);
+    startingWorkflow = true;
+    lastStartedRun = null;
+    await runAction(async () => {
+      const result = await api<{ workflow_run: WorkflowRun; run: Run | null }>(
+        "POST",
+        `/workflows/${encodeURIComponent(wfId)}/start`,
+        { issue_id: issueId },
+      );
+      const started = result.workflow_run;
+      lastStartedRun = started;
+      issueWorkflowRuns = [
+        started,
+        ...issueWorkflowRuns.filter((r) => r.id !== started.id),
+      ];
+      allWorkflowRuns = [
+        started,
+        ...allWorkflowRuns.filter((r) => r.id !== started.id),
+      ];
+      showNotice(`Started “${wfName}” on ${issueId}.`);
+      await refreshAll();
+    }, true);
+    startingWorkflow = false;
+  }
+
   // Context menus
   function openProjectMenu(event: MouseEvent, project: ProjectSummary) {
     openContextMenu(event, project.name, [
@@ -651,7 +742,18 @@
   }
 
   function openIssueMenu(event: MouseEvent, issue: Issue) {
+    const latestRun = latestRunForIssue(issue.id);
     openContextMenu(event, issue.title, [
+      ...(latestRun
+        ? [
+            {
+              label: "View Latest Run DAG",
+              hint: latestRun.status,
+              action: () => onOpenWorkflowRun(latestRun.id),
+            },
+            { sep: true as const },
+          ]
+        : []),
       ...QUICK_MOVE_STATES.map((entry) => ({
         label: `Move to ${entry.label}`,
         hint: issue.state === entry.state ? "current" : undefined,
@@ -1019,6 +1121,38 @@
         {/if}
       </div>
 
+      <!-- Workflow Executions for Project -->
+      {#if projectWorkflowRuns.length > 0}
+        <div class="panel" style="margin-top: 12px; padding: 11px 14px;">
+          <h2 style="margin: 0 0 8px;">Workflow Executions ({projectWorkflowRuns.length})</h2>
+          <div class="stack" style="gap: 6px;">
+            {#each projectWorkflowRuns as run (run.id)}
+              <div
+                class="run-item between"
+                style="margin-bottom: 0; padding: 7px 10px; gap: 8px;"
+              >
+                <div class="row" style="gap: 6px; min-width: 0; flex: 1;">
+                  <span class="pill {run.status}">{run.status}</span>
+                  <span style="font-weight: 600; font-size: 12.5px;">
+                    {workflowName(run.workflow_id)}
+                  </span>
+                  <span class="meta mono">{run.issue_id}</span>
+                  <span class="meta mono">Loop {run.loop_count}</span>
+                  <span class="meta mono">{formatCost(run.total_cost_usd)}</span>
+                </div>
+                <button
+                  type="button"
+                  class="pill info dag-jump-pill"
+                  onclick={() => onOpenWorkflowRun(run.id)}
+                >
+                  View DAG →
+                </button>
+              </div>
+            {/each}
+          </div>
+        </div>
+      {/if}
+
       <!-- Quick Add Issue in Project -->
       <form class="panel stack" style="margin-top: 14px;" onsubmit={addIssue}>
         <h2 style="margin: 0;">Add Issue</h2>
@@ -1257,6 +1391,88 @@
           {#if selectedIssue.body}
             <div class="body section-divider">{selectedIssue.body}</div>
           {/if}
+
+          <!-- Workflow Runs & Start Workflow -->
+          <div class="section-divider">
+            <h2>Workflow Runs ({issueWorkflowRuns.length})</h2>
+            {#if loadingDetail && issueWorkflowRuns.length === 0}
+              <p class="meta">Loading…</p>
+            {:else if issueWorkflowRuns.length === 0}
+              <p class="meta" style="margin: 0 0 8px;">No workflow runs on this issue yet.</p>
+            {:else}
+              <div class="stack" style="gap: 6px; margin-bottom: 8px;">
+                {#each issueWorkflowRuns as run (run.id)}
+                  <div
+                    class="run-item between"
+                    style="margin-bottom: 0; padding: 7px 10px; gap: 8px;"
+                  >
+                    <div class="row" style="gap: 6px; min-width: 0; flex: 1;">
+                      <span class="pill {run.status}">{run.status}</span>
+                      <span style="font-weight: 600; font-size: 12.5px;">
+                        {workflowName(run.workflow_id)}
+                      </span>
+                      <span class="meta mono">Loop {run.loop_count}</span>
+                      <span class="meta mono">{formatCost(run.total_cost_usd)}</span>
+                    </div>
+                    <button
+                      type="button"
+                      class="pill info dag-jump-pill"
+                      onclick={() => onOpenWorkflowRun(run.id)}
+                    >
+                      View DAG →
+                    </button>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+
+            {#if workflows.length > 0}
+              <form
+                class="row"
+                style="gap: 6px; margin-top: 6px;"
+                onsubmit={(e) => {
+                  e.preventDefault();
+                  void startWorkflowOnIssue(selectedIssue!.id);
+                }}
+              >
+                <select
+                  aria-label="Run workflow"
+                  bind:value={selectedWorkflowId}
+                  disabled={startingWorkflow}
+                  style="flex: 1; min-width: 140px;"
+                >
+                  {#each workflows as wf (wf.workflow.id)}
+                    <option value={wf.workflow.id}>{wf.workflow.name}</option>
+                  {/each}
+                </select>
+                <button
+                  type="submit"
+                  class="ok small"
+                  disabled={startingWorkflow || !selectedWorkflowId}
+                >
+                  {startingWorkflow ? "Starting…" : "Start"}
+                </button>
+              </form>
+            {/if}
+
+            {#if lastStartedRun && lastStartedRun.issue_id === selectedIssue.id}
+              <div class="row meta" style="gap: 6px; margin-top: 6px;">
+                <span>
+                  Started
+                  <strong style="color: var(--text);">
+                    {workflowName(lastStartedRun.workflow_id)}
+                  </strong>
+                </span>
+                <button
+                  type="button"
+                  class="pill info dag-jump-pill"
+                  onclick={() => onOpenWorkflowRun(lastStartedRun!.id)}
+                >
+                  View DAG →
+                </button>
+              </div>
+            {/if}
+          </div>
 
           <!-- Acceptance Criteria -->
           {#if selectedIssueCheckboxes.length > 0}
