@@ -30,7 +30,7 @@ const SCHEDULE_COLUMNS: &str = "id, name, enabled, kind, cron_expr, from_state, 
     last_run_at, next_run_at, created_by, created_at, updated_at";
 
 const WORKFLOW_COLUMNS: &str = "id, name, description, enabled, project_id, trigger_state, \
-    max_loops, budget_usd, created_by, created_at, updated_at";
+    max_loops, budget_usd, created_by, created_at, updated_at, version";
 
 const WORKFLOW_STEP_COLUMNS: &str = "id, workflow_id, step_key, name, step_kind, check_kind, sub_workflow_id, agent_name, \
     prompt_template, enter_state, is_entry, pos_x, pos_y";
@@ -40,7 +40,7 @@ const WORKFLOW_EDGE_COLUMNS: &str =
 
 const WORKFLOW_RUN_COLUMNS: &str = "id, workflow_id, issue_id, parent_workflow_run_id, status, current_step, loop_count, \
     total_input_tokens, total_output_tokens, total_cache_read_tokens, total_cost_usd, \
-    started_by, started_at, finished_at, milestone_id";
+    started_by, started_at, finished_at, milestone_id, workflow_version";
 
 const MAX_SUB_WORKFLOW_DEPTH: usize = 5;
 
@@ -1703,6 +1703,7 @@ pub struct Workflow {
     pub trigger_state: Option<IssueState>,
     pub max_loops: i64,
     pub budget_usd: Option<f64>,
+    pub version: i64,
     pub created_by: String,
     pub created_at: i64,
     pub updated_at: i64,
@@ -1751,6 +1752,7 @@ pub struct WorkflowDetail {
 pub struct WorkflowRun {
     pub id: String,
     pub workflow_id: String,
+    pub workflow_version: i64,
     pub issue_id: String,
     pub milestone_id: Option<String>,
     pub parent_workflow_run_id: Option<String>,
@@ -1854,7 +1856,70 @@ pub fn create_workflow(
         )?;
         insert_workflow_graph(tx, &id, input, entry_index)
     })?;
-    get_workflow(store, &id)
+    let detail = get_workflow(store, &id)?;
+    record_workflow_revision(store, &detail, &detail.workflow.created_by, now)?;
+    Ok(detail)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct WorkflowRevision {
+    pub id: String,
+    pub workflow_id: String,
+    pub version: i64,
+    pub snapshot: serde_json::Value,
+    pub created_by: String,
+    pub created_at: i64,
+}
+
+fn record_workflow_revision(
+    store: &Store,
+    detail: &WorkflowDetail,
+    actor: &str,
+    now: i64,
+) -> Result<(), WorkError> {
+    let rev_id = new_id("WVR");
+    let snapshot_json = serde_json::to_string(detail)
+        .map_err(|err| WorkError::Invalid(format!("failed to serialize workflow revision: {err}")))?;
+    store.db().execute(
+        "INSERT INTO workflow_revisions (id, workflow_id, version, snapshot_json, created_by, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        &[
+            rev_id.as_str().into(),
+            detail.workflow.id.as_str().into(),
+            detail.workflow.version.into(),
+            snapshot_json.as_str().into(),
+            actor.into(),
+            now.into(),
+        ],
+    )?;
+    Ok(())
+}
+
+/// Lists immutable revision snapshots for a workflow, newest version first.
+pub fn list_workflow_revisions(
+    store: &Store,
+    workflow_id: &str,
+) -> Result<Vec<WorkflowRevision>, WorkError> {
+    let _ = get_workflow(store, workflow_id)?;
+    Ok(store.db().query_all(
+        "SELECT id, workflow_id, version, snapshot_json, created_by, created_at
+         FROM workflow_revisions
+         WHERE workflow_id = ?1
+         ORDER BY version DESC",
+        &[workflow_id.into()],
+        |row| {
+            let raw = row.get_string(3)?;
+            let snapshot = serde_json::from_str(&raw).unwrap_or(serde_json::Value::Null);
+            Ok(WorkflowRevision {
+                id: row.get_string(0)?,
+                workflow_id: row.get_string(1)?,
+                version: row.get_i64(2)?,
+                snapshot,
+                created_by: row.get_string(4)?,
+                created_at: row.get_i64(5)?,
+            })
+        },
+    )?)
 }
 
 /// Lists all Workflows with their steps and edges.
@@ -1903,7 +1968,8 @@ pub fn replace_workflow(
         tx.execute(
             "UPDATE workflows SET
                  name = ?2, description = ?3, enabled = ?4, project_id = ?5,
-                 trigger_state = ?6, max_loops = ?7, budget_usd = ?8, updated_at = ?9
+                 trigger_state = ?6, max_loops = ?7, budget_usd = ?8, updated_at = ?9,
+                 version = version + 1
              WHERE id = ?1",
             &[
                 id.into(),
@@ -1927,7 +1993,9 @@ pub fn replace_workflow(
         )?;
         insert_workflow_graph(tx, id, input, entry_index)
     })?;
-    get_workflow(store, id)
+    let updated = get_workflow(store, id)?;
+    record_workflow_revision(store, &updated, &updated.workflow.created_by, now)?;
+    Ok(updated)
 }
 
 /// Deletes a Workflow and cascades to its steps, edges, and workflow runs.
@@ -1986,12 +2054,13 @@ fn start_workflow_with_parent(
     let wf_run_id = new_id("WFR");
     store.db().execute(
         "INSERT INTO workflow_runs (
-             id, workflow_id, issue_id, milestone_id, parent_workflow_run_id, status, current_step, loop_count,
+             id, workflow_id, workflow_version, issue_id, milestone_id, parent_workflow_run_id, status, current_step, loop_count,
              started_by, started_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, 'running', ?6, 0, ?7, ?8)",
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running', ?7, 0, ?8, ?9)",
         &[
             wf_run_id.as_str().into(),
             workflow_id.into(),
+            detail.workflow.version.into(),
             issue_id.into(),
             issue.milestone.as_deref().into(),
             parent_workflow_run_id.into(),
@@ -3251,6 +3320,7 @@ fn workflow_from_row(row: &DbRow) -> Result<Workflow, DbError> {
         created_by: row.get_string(8)?,
         created_at: row.get_i64(9)?,
         updated_at: row.get_i64(10)?,
+        version: row.get_i64(11)?,
     })
 }
 
@@ -3627,6 +3697,7 @@ fn workflow_run_from_row(row: &DbRow) -> Result<WorkflowRun, DbError> {
         started_at: row.get_i64(12)?,
         finished_at: row.get_opt_i64(13)?,
         milestone_id: row.get_opt_string(14)?,
+        workflow_version: row.get_i64(15)?,
     })
 }
 

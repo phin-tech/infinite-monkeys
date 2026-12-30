@@ -811,6 +811,9 @@ pub fn handle_with_query_with_auth(
         ("GET", ["workflows", id]) => automation::get_workflow(store, id)
             .map(|workflow| (200, json!(workflow)))
             .map_err(Failure::Work),
+        ("GET", ["workflows", id, "revisions"]) => automation::list_workflow_revisions(store, id)
+            .map(|revisions| (200, json!(revisions)))
+            .map_err(Failure::Work),
         ("PUT", ["workflows", id]) => parse::<WorkflowInput>(body).and_then(|input| {
             automation::replace_workflow(store, id, &input, now)
                 .map(|workflow| (200, json!(workflow)))

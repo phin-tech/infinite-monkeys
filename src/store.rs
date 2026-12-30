@@ -280,9 +280,19 @@ const V2_TABLES: &str = "
         trigger_state TEXT,
         max_loops INTEGER NOT NULL DEFAULT 3,
         budget_usd REAL,
+        version INTEGER NOT NULL DEFAULT 1,
         created_by TEXT NOT NULL,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS workflow_revisions (
+        id TEXT PRIMARY KEY,
+        workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+        version INTEGER NOT NULL,
+        snapshot_json TEXT NOT NULL,
+        created_by TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        UNIQUE (workflow_id, version)
     );
     CREATE TABLE IF NOT EXISTS workflow_steps (
         id TEXT PRIMARY KEY,
@@ -313,6 +323,7 @@ const V2_TABLES: &str = "
     CREATE TABLE IF NOT EXISTS workflow_runs (
         id TEXT PRIMARY KEY,
         workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+        workflow_version INTEGER NOT NULL DEFAULT 1,
         issue_id TEXT NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
         milestone_id TEXT REFERENCES milestones(id) ON DELETE SET NULL,
         parent_workflow_run_id TEXT REFERENCES workflow_runs(id) ON DELETE SET NULL,
@@ -822,6 +833,9 @@ impl Store {
         }
         if version < 19 {
             migrate_v19(&mut connection)?;
+        }
+        if version < 20 {
+            migrate_v20(&mut connection)?;
         }
         Ok(Store {
             db: Db::Sqlite(connection),
@@ -2802,6 +2816,44 @@ fn migrate_v19(connection: &mut Connection) -> Result<(), WorkError> {
     Ok(())
 }
 
+fn migrate_v20(connection: &mut Connection) -> Result<(), WorkError> {
+    let tx = connection.transaction()?;
+    let wf_cols: HashSet<String> = {
+        let mut statement = tx.prepare("PRAGMA table_info(workflows)")?;
+        let mapped = statement.query_map([], |row| row.get::<_, String>(1))?;
+        mapped.collect::<Result<HashSet<_>, _>>()?
+    };
+    if !wf_cols.contains("version") {
+        tx.execute_batch(
+            "ALTER TABLE workflows ADD COLUMN version INTEGER NOT NULL DEFAULT 1;",
+        )?;
+    }
+    let wfr_cols: HashSet<String> = {
+        let mut statement = tx.prepare("PRAGMA table_info(workflow_runs)")?;
+        let mapped = statement.query_map([], |row| row.get::<_, String>(1))?;
+        mapped.collect::<Result<HashSet<_>, _>>()?
+    };
+    if !wfr_cols.contains("workflow_version") {
+        tx.execute_batch(
+            "ALTER TABLE workflow_runs ADD COLUMN workflow_version INTEGER NOT NULL DEFAULT 1;",
+        )?;
+    }
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS workflow_revisions (
+            id TEXT PRIMARY KEY,
+            workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+            version INTEGER NOT NULL,
+            snapshot_json TEXT NOT NULL,
+            created_by TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            UNIQUE (workflow_id, version)
+        );",
+    )?;
+    tx.pragma_update(None, "user_version", 20)?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn validate_default_role(raw: &str) -> Result<String, WorkError> {
     let role = raw.trim().to_ascii_lowercase();
     if role.is_empty()
@@ -3351,7 +3403,7 @@ mod tests {
         // v17 adds workers tracking by owner,
         // and v18 adds milestones.{branch, pr_url, integration_status},
         // and v19 adds milestone_id to workflow_runs and runs.
-        assert_eq!(v, 19);
+        assert_eq!(v, 20);
         store.health_check().unwrap();
 
         let issue = store.issue("WORK-old1").unwrap();
@@ -4446,7 +4498,7 @@ mod tests {
             .db()
             .query_row("PRAGMA user_version", &[], |row| row.get_i64(0))
             .unwrap();
-        assert_eq!(v, 19);
+        assert_eq!(v, 20);
 
         let proj = store.project("PRJ-1").unwrap();
         assert_eq!(proj.build_agent, None);

@@ -236,9 +236,19 @@ const POSTGRES_V2_SCHEMA: &str = "
         trigger_state TEXT,
         max_loops BIGINT NOT NULL DEFAULT 3,
         budget_usd DOUBLE PRECISION,
+        version BIGINT NOT NULL DEFAULT 1,
         created_by TEXT NOT NULL,
         created_at BIGINT NOT NULL,
         updated_at BIGINT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS workflow_revisions (
+        id TEXT PRIMARY KEY,
+        workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+        version BIGINT NOT NULL,
+        snapshot_json TEXT NOT NULL,
+        created_by TEXT NOT NULL,
+        created_at BIGINT NOT NULL,
+        UNIQUE (workflow_id, version)
     );
     CREATE TABLE IF NOT EXISTS workflow_steps (
         id TEXT PRIMARY KEY,
@@ -269,6 +279,7 @@ const POSTGRES_V2_SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS workflow_runs (
         id TEXT PRIMARY KEY,
         workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+        workflow_version BIGINT NOT NULL DEFAULT 1,
         issue_id TEXT NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
         milestone_id TEXT REFERENCES milestones(id) ON DELETE SET NULL,
         parent_workflow_run_id TEXT REFERENCES workflow_runs(id) ON DELETE SET NULL,
@@ -1217,6 +1228,30 @@ impl Db {
                 tx.execute(
                     "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
                     &[DbVal::Int(19)],
+                )?;
+            }
+            let v20_applied = tx.query_opt(
+                "SELECT version FROM schema_migrations WHERE version = ?1",
+                &[DbVal::Int(20)],
+                |row| row.get_i64(0),
+            )?;
+            if v20_applied.is_none() {
+                tx.execute_batch(
+                    "ALTER TABLE workflows ADD COLUMN IF NOT EXISTS version BIGINT NOT NULL DEFAULT 1;
+                     ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS workflow_version BIGINT NOT NULL DEFAULT 1;
+                     CREATE TABLE IF NOT EXISTS workflow_revisions (
+                         id TEXT PRIMARY KEY,
+                         workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+                         version BIGINT NOT NULL,
+                         snapshot_json TEXT NOT NULL,
+                         created_by TEXT NOT NULL,
+                         created_at BIGINT NOT NULL,
+                         UNIQUE (workflow_id, version)
+                     );",
+                )?;
+                tx.execute(
+                    "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
+                    &[DbVal::Int(20)],
                 )?;
             }
             Ok::<(), DbError>(())
