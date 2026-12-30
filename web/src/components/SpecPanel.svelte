@@ -1,6 +1,7 @@
 <script lang="ts">
   import { ApiError, api, formatTime } from "../lib/api";
   import { parseMarkdown, type BlockNode, type InlineNode } from "../lib/markdown";
+  import { toast, toastError } from "../lib/toasts.svelte";
   import type {
     AgentProfile,
     ApprovalStatus,
@@ -72,25 +73,13 @@
   let reviewNote = $state("");
   let submitting = $state(false);
   let conflictMessage = $state("");
-  let error = $state("");
-  let notice = $state("");
   let resolvingCommentId = $state<string | null>(null);
 
   let reviewLoadSeq = 0;
-  let noticeTimer: ReturnType<typeof setTimeout> | null = null;
   let highlightTimer: ReturnType<typeof setTimeout> | null = null;
-
-  function showNotice(msg: string) {
-    notice = msg;
-    if (noticeTimer) clearTimeout(noticeTimer);
-    noticeTimer = setTimeout(() => {
-      notice = "";
-    }, 3500);
-  }
 
   $effect(() => {
     return () => {
-      if (noticeTimer) clearTimeout(noticeTimer);
       if (highlightTimer) clearTimeout(highlightTimer);
     };
   });
@@ -256,7 +245,7 @@
       }
     } catch (err) {
       if (seq !== reviewLoadSeq) return;
-      error = err instanceof Error ? err.message : String(err);
+      toastError(err instanceof Error ? err.message : String(err));
     } finally {
       if (seq === reviewLoadSeq) {
         loadingReviews = false;
@@ -284,7 +273,6 @@
       draftCommentBody = "";
       reviewNote = "";
       conflictMessage = "";
-      error = "";
       specDiff = "";
       diffAfterVersion = null;
       diffFetchedKey = null;
@@ -347,7 +335,6 @@
 
   async function reloadLatest() {
     conflictMessage = "";
-    error = "";
     const prevDirty = isDirty;
     try {
       const res = await api<PlanReviewResponse>(
@@ -364,13 +351,13 @@
       diffAfterVersion = res.after_version;
       diffFetchedKey = `${project.id}:${res.spec_version}:${res.after_version ?? "base"}`;
       await onProjectUpdated();
-      showNotice(
+      toast(
         prevDirty
           ? `Reloaded latest spec (v${res.spec_version}). Local edits were discarded.`
           : `Reloaded spec v${res.spec_version}.`,
       );
     } catch (err) {
-      error = err instanceof Error ? err.message : String(err);
+      toastError(err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -415,20 +402,19 @@
 
   async function saveReviewAgent(nextAgent: string) {
     savingReviewAgent = true;
-    error = "";
     try {
       await api("PATCH", `/projects/${encodeURIComponent(project.id)}`, {
         review_agent: nextAgent.trim() || null,
       });
       reviewAgentInput = nextAgent.trim();
       await onProjectUpdated();
-      showNotice(
+      toast(
         reviewAgentInput
           ? `Review agent set to ${reviewAgentInput}.`
           : "Cleared review agent.",
       );
     } catch (err) {
-      error = err instanceof Error ? err.message : String(err);
+      toastError(err instanceof Error ? err.message : String(err));
     } finally {
       savingReviewAgent = false;
     }
@@ -436,7 +422,6 @@
 
   async function toggleCommentStatus(comment: SpecComment) {
     resolvingCommentId = comment.id;
-    error = "";
     const nextStatus = comment.status === "open" ? "resolved" : "open";
     try {
       await api(
@@ -448,11 +433,11 @@
         project.id,
         mode === "diff" ? diffAfterVersion : undefined,
       );
-      showNotice(
+      toast(
         nextStatus === "resolved" ? "Comment resolved." : "Comment reopened.",
       );
     } catch (err) {
-      error = err instanceof Error ? err.message : String(err);
+      toastError(err instanceof Error ? err.message : String(err));
     } finally {
       resolvingCommentId = null;
     }
@@ -460,7 +445,6 @@
 
   async function submitReview(status: ApprovalStatus) {
     submitting = true;
-    error = "";
     conflictMessage = "";
     try {
       const payload: {
@@ -505,18 +489,18 @@
       await onProjectUpdated();
 
       if (status === "approved") {
-        showNotice(`Approved plan (v${res.spec_version}).`);
+        toast(`Approved plan (v${res.spec_version}).`);
       } else if (status === "changes_requested") {
-        showNotice(`Requested changes (v${res.spec_version}).`);
+        toast(`Requested changes (v${res.spec_version}).`);
       } else {
-        showNotice(`Saved draft review (v${res.spec_version}).`);
+        toast(`Saved draft review (v${res.spec_version}).`);
       }
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
         conflictMessage =
           "The spec changed remotely since you started editing (409 Conflict). Reload the latest version before submitting.";
       } else {
-        error = err instanceof Error ? err.message : String(err);
+        toastError(err instanceof Error ? err.message : String(err));
       }
     } finally {
       submitting = false;
@@ -754,13 +738,6 @@
         Reload latest
       </button>
     </div>
-  {/if}
-
-  {#if error}
-    <div class="error" role="alert" style="margin: 0;">{error}</div>
-  {/if}
-  {#if notice}
-    <div class="notice" role="status" style="margin: 0;">{notice}</div>
   {/if}
 
   <!-- Two-Column Workspace: Spec Document/Editor/Diff + Sticky Review Rail -->

@@ -29,6 +29,7 @@
   } from "../lib/api";
   import { openContextMenu } from "../lib/contextMenu.svelte";
   import { routeUrl } from "../lib/router";
+  import { toast, toastError } from "../lib/toasts.svelte";
 
   let {
     projects,
@@ -154,10 +155,6 @@
       .join(" · ");
   }
 
-  let error = $state("");
-  let notice = $state("");
-  let noticeTimer: ReturnType<typeof setTimeout> | null = null;
-
   let nowSec = $state(Math.floor(Date.now() / 1000));
 
   // All Issues filter
@@ -273,7 +270,6 @@
   let startingWorkflow = $state(false);
   let lastStartedRun = $state<WorkflowRun | null>(null);
   let loadingDetail = $state(false);
-  let detailError = $state("");
   let newComment = $state("");
   let postingComment = $state(false);
   let newAttachUrl = $state("");
@@ -309,7 +305,7 @@
     return () => clearInterval(interval);
   });
 
-  // Clear pending notice timeout on teardown and keep queue runs fresh.
+  // Keep queue runs fresh.
   $effect(() => {
     void loadAgentProfiles();
     void loadQueueRuns();
@@ -318,24 +314,15 @@
     }, 10_000);
     return () => {
       clearInterval(runsTimer);
-      if (noticeTimer) clearTimeout(noticeTimer);
     };
   });
-
-  function showNotice(message: string) {
-    notice = message;
-    if (noticeTimer) clearTimeout(noticeTimer);
-    noticeTimer = setTimeout(() => {
-      notice = "";
-    }, 3500);
-  }
 
   async function copyText(text: string, label: string) {
     try {
       await navigator.clipboard.writeText(text);
-      showNotice(`Copied ${label}: ${text}`);
+      toast(`Copied ${label}: ${text}`);
     } catch {
-      error = `Could not copy ${label} to clipboard.`;
+      toastError(`Could not copy ${label} to clipboard.`);
     }
   }
 
@@ -423,7 +410,7 @@
         recordedReviews + fallbackReview + revCount + commentCount;
     } catch (err) {
       if (seq !== projectLoadSeq) return;
-      error = err instanceof Error ? err.message : String(err);
+      toastError(err instanceof Error ? err.message : String(err));
     } finally {
       if (seq === projectLoadSeq) loadingProject = false;
     }
@@ -452,7 +439,6 @@
       if (wasInitial || selectedIssueId || !pid) {
         projectTab = "issues";
       }
-      error = "";
     }
     if (!pid) {
       projectDetail = null;
@@ -477,7 +463,6 @@
   async function loadIssueDetail(issueId: string) {
     const seq = ++detailLoadSeq;
     loadingDetail = true;
-    detailError = "";
     try {
       const encoded = encodeURIComponent(issueId);
       const [loadedComments, loadedAttachments, loadedRuns] = await Promise.all([
@@ -491,7 +476,7 @@
       issueWorkflowRuns = loadedRuns;
     } catch (err) {
       if (seq !== detailLoadSeq) return;
-      detailError = err instanceof Error ? err.message : String(err);
+      toastError(err instanceof Error ? err.message : String(err));
     } finally {
       if (seq === detailLoadSeq) loadingDetail = false;
     }
@@ -504,7 +489,6 @@
       comments = [];
       attachments = [];
       issueWorkflowRuns = [];
-      detailError = "";
       return;
     }
     void loadIssueDetail(id);
@@ -604,24 +588,13 @@
     showEditBuilder = false;
     editBuildAgent = "";
     newIssueMilestone = "";
-    error = "";
   }
 
-  async function runAction(fn: () => Promise<void>, isDetail = false) {
-    if (isDetail) {
-      detailError = "";
-    } else {
-      error = "";
-    }
+  async function runAction(fn: () => Promise<void>, _isDetail = false) {
     try {
       await fn();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (isDetail) {
-        detailError = msg;
-      } else {
-        error = msg;
-      }
+      toastError(err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -647,7 +620,7 @@
       showNewPlan = false;
       await onRefresh();
       onSelectProject(created.project.id);
-      showNotice(`Created plan “${name}”.`);
+      toast(`Created plan “${name}”.`);
     });
     creatingPlan = false;
   }
@@ -693,7 +666,7 @@
         build_agent: value,
       });
       showEditBuilder = false;
-      showNotice(
+      toast(
         value ? "Updated builder profile." : "Builder set to workspace default.",
       );
       await refreshAll();
@@ -711,9 +684,9 @@
       );
       const issuePart = res.issue ? ` for ${res.issue.id}` : "";
       if (res.already_queued) {
-        showNotice(`Build already queued (${res.run.id}${issuePart}).`);
+        toast(`Build already queued (${res.run.id}${issuePart}).`);
       } else {
-        showNotice(`Started build (${res.run.id}${issuePart}).`);
+        toast(`Started build (${res.run.id}${issuePart}).`);
       }
       await refreshAll();
     });
@@ -727,7 +700,7 @@
       await api("PATCH", `/projects/${encodeURIComponent(proj.id)}`, {
         auto_advance: next,
       });
-      showNotice(
+      toast(
         next
           ? "Auto-advance enabled — completing a task queues the next ready build."
           : "Auto-advance disabled.",
@@ -746,7 +719,7 @@
         default_branch: editDefaultBranch.trim(),
       });
       showEditRepo = false;
-      showNotice(editRepo.trim() ? "Updated repository settings." : "Cleared repository.");
+      toast(editRepo.trim() ? "Updated repository settings." : "Cleared repository.");
       await refreshAll();
     });
     savingRepo = false;
@@ -765,7 +738,7 @@
       });
       showChangesBox = false;
       changesNote = "";
-      showNotice(
+      toast(
         status === "approved" ? "Plan approved." : "Requested changes on plan.",
       );
       await refreshAll();
@@ -777,7 +750,7 @@
     const action = project.archived_at ? "unarchive" : "archive";
     await runAction(async () => {
       await api("POST", `/projects/${encodeURIComponent(project.id)}/${action}`);
-      showNotice(project.archived_at ? "Plan unarchived." : "Plan archived.");
+      toast(project.archived_at ? "Plan unarchived." : "Plan archived.");
       await refreshAll();
     });
   }
@@ -790,10 +763,10 @@
         {},
       );
       if (!next) {
-        showNotice("No ready step available to claim.");
+        toast("No ready step available to claim.", "info");
       } else {
         onSelectIssue(next.issue.id);
-        showNotice(`Claimed “${next.issue.title}”.`);
+        toast(`Claimed “${next.issue.title}”.`);
       }
       await refreshAll();
     });
@@ -806,7 +779,7 @@
         "/issues/archive-done",
         projectId ? { project: projectId } : {},
       );
-      showNotice(
+      toast(
         res.archived === 1
           ? "Archived 1 done task."
           : `Archived ${res.archived} done tasks.`,
@@ -834,7 +807,7 @@
       newIssueBody = "";
       newIssuePriority = "0";
       onSelectIssue(created.id);
-      showNotice(`Created task “${created.title}”.`);
+      toast(`Created task “${created.title}”.`);
       await refreshAll();
     });
     addingIssue = false;
@@ -854,7 +827,7 @@
     const action = issue.archived_at ? "unarchive" : "archive";
     await runAction(async () => {
       await api("POST", `/issues/${encodeURIComponent(issue.id)}/${action}`);
-      showNotice(issue.archived_at ? "Task unarchived." : "Task archived.");
+      toast(issue.archived_at ? "Task unarchived." : "Task archived.");
       await refreshAll();
     }, selectedIssueId === issue.id);
     busyAction = false;
@@ -879,7 +852,7 @@
       await api("POST", `/issues/${encodeURIComponent(issueId)}/complete`, {
         check_all: true,
       });
-      showNotice("Marked step complete.");
+      toast("Marked step complete.");
       await refreshAll();
     }, selectedIssueId === issueId);
     busyAction = false;
@@ -956,7 +929,7 @@
         started,
         ...allWorkflowRuns.filter((r) => r.id !== started.id),
       ];
-      showNotice(`Started “${wfName}” on ${issueId}.`);
+      toast(`Started “${wfName}” on ${issueId}.`);
       await refreshAll();
     }, true);
     startingWorkflow = false;
@@ -1267,13 +1240,6 @@
 
   <!-- Full-width header slot: stays anchored across Issues ↔ Spec switches -->
   <div class="plans-header-slot">
-    {#if error}
-      <div class="error" role="alert">{error}</div>
-    {/if}
-    {#if notice}
-      <div class="notice" role="status">{notice}</div>
-    {/if}
-
     {#if selectedProjectId && (projectDetail || selectedProjectSummary)}
       {@const proj = projectDetail?.project ?? selectedProjectSummary!}
       {@const counts = projectStatus?.counts ?? selectedProjectSummary?.counts}
@@ -1939,10 +1905,6 @@
               ×
             </button>
           </div>
-
-          {#if detailError}
-            <div class="error" role="alert">{detailError}</div>
-          {/if}
 
           <!-- State & Archive controls -->
           <div class="row section-divider" style="gap: 8px;">

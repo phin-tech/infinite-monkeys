@@ -1,5 +1,6 @@
 <script lang="ts">
   import { api, formatTime } from "../lib/api";
+  import { toast, toastError } from "../lib/toasts.svelte";
   import type {
     AgentProfile,
     AgentProfilePatch,
@@ -163,14 +164,11 @@
   let loading = $state(false);
   let saving = $state(false);
   let deletingId = $state<string | null>(null);
-  let error = $state("");
-  let notice = $state("");
 
   // Agent Type form state
   let editingAgentTypeId = $state<string | null>(null);
   let savingAgentType = $state(false);
   let deletingAgentTypeId = $state<string | null>(null);
-  let agentTypeError = $state("");
   let atId = $state("");
   let atLabel = $state("");
   let atBin = $state("");
@@ -199,8 +197,6 @@
   let isDefaultBuild = $state(false);
   let isDefaultCodeReview = $state(false);
   let otherDefaultRoles = $state<string[]>([]);
-
-  let noticeTimer: ReturnType<typeof setTimeout> | null = null;
 
   function profileRoles(p: AgentProfile): string[] {
     return Array.isArray(p.default_roles) ? p.default_roles : [];
@@ -271,20 +267,6 @@
 
   let queueProfileCount = $derived(profileCountsByPlugin.get("__queue__") ?? 0);
 
-  function showNotice(msg: string) {
-    notice = msg;
-    if (noticeTimer) clearTimeout(noticeTimer);
-    noticeTimer = setTimeout(() => {
-      notice = "";
-    }, 3500);
-  }
-
-  $effect(() => {
-    return () => {
-      if (noticeTimer) clearTimeout(noticeTimer);
-    };
-  });
-
   function permissionLabel(mode: PermissionMode): string {
     switch (mode) {
       case "ask":
@@ -332,21 +314,18 @@
     otherDefaultRoles = profileRoles(profile).filter(
       (r) => !KNOWN_DEFAULT_ROLES.has(r),
     );
-    error = "";
     activeSection = "profiles";
   }
 
   function useAgentTypeInProfile(agentTypeId: string) {
     resetForm();
     agent = agentTypeId;
-    error = "";
     activeSection = "profiles";
   }
 
   function usePluginInProfile(targetPluginId: string) {
     resetForm();
     pluginId = targetPluginId;
-    error = "";
     activeSection = "profiles";
   }
 
@@ -376,7 +355,6 @@
     atYoloArgs = "";
     atSandboxOffArgs = "";
     atExtraArgs = "";
-    agentTypeError = "";
   }
 
   function startEditAgentType(at: AgentType) {
@@ -394,13 +372,11 @@
     atYoloArgs = formatArgs(at.yolo_args);
     atSandboxOffArgs = formatArgs(at.sandbox_off_args);
     atExtraArgs = formatArgs(at.extra_args);
-    agentTypeError = "";
     activeSection = "agent_types";
   }
 
   async function loadAll() {
     loading = true;
-    error = "";
     try {
       const [profilesRes, pluginsRes, agentTypesRes] = await Promise.allSettled([
         api<AgentProfile[]>("GET", "/agent-profiles"),
@@ -428,7 +404,7 @@
         usingFallbackAgentTypes = true;
       }
     } catch (err) {
-      error = err instanceof Error ? err.message : String(err);
+      toastError(err instanceof Error ? err.message : String(err));
     } finally {
       loading = false;
     }
@@ -440,12 +416,11 @@
     const trimmedLabel = atLabel.trim();
     const trimmedBin = atBin.trim();
     if (!trimmedId || !trimmedLabel || !trimmedBin) {
-      agentTypeError = "ID, label, and binary are required.";
+      toastError("ID, label, and binary are required.");
       return;
     }
 
     savingAgentType = true;
-    agentTypeError = "";
     try {
       const common = {
         label: trimmedLabel,
@@ -469,16 +444,16 @@
           `/agent-types/${encodeURIComponent(editingAgentTypeId)}`,
           patch,
         );
-        showNotice(`Updated agent type "${trimmedId}".`);
+        toast(`Updated agent type "${trimmedId}".`);
       } else {
         const payload: NewAgentType = { id: trimmedId, ...common };
         await api<AgentType>("POST", "/agent-types", payload);
-        showNotice(`Created agent type "${trimmedId}".`);
+        toast(`Created agent type "${trimmedId}".`);
       }
       resetAgentTypeForm();
       await loadAll();
     } catch (err) {
-      agentTypeError = err instanceof Error ? err.message : String(err);
+      toastError(err instanceof Error ? err.message : String(err));
     } finally {
       savingAgentType = false;
     }
@@ -491,16 +466,15 @@
     if (!confirmed) return;
 
     deletingAgentTypeId = at.id;
-    agentTypeError = "";
     try {
       await api("DELETE", `/agent-types/${encodeURIComponent(at.id)}`);
       if (editingAgentTypeId === at.id) {
         resetAgentTypeForm();
       }
-      showNotice(`Deleted agent type "${at.id}".`);
+      toast(`Deleted agent type "${at.id}".`);
       await loadAll();
     } catch (err) {
-      agentTypeError = err instanceof Error ? err.message : String(err);
+      toastError(err instanceof Error ? err.message : String(err));
     } finally {
       deletingAgentTypeId = null;
     }
@@ -515,12 +489,11 @@
     const trimmedLabel = label.trim();
     const trimmedAgent = agent.trim();
     if (!trimmedLabel || !trimmedAgent) {
-      error = "Label and agent are required.";
+      toastError("Label and agent are required.");
       return;
     }
 
     saving = true;
-    error = "";
     try {
       const normalizedPlugin = pluginId.trim() || null;
       const normalizedModel = model.trim() || null;
@@ -546,7 +519,7 @@
           `/agent-profiles/${encodeURIComponent(editingId)}`,
           patch,
         );
-        showNotice(`Updated profile "${trimmedLabel}".`);
+        toast(`Updated profile "${trimmedLabel}".`);
       } else {
         const payload: NewAgentProfile = {
           label: trimmedLabel,
@@ -561,12 +534,12 @@
           default_roles: defaultRoles,
         };
         await api<AgentProfile>("POST", "/agent-profiles", payload);
-        showNotice(`Created profile "${trimmedLabel}".`);
+        toast(`Created profile "${trimmedLabel}".`);
       }
       resetForm();
       await loadAll();
     } catch (err) {
-      error = err instanceof Error ? err.message : String(err);
+      toastError(err instanceof Error ? err.message : String(err));
     } finally {
       saving = false;
     }
@@ -579,16 +552,15 @@
     if (!confirmed) return;
 
     deletingId = profile.id;
-    error = "";
     try {
       await api("DELETE", `/agent-profiles/${encodeURIComponent(profile.id)}`);
       if (editingId === profile.id) {
         resetForm();
       }
-      showNotice(`Deleted profile "${profile.label}".`);
+      toast(`Deleted profile "${profile.label}".`);
       await loadAll();
     } catch (err) {
-      error = err instanceof Error ? err.message : String(err);
+      toastError(err instanceof Error ? err.message : String(err));
     } finally {
       deletingId = null;
     }
@@ -782,16 +754,6 @@
       </div>
     </div>
   </div>
-
-  {#if error}
-    <div class="error" role="alert">{error}</div>
-  {/if}
-  {#if agentTypeError && activeSection === "agent_types"}
-    <div class="error" role="alert">{agentTypeError}</div>
-  {/if}
-  {#if notice}
-    <div class="notice" role="status">{notice}</div>
-  {/if}
 
   {#if activeSection === "profiles"}
     <!-- Agent Profiles Section -->

@@ -17,6 +17,7 @@
   import { api, formatCost, formatTime, formatTokens } from "../lib/api";
   import { openContextMenu } from "../lib/contextMenu.svelte";
   import { routeUrl } from "../lib/router";
+  import { toast, toastError } from "../lib/toasts.svelte";
   import type {
     BuiltinCheck,
     Comment,
@@ -362,8 +363,6 @@
   let loading = $state(false);
   let saving = $state(false);
   let signaling = $state(false);
-  let error = $state("");
-  let notice = $state("");
 
   // Flow canvas state & theme sync
   function detectColorMode(): "light" | "dark" {
@@ -1029,8 +1028,6 @@
 
   function selectWorkflow(id: string): void {
     confirmDelete = false;
-    error = "";
-    notice = "";
     if (id === "__new__") {
       applyDraft(makeNewWorkflow());
       lastSyncedWfId = null;
@@ -1047,8 +1044,6 @@
 
   function startNewWorkflow(): void {
     confirmDelete = false;
-    error = "";
-    notice = "";
     applyDraft(makeNewWorkflow());
     selectedStepKey = "implement";
     newEdgeFrom = "implement";
@@ -1062,8 +1057,6 @@
 
   function revertDraft(): void {
     confirmDelete = false;
-    error = "";
-    notice = "";
     if (draft.id) {
       const saved = findWorkflowDetail(draft.id);
       if (saved) {
@@ -1101,9 +1094,9 @@
     });
     try {
       await navigator.clipboard.writeText(url);
-      notice = `Copied link: ${url}`;
+      toast(`Copied link: ${url}`);
     } catch {
-      error = "Could not copy link to clipboard.";
+      toastError("Could not copy link to clipboard.");
     }
   }
 
@@ -1116,7 +1109,7 @@
     lastSyncedWfId = inspectedWorkflowDetail.workflow.id;
     confirmDelete = false;
     confirmSwitchWorkflow = false;
-    notice = `Loaded workflow "${inspectedWorkflowDetail.workflow.name}".`;
+    toast(`Loaded workflow "${inspectedWorkflowDetail.workflow.name}".`);
   }
 
   async function ensureWorkflowDetail(workflowId: string): Promise<WorkflowDetail | null> {
@@ -1136,7 +1129,6 @@
 
   async function loadAll(preferredWfId?: string | null): Promise<void> {
     loading = true;
-    error = "";
     try {
       const [wfList, runList] = await Promise.all([
         api<WorkflowDetail[]>("GET", "/workflows"),
@@ -1161,7 +1153,7 @@
         startIssueId = activeIssues[0].id;
       }
     } catch (err) {
-      error = err instanceof Error ? err.message : String(err);
+      toastError(err instanceof Error ? err.message : String(err));
     } finally {
       loading = false;
     }
@@ -1179,12 +1171,11 @@
         }
       }
     } catch (err) {
-      error = err instanceof Error ? err.message : String(err);
+      toastError(err instanceof Error ? err.message : String(err));
     }
   }
 
   async function loadWorkflowRun(runId: string): Promise<void> {
-    error = "";
     confirmSwitchWorkflow = false;
     try {
       const detail = await api<WorkflowRunDetail>(
@@ -1215,7 +1206,7 @@
       }
       issueComments = commentMap;
     } catch (err) {
-      error = err instanceof Error ? err.message : String(err);
+      toastError(err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -1299,11 +1290,11 @@
   async function saveWorkflow(): Promise<void> {
     const name = draft.name.trim();
     if (!name) {
-      error = "Workflow name is required.";
+      toastError("Workflow name is required.");
       return;
     }
     if (draft.steps.length === 0) {
-      error = "Add at least one step before saving.";
+      toastError("Add at least one step before saving.");
       return;
     }
 
@@ -1311,20 +1302,20 @@
     for (const s of draft.steps) {
       const k = s.step_key.trim();
       if (!k) {
-        error = "Every step must have a step_key.";
+        toastError("Every step must have a step_key.");
         return;
       }
       if (keys.has(k)) {
-        error = `Duplicate step_key "${k}".`;
+        toastError(`Duplicate step_key "${k}".`);
         return;
       }
       keys.add(k);
       if (s.step_kind === "agent" && !s.agent_name.trim()) {
-        error = `Agent step "${k}" requires an agent name (or switch it to Built-in Check / Wait Gate / Sub-Workflow).`;
+        toastError(`Agent step "${k}" requires an agent name (or switch it to Built-in Check / Wait Gate / Sub-Workflow).`);
         return;
       }
       if (s.step_kind === "sub_workflow" && !s.sub_workflow_id) {
-        error = `Sub-workflow step "${k}" requires a target workflow.`;
+        toastError(`Sub-workflow step "${k}" requires a target workflow.`);
         return;
       }
     }
@@ -1333,7 +1324,7 @@
     const budgetUsd =
       budgetRaw === "" ? null : Number(budgetRaw);
     if (budgetUsd !== null && (!Number.isFinite(budgetUsd) || budgetUsd < 0)) {
-      error = "Budget USD must be a non-negative number.";
+      toastError("Budget USD must be a non-negative number.");
       return;
     }
 
@@ -1371,8 +1362,6 @@
     };
 
     saving = true;
-    error = "";
-    notice = "";
     const wasNew = draft.id === null;
     try {
       const saved = draft.id
@@ -1386,10 +1375,10 @@
         lastSyncedWfId = saved.workflow.id;
         onSelectWorkflow?.(saved.workflow.id);
       }
-      notice = `Saved workflow "${saved.workflow.name}".`;
+      toast(`Saved workflow "${saved.workflow.name}".`);
       onWorkflowsChanged();
     } catch (err) {
-      error = err instanceof Error ? err.message : String(err);
+      toastError(err instanceof Error ? err.message : String(err));
     } finally {
       saving = false;
     }
@@ -1397,8 +1386,6 @@
 
   async function deleteWorkflow(): Promise<void> {
     if (!draft.id) return;
-    error = "";
-    notice = "";
     try {
       const removedId = draft.id;
       const removedName = draft.name;
@@ -1419,24 +1406,22 @@
         resetInspectedRunState();
         lastSyncedRunId = null;
       }
-      notice = `Deleted workflow "${removedName}".`;
+      toast(`Deleted workflow "${removedName}".`);
       onWorkflowsChanged();
     } catch (err) {
-      error = err instanceof Error ? err.message : String(err);
+      toastError(err instanceof Error ? err.message : String(err));
     }
   }
 
   async function startOnIssue(): Promise<void> {
     if (!draft.id) {
-      error = "Save this workflow before starting it on a task.";
+      toastError("Save this workflow before starting it on a task.");
       return;
     }
     if (!startIssueId) {
-      error = "Choose a task to start this workflow on.";
+      toastError("Choose a task to start this workflow on.");
       return;
     }
-    error = "";
-    notice = "";
     try {
       const result = await api<{ workflow_run: WorkflowRun; run: Run | null }>(
         "POST",
@@ -1448,17 +1433,15 @@
         ...workflowRuns.filter((r) => r.id !== result.workflow_run.id),
       ];
       await selectWorkflowRun(result.workflow_run.id);
-      notice = `Started "${draft.name}" on ${startIssueId}.`;
+      toast(`Started "${draft.name}" on ${startIssueId}.`);
     } catch (err) {
-      error = err instanceof Error ? err.message : String(err);
+      toastError(err instanceof Error ? err.message : String(err));
     }
   }
 
   async function signalGate(outcome: RunOutcome): Promise<void> {
     if (!wfRunDetail) return;
     signaling = true;
-    error = "";
-    notice = "";
     try {
       const res = await api<{
         workflow_run: WorkflowRun;
@@ -1473,17 +1456,15 @@
         r.id === res.workflow_run.id ? res.workflow_run : r,
       );
       await loadWorkflowRun(res.workflow_run.id);
-      notice = `Signaled gate with "${outcome}".`;
+      toast(`Signaled gate with "${outcome}".`);
     } catch (err) {
-      error = err instanceof Error ? err.message : String(err);
+      toastError(err instanceof Error ? err.message : String(err));
     } finally {
       signaling = false;
     }
   }
 
   async function resumeWorkflowRun(runId: string): Promise<void> {
-    error = "";
-    notice = "";
     try {
       const res = await api<{ workflow_run: WorkflowRun; run: Run | null }>(
         "POST",
@@ -1493,15 +1474,13 @@
         r.id === res.workflow_run.id ? res.workflow_run : r,
       );
       await loadWorkflowRun(res.workflow_run.id);
-      notice = "Resumed workflow run.";
+      toast("Resumed workflow run.");
     } catch (err) {
-      error = err instanceof Error ? err.message : String(err);
+      toastError(err instanceof Error ? err.message : String(err));
     }
   }
 
   async function cancelWorkflowRun(runId: string): Promise<void> {
-    error = "";
-    notice = "";
     try {
       const updated = await api<WorkflowRun>(
         "POST",
@@ -1509,9 +1488,9 @@
       );
       workflowRuns = workflowRuns.map((r) => (r.id === updated.id ? updated : r));
       await loadWorkflowRun(updated.id);
-      notice = "Canceled workflow run.";
+      toast("Canceled workflow run.");
     } catch (err) {
-      error = err instanceof Error ? err.message : String(err);
+      toastError(err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -2312,41 +2291,6 @@
         {/if}
       </div>
     </div>
-
-    {#if error || notice}
-      <div class="wf-feedback-bar">
-        {#if error}
-          <div class="error wf-alert" role="alert">
-            <span>{error}</span>
-            <button
-              type="button"
-              class="small ghost"
-              aria-label="Dismiss error"
-              onclick={() => {
-                error = "";
-              }}
-            >
-              ×
-            </button>
-          </div>
-        {/if}
-        {#if notice}
-          <div class="notice wf-alert" role="status">
-            <span>{notice}</span>
-            <button
-              type="button"
-              class="small ghost"
-              aria-label="Dismiss notice"
-              onclick={() => {
-                notice = "";
-              }}
-            >
-              ×
-            </button>
-          </div>
-        {/if}
-      </div>
-    {/if}
 
     <!-- Live Run Banner (when inspecting a workflow run) -->
     {#if wfRunDetail}
@@ -3560,22 +3504,6 @@
     max-width: 220px;
     padding: 4px 8px;
     font-size: 12px;
-  }
-
-  .wf-feedback-bar {
-    padding: 6px 16px 0;
-    background: var(--surface);
-    border-bottom: 1px solid var(--border);
-    flex-shrink: 0;
-  }
-
-  .wf-alert {
-    margin: 0 0 6px;
-    padding: 6px 10px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
   }
 
   .wf-run-strip {

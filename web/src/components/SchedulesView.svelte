@@ -1,6 +1,7 @@
 <script lang="ts">
   import { api, formatCost, formatTime, formatTokens } from "../lib/api";
   import { openContextMenu } from "../lib/contextMenu.svelte";
+  import { toast, toastError } from "../lib/toasts.svelte";
   import type {
     IssueState,
     ProjectSummary,
@@ -18,11 +19,18 @@
   interface Props {
     projects: ProjectSummary[];
     workflows: WorkflowDetail[];
+    isLocal?: boolean;
     onOpenIssue: (issueId: string) => void;
     onOpenWorkflowRun?: (workflowRunId: string) => void;
   }
 
-  let { projects, workflows, onOpenIssue, onOpenWorkflowRun }: Props = $props();
+  let {
+    projects,
+    workflows,
+    isLocal = false,
+    onOpenIssue,
+    onOpenWorkflowRun,
+  }: Props = $props();
 
   type TriggerSection = "all" | "schedules" | "webhooks";
   type SelectedTrigger = { kind: "schedule" | "webhook"; id: string };
@@ -61,8 +69,6 @@
   let webhooks = $state<Webhook[]>([]);
   let runs = $state<Run[]>([]);
   let loading = $state(false);
-  let error = $state("");
-  let notice = $state("");
 
   // Navigation & selection state
   let activeSection = $state<TriggerSection>("all");
@@ -107,7 +113,6 @@
   let createdWebhook = $state<WebhookCreated | null>(null);
   let copiedKey = $state("");
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
-  let noticeTimer: ReturnType<typeof setTimeout> | null = null;
 
   let enabledSchedulesCount = $derived(
     schedules.filter((s) => s.enabled).length,
@@ -185,15 +190,6 @@
     return id.length <= 14 ? id : `${id.slice(0, 12)}…`;
   }
 
-  function flashNotice(message: string): void {
-    notice = message;
-    error = "";
-    if (noticeTimer) clearTimeout(noticeTimer);
-    noticeTimer = setTimeout(() => {
-      notice = "";
-    }, 3500);
-  }
-
   function selectTrigger(kind: "schedule" | "webhook", id: string): void {
     if (selectedTrigger?.kind === kind && selectedTrigger.id === id) {
       selectedTrigger = null;
@@ -240,13 +236,12 @@
         copiedKey = "";
       }, 1800);
     } catch {
-      error = "Could not copy to clipboard.";
+      toastError("Could not copy to clipboard.");
     }
   }
 
   async function loadAll(): Promise<void> {
     loading = true;
-    error = "";
     try {
       const [schList, whList, runList] = await Promise.all([
         api<Schedule[]>("GET", "/schedules"),
@@ -257,7 +252,7 @@
       webhooks = whList;
       runs = runList;
     } catch (err) {
-      error = err instanceof Error ? err.message : String(err);
+      toastError(err instanceof Error ? err.message : String(err));
     } finally {
       loading = false;
     }
@@ -267,7 +262,7 @@
     try {
       runs = await api<Run[]>("GET", "/runs");
     } catch (err) {
-      error = err instanceof Error ? err.message : String(err);
+      toastError(err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -275,7 +270,6 @@
     void loadAll();
     return () => {
       if (copyTimer) clearTimeout(copyTimer);
-      if (noticeTimer) clearTimeout(noticeTimer);
     };
   });
 
@@ -286,23 +280,21 @@
     event.preventDefault();
     const name = schName.trim();
     if (!name) {
-      error = "Schedule name is required.";
+      toastError("Schedule name is required.");
       return;
     }
     const wfId = schWorkflowId.trim() || null;
     const agent = schAgentName.trim();
     if (!wfId && !agent) {
-      error = "Choose a target workflow or enter an agent name.";
+      toastError("Choose a target workflow or enter an agent name.");
       return;
     }
     if (schKind === "cron" && !schCronExpr.trim()) {
-      error = "Cron expression is required.";
+      toastError("Cron expression is required.");
       return;
     }
 
     schSubmitting = true;
-    error = "";
-    notice = "";
     try {
       const payload = {
         name,
@@ -337,29 +329,26 @@
       schWebhookUrl = "";
       schPromptTemplate = "";
       showNewSchedule = false;
-      flashNotice(`Created schedule "${created.name}".`);
+      toast(`Created schedule "${created.name}".`);
     } catch (err) {
-      error = err instanceof Error ? err.message : String(err);
+      toastError(err instanceof Error ? err.message : String(err));
     } finally {
       schSubmitting = false;
     }
   }
 
   async function toggleSchedule(schedule: Schedule): Promise<void> {
-    error = "";
     try {
       const updated = await api<Schedule>("PATCH", `/schedules/${schedule.id}`, {
         enabled: !schedule.enabled,
       });
       schedules = schedules.map((s) => (s.id === updated.id ? updated : s));
     } catch (err) {
-      error = err instanceof Error ? err.message : String(err);
+      toastError(err instanceof Error ? err.message : String(err));
     }
   }
 
   async function triggerScheduleNow(schedule: Schedule): Promise<void> {
-    error = "";
-    notice = "";
     try {
       const run = await api<Run>("POST", `/schedules/${schedule.id}/trigger`);
       runs = [run, ...runs.filter((r) => r.id !== run.id)];
@@ -368,15 +357,13 @@
           ? { ...s, last_run_at: Math.floor(Date.now() / 1000) }
           : s,
       );
-      flashNotice(`Triggered "${schedule.name}" → run ${run.id}.`);
+      toast(`Triggered "${schedule.name}" → run ${run.id}.`);
     } catch (err) {
-      error = err instanceof Error ? err.message : String(err);
+      toastError(err instanceof Error ? err.message : String(err));
     }
   }
 
   async function deleteSchedule(schedule: Schedule): Promise<void> {
-    error = "";
-    notice = "";
     try {
       await api("DELETE", `/schedules/${schedule.id}`);
       schedules = schedules.filter((s) => s.id !== schedule.id);
@@ -389,9 +376,9 @@
       ) {
         selectedTrigger = null;
       }
-      flashNotice(`Deleted schedule "${schedule.name}".`);
+      toast(`Deleted schedule "${schedule.name}".`);
     } catch (err) {
-      error = err instanceof Error ? err.message : String(err);
+      toastError(err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -423,19 +410,17 @@
     event.preventDefault();
     const name = whName.trim();
     if (!name) {
-      error = "Webhook name is required.";
+      toastError("Webhook name is required.");
       return;
     }
     const wfId = whWorkflowId.trim() || null;
     const agent = whAgentName.trim() || null;
     if (!wfId && !agent) {
-      error = "Choose a target workflow or enter an agent name.";
+      toastError("Choose a target workflow or enter an agent name.");
       return;
     }
 
     whSubmitting = true;
-    error = "";
-    notice = "";
     try {
       const payload = {
         name,
@@ -455,27 +440,24 @@
       whPromptTemplate = "";
       showNewWebhook = false;
     } catch (err) {
-      error = err instanceof Error ? err.message : String(err);
+      toastError(err instanceof Error ? err.message : String(err));
     } finally {
       whSubmitting = false;
     }
   }
 
   async function toggleWebhook(hook: Webhook): Promise<void> {
-    error = "";
     try {
       const updated = await api<Webhook>("PATCH", `/webhooks/${hook.id}`, {
         enabled: !hook.enabled,
       });
       webhooks = webhooks.map((w) => (w.id === updated.id ? updated : w));
     } catch (err) {
-      error = err instanceof Error ? err.message : String(err);
+      toastError(err instanceof Error ? err.message : String(err));
     }
   }
 
   async function deleteWebhook(hook: Webhook): Promise<void> {
-    error = "";
-    notice = "";
     try {
       await api("DELETE", `/webhooks/${hook.id}`);
       webhooks = webhooks.filter((w) => w.id !== hook.id);
@@ -491,9 +473,9 @@
       ) {
         selectedTrigger = null;
       }
-      flashNotice(`Deleted webhook "${hook.name}".`);
+      toast(`Deleted webhook "${hook.name}".`);
     } catch (err) {
-      error = err instanceof Error ? err.message : String(err);
+      toastError(err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -683,6 +665,10 @@
         type="button"
         class="small"
         style="width: 100%;"
+        disabled={isLocal}
+        title={isLocal
+          ? "Disabled when running locally — external services cannot reach localhost."
+          : undefined}
         onclick={() => toggleComposer("webhook")}
       >
         {showNewWebhook ? "Close New Webhook" : "+ New Webhook"}
@@ -692,13 +678,6 @@
 
   <!-- Main Workspace Column -->
   <main class="plans-main-col">
-    {#if error}
-      <div class="error" role="alert">{error}</div>
-    {/if}
-    {#if notice}
-      <div class="notice" role="status">{notice}</div>
-    {/if}
-
     <!-- Top Header & Section Sub-Nav -->
     <div class="plan-header-shell">
       <div class="plan-header-body">
@@ -810,7 +789,13 @@
             class={["plan-tab", { active: activeSection === "webhooks" }]}
             role="tab"
             aria-selected={activeSection === "webhooks"}
-            onclick={() => (activeSection = "webhooks")}
+            disabled={isLocal}
+            title={isLocal
+              ? "Disabled when running locally — external services cannot reach localhost."
+              : undefined}
+            onclick={() => {
+              if (!isLocal) activeSection = "webhooks";
+            }}
           >
             <svg
               class="plan-tab-icon"
@@ -828,7 +813,7 @@
               <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
             </svg>
             <span>Inbound Webhooks</span>
-            <span class="tab-badge mono">{webhooks.length}</span>
+            <span class="tab-badge mono">{isLocal ? "local" : webhooks.length}</span>
           </button>
         </div>
 
@@ -858,7 +843,7 @@
             </button>
           {/if}
 
-          {#if activeSection !== "schedules"}
+          {#if !isLocal && activeSection !== "schedules"}
             <button
               type="button"
               class={[
@@ -1269,7 +1254,7 @@
           </section>
         {/if}
 
-        {#if activeSection === "all" || activeSection === "webhooks"}
+        {#if !isLocal && (activeSection === "all" || activeSection === "webhooks")}
           <section class="stack" style="gap: 10px;">
             <div class="milestone-head" style="margin-bottom: 0;">
               <div class="row" style="gap: 8px;">

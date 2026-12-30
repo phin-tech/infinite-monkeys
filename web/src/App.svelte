@@ -4,6 +4,7 @@
   import { navigate, parseRoute, type RouteState, type TabId } from "./lib/router";
   import TopBar from "./components/TopBar.svelte";
   import ContextMenu from "./components/ContextMenu.svelte";
+  import ToastStack from "./components/ToastStack.svelte";
   import PlansView from "./components/PlansView.svelte";
   import SchedulesView from "./components/SchedulesView.svelte";
   import WorkflowsView from "./components/WorkflowsView.svelte";
@@ -251,6 +252,7 @@
   <SchedulesView
     {projects}
     {workflows}
+    isLocal={me?.via === "local"}
     onOpenIssue={openIssueFromElsewhere}
     onOpenWorkflowRun={openWorkflowRunFromElsewhere}
   />
@@ -270,3 +272,4 @@
 {/if}
 
 <ContextMenu />
+<ToastStack />
