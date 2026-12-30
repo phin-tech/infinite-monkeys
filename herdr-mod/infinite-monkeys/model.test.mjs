@@ -99,42 +99,14 @@ test("findModBlockId walks nested layout trees", () => {
   assert.equal(findModBlockId(tree, "missing"), null);
 });
 
-test("agentCliFlags translates normalized profile modes for supported agent CLIs", () => {
-  assert.deepEqual(
-    agentCliFlags({ agent: "claude", model: "claude-opus-4-6", permission_mode: "auto_edit", effort: "high" }),
-    ["--model", "claude-opus-4-6", "--permission-mode", "acceptEdits", "--effort", "high"],
-  );
-  assert.deepEqual(
-    agentCliFlags({ agent: "codex", permission_mode: "yolo", sandbox: "off" }),
-    ["--dangerously-bypass-approvals-and-sandbox"],
-  );
-  assert.deepEqual(
-    agentCliFlags({ agent: "gemini", permission_mode: "yolo" }),
-    ["--yolo"],
-  );
-  assert.deepEqual(
-    agentCliFlags({ agent: "opencode", model: "anthropic/claude-sonnet-4-6", permission_mode: "yolo", effort: "high" }),
-    ["--model", "anthropic/claude-sonnet-4-6", "--auto", "--variant", "high"],
-  );
-  assert.deepEqual(
-    agentCliFlags({ agent: "agy", permission_mode: "auto_edit", effort: "medium" }),
-    ["--mode", "accept-edits", "--effort", "medium"],
-  );
-  assert.deepEqual(
-    agentCliFlags({ agent: "pi", permission_mode: "ask", effort: "high" }),
-    ["--no-approve", "--thinking", "high"],
-  );
-  assert.deepEqual(
-    agentCliFlags({ agent: "omp", permission_mode: "yolo", effort: "high" }),
-    ["--approval-mode", "yolo", "--thinking", "high"],
-  );
-  assert.deepEqual(
-    agentCliFlags({ agent: "cursor-agent", permission_mode: "yolo", sandbox: "off" }),
-    ["--yolo", "--sandbox", "disabled"],
+test("agentCliFlags throws when agent type is missing from server agentTypes", () => {
+  assert.throws(
+    () => agentCliFlags({ agent: "unknown-cli", permission_mode: "ask" }, []),
+    /Unknown agent type "unknown-cli"/,
   );
 });
 
-test("buildHcLaunchArgs creates detached hc command with labels and review prompt", () => {
+test("buildHcLaunchArgs creates detached hc command from server agentTypes", () => {
   const snap = demoSnapshot();
   const run = snap.runs[0];
   const profile = findProfileForRun(run, snap.profiles);
@@ -143,13 +115,31 @@ test("buildHcLaunchArgs creates detached hc command with labels and review promp
     approval_note: "Tighten rollout steps",
     comments: [{ id: "SCM-1", status: "open" }],
   };
-  const args = buildHcLaunchArgs(run, profile, review, { cwd: "/tmp/repo" });
+  const agentTypes = [
+    {
+      id: "claude",
+      label: "Claude Code",
+      bin: "claude",
+      subcommand: [],
+      model_flag: "--model",
+      prompt_flag: null,
+      ask_args: [],
+      auto_edit_args: ["--permission-mode", "acceptEdits"],
+      yolo_args: ["--dangerously-skip-permissions"],
+      sandbox_off_args: [],
+      effort_flag: "--effort",
+      mcp_approve_args: [],
+      extra_args: [],
+    },
+  ];
+  const args = buildHcLaunchArgs(run, profile, review, { cwd: "/tmp/repo", agentTypes });
   assert.equal(args[0], "run");
   assert.ok(args.includes("--bg"));
   assert.ok(args.includes("--outlive-parent"));
   assert.ok(args.includes("monkeys.run_id=RUN-DEMO1"));
   assert.ok(args.includes("monkeys.project_id=PRJ-DEMO1"));
   assert.ok(args.includes("/tmp/repo"));
+  assert.ok(args.includes("acceptEdits"));
   const prompt = args[args.length - 1];
   assert.match(prompt, /Tighten rollout steps/);
   assert.match(prompt, /1 open inline spec comment/);

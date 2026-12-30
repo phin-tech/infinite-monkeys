@@ -57,86 +57,41 @@ export function findAgentType(agentId, agentTypes = []) {
 }
 
 export function agentCliFlags(profile, agentTypes = []) {
-  const agent = (profile?.agent || "claude").trim();
+  const agent = (profile?.agent || "").trim();
+  const def = findAgentType(agent, agentTypes);
+  if (!def) {
+    throw new Error(
+      `Unknown agent type "${agent || "unspecified"}". Define it on the server under Settings → Agent Types.`,
+    );
+  }
   const model = (profile?.model || "").trim();
   const permissionMode = (profile?.permission_mode || "ask").trim();
   const sandbox = (profile?.sandbox || "default").trim();
   const effort = (profile?.effort || "").trim();
 
-  const custom = findAgentType(agent, agentTypes);
-  if (custom) {
-    const flags = [];
-    if (model && custom.model_flag) flags.push(custom.model_flag, model);
-    if (permissionMode === "yolo" && Array.isArray(custom.yolo_args)) {
-      flags.push(...custom.yolo_args);
-    } else if (permissionMode === "auto_edit" && Array.isArray(custom.auto_edit_args)) {
-      flags.push(...custom.auto_edit_args);
-    } else if (permissionMode === "ask" && Array.isArray(custom.ask_args)) {
-      flags.push(...custom.ask_args);
-    }
-    if (sandbox === "off" && Array.isArray(custom.sandbox_off_args)) {
-      flags.push(...custom.sandbox_off_args);
-    }
-    if (
-      (effort === "low" || effort === "medium" || effort === "high") &&
-      custom.effort_flag
-    ) {
-      flags.push(custom.effort_flag, effort);
-    }
-    if (permissionMode === "yolo" && Array.isArray(custom.mcp_approve_args)) {
-      flags.push(...custom.mcp_approve_args);
-    }
-    if (Array.isArray(custom.extra_args)) {
-      flags.push(...custom.extra_args);
-    }
-    return flags;
-  }
-
   const flags = [];
-  if (model) flags.push("--model", model);
-
-  if (agent === "claude") {
-    if (permissionMode === "yolo") flags.push("--dangerously-skip-permissions");
-    else if (permissionMode === "auto_edit") flags.push("--permission-mode", "acceptEdits");
-    if (effort === "low" || effort === "medium" || effort === "high") {
-      flags.push("--effort", effort);
-    }
-  } else if (agent === "codex") {
-    if (permissionMode === "yolo") flags.push("--dangerously-bypass-approvals-and-sandbox");
-    else if (permissionMode === "auto_edit") flags.push("--full-auto");
-    if (sandbox === "off" && permissionMode !== "yolo") {
-      flags.push("--sandbox", "danger-full-access");
-    }
-  } else if (agent === "gemini") {
-    if (permissionMode === "yolo") flags.push("--yolo");
-    else if (permissionMode === "auto_edit") flags.push("--approval-mode", "auto_edit");
-  } else if (agent === "opencode") {
-    if (permissionMode === "yolo" || permissionMode === "auto_edit") flags.push("--auto");
-    if (effort === "low" || effort === "medium" || effort === "high") {
-      flags.push("--variant", effort);
-    }
-  } else if (agent === "agy") {
-    if (permissionMode === "yolo") flags.push("--dangerously-skip-permissions");
-    else if (permissionMode === "auto_edit") flags.push("--mode", "accept-edits");
-    if (effort === "low" || effort === "medium" || effort === "high") {
-      flags.push("--effort", effort);
-    }
-  } else if (agent === "pi") {
-    if (permissionMode === "ask") flags.push("--no-approve");
-    if (effort === "low" || effort === "medium" || effort === "high") {
-      flags.push("--thinking", effort);
-    }
-  } else if (agent === "omp") {
-    if (permissionMode === "yolo") flags.push("--approval-mode", "yolo");
-    else if (permissionMode === "auto_edit") flags.push("--approval-mode", "write");
-    else flags.push("--approval-mode", "always-ask");
-    if (effort === "low" || effort === "medium" || effort === "high") {
-      flags.push("--thinking", effort);
-    }
-  } else if (agent === "cursor-agent") {
-    if (permissionMode === "yolo") flags.push("--yolo");
-    else if (permissionMode === "auto_edit") flags.push("--trust");
-    if (sandbox === "off") flags.push("--sandbox", "disabled");
+  if (model && def.model_flag) flags.push(def.model_flag, model);
+  if (permissionMode === "yolo" && Array.isArray(def.yolo_args)) {
+    flags.push(...def.yolo_args);
+  } else if (permissionMode === "auto_edit" && Array.isArray(def.auto_edit_args)) {
+    flags.push(...def.auto_edit_args);
+  } else if (permissionMode === "ask" && Array.isArray(def.ask_args)) {
+    flags.push(...def.ask_args);
+  }
+  if (sandbox === "off" && Array.isArray(def.sandbox_off_args)) {
+    flags.push(...def.sandbox_off_args);
+  }
+  if (
+    (effort === "low" || effort === "medium" || effort === "high") &&
+    def.effort_flag
+  ) {
+    flags.push(def.effort_flag, effort);
+  }
+  if (permissionMode === "yolo" && Array.isArray(def.mcp_approve_args)) {
+    flags.push(...def.mcp_approve_args);
+  }
+  if (Array.isArray(def.extra_args)) {
+    flags.push(...def.extra_args);
   }
   return flags;
 }
@@ -168,11 +123,15 @@ export function buildAgentPrompt(run, review) {
 }
 
 export function buildHcLaunchArgs(run, profile, review = null, options = {}) {
-  const agent = (profile?.agent || "claude").trim();
+  const agent = (profile?.agent || "").trim();
   const agentTypes = options.agentTypes ?? [];
-  const custom = findAgentType(agent, agentTypes);
-  const bin = custom?.bin || agent;
-  const subcommand = Array.isArray(custom?.subcommand) ? custom.subcommand : [];
+  const def = findAgentType(agent, agentTypes);
+  if (!def) {
+    throw new Error(
+      `Unknown agent type "${agent || "unspecified"}". Define it on the server under Settings → Agent Types.`,
+    );
+  }
+  const subcommand = Array.isArray(def.subcommand) ? def.subcommand : [];
   const flags = agentCliFlags(profile, agentTypes);
   const prompt = buildAgentPrompt(run, review);
   const args = [
@@ -194,19 +153,11 @@ export function buildHcLaunchArgs(run, profile, review = null, options = {}) {
   if (options.machine) {
     args.push("--on", options.machine);
   }
-  if (custom) {
-    args.push("--", bin, ...subcommand, ...flags);
-    if (custom.prompt_flag) {
-      args.push(custom.prompt_flag, prompt);
-    } else {
-      args.push(prompt);
-    }
-  } else if (agent === "opencode") {
-    args.push("--", agent, "run", ...flags, prompt);
-  } else if (agent === "agy") {
-    args.push("--", agent, ...flags, "-i", prompt);
+  args.push("--", def.bin || agent, ...subcommand, ...flags);
+  if (def.prompt_flag) {
+    args.push(def.prompt_flag, prompt);
   } else {
-    args.push("--", agent, ...flags, prompt);
+    args.push(prompt);
   }
   return args;
 }
