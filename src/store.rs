@@ -1379,7 +1379,33 @@ impl Store {
                 now.into(),
             ],
         )?;
-        Ok((self.issue(id)?, previous_state))
+        let updated = self.issue(id)?;
+        if previous_state.is_some()
+            && state == IssueState::Done
+            && let Some(project_id) = project
+            && let Ok(proj) = self.project(project_id)
+            && !matches!(
+                proj.status,
+                crate::state::ProjectStatus::Completed | crate::state::ProjectStatus::Canceled
+            )
+            && let Ok(proj_issues) = self.project_issues_filtered(project_id, false)
+        {
+            let has_non_canceled = proj_issues
+                .iter()
+                .any(|i| i.state != IssueState::Canceled);
+            let has_open = proj_issues.iter().any(|i| i.state.is_open());
+            if has_non_canceled && !has_open {
+                let _ = self.update_project(
+                    project_id,
+                    &ProjectPatch {
+                        status: Some(crate::state::ProjectStatus::Completed),
+                        ..ProjectPatch::default()
+                    },
+                    now,
+                );
+            }
+        }
+        Ok((updated, previous_state))
     }
 
     pub fn issues(&self) -> Result<Vec<Issue>, WorkError> {
