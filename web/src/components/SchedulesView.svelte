@@ -19,9 +19,10 @@
     projects: ProjectSummary[];
     workflows: WorkflowDetail[];
     onOpenIssue: (issueId: string) => void;
+    onOpenWorkflowRun?: (workflowRunId: string) => void;
   }
 
-  let { projects, workflows, onOpenIssue }: Props = $props();
+  let { projects, workflows, onOpenIssue, onOpenWorkflowRun }: Props = $props();
 
   const ISSUE_STATES: IssueState[] = [
     "backlog",
@@ -118,6 +119,10 @@
   function workflowName(id: string | null): string {
     if (!id) return "";
     return workflows.find((w) => w.workflow.id === id)?.workflow.name ?? id;
+  }
+
+  function shortWorkflowRunId(id: string): string {
+    return id.length <= 14 ? id : `${id.slice(0, 12)}…`;
   }
 
   function flashNotice(message: string): void {
@@ -938,6 +943,26 @@
               <span class="mono" style="font-weight: 600;">{run.agent_name}</span>
               {#if run.step_key}
                 <span class="meta mono">{run.step_key} #{run.attempt}</span>
+              {/if}
+              {#if run.workflow_run_id}
+                {#if onOpenWorkflowRun}
+                  <button
+                    type="button"
+                    class="pill info mono dag-jump-pill"
+                    title="Open workflow run {run.workflow_run_id} in DAG view"
+                    onclick={() =>
+                      run.workflow_run_id && onOpenWorkflowRun(run.workflow_run_id)}
+                  >
+                    DAG · {shortWorkflowRunId(run.workflow_run_id)}
+                  </button>
+                {:else}
+                  <span
+                    class="pill info mono"
+                    title="Workflow run {run.workflow_run_id}"
+                  >
+                    DAG · {shortWorkflowRunId(run.workflow_run_id)}
+                  </span>
+                {/if}
               {/if}
               {#if run.issue_id}
                 <button

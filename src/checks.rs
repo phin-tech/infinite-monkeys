@@ -335,6 +335,15 @@ fn check_pr_checks_green(store: &Store, issue: &Issue) -> Result<CheckResult, Wo
         }
     };
 
+    if checks_data.check_runs.is_empty() {
+        return Ok(CheckResult::Pending {
+            comment: format!(
+                "No GitHub check runs reported yet for {}; waiting for CI to start.",
+                pr_data.head.sha
+            ),
+        });
+    }
+
     let mut failing = Vec::new();
     let mut pending = Vec::new();
     for run in &checks_data.check_runs {

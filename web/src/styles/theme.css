@@ -794,8 +794,85 @@ details.fold > summary:hover { color: var(--text); }
   box-shadow: 0 0 0 1px var(--running-border), var(--shadow-xs);
 }
 
+.dag-jump-pill {
+  cursor: pointer;
+  padding: 1.5px 7px;
+  font-size: 11px;
+  box-shadow: none;
+  transition: filter 120ms var(--ease-out), transform 120ms var(--ease-out);
+}
+.dag-jump-pill:hover:not(:disabled) {
+  filter: brightness(0.95);
+  background: var(--info-bg);
+  border-color: var(--info-text);
+}
+.dag-jump-pill:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
 /* Workflow DAG Canvas */
 .wf-toolbar { margin-bottom: 14px; }
+.wf-canvas-panel {
+  border-radius: 10px;
+  overflow: hidden;
+  box-shadow: var(--shadow-sm);
+}
+.wf-run-banner {
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-bottom: 1px solid var(--border);
+  border-left: 3.5px solid var(--running-border);
+  border-radius: 10px 10px 0 0;
+  padding: 10px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.wf-run-banner.status-waiting,
+.wf-run-banner.status-paused_max_loops,
+.wf-run-banner.status-paused_budget {
+  border-left-color: var(--warn-text);
+}
+.wf-run-banner.status-completed {
+  border-left-color: var(--ok-text);
+}
+.wf-run-banner.status-failed {
+  border-left-color: var(--danger-text);
+}
+.wf-run-banner.status-canceled {
+  border-left-color: var(--text-muted);
+}
+.wf-run-banner-eyebrow {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+}
+.wf-run-banner-gate {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  background: var(--human-bg);
+  border: 1px dashed var(--human-border);
+  border-radius: 8px;
+}
+.wf-run-banner-gate input[type="text"] {
+  flex: 1;
+  min-width: 180px;
+  padding: 4px 8px;
+  font-size: 12.5px;
+}
+.wf-canvas-panel .canvas-shell.has-banner {
+  border-top: 0;
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+}
+.canvas-shell.wf-canvas-readonly .wf-node {
+  cursor: default;
+}
 .canvas-shell {
   position: relative;
   background-color: var(--bg-dag);
@@ -810,11 +887,20 @@ details.fold > summary:hover { color: var(--text); }
 }
 .canvas-inner { position: relative; min-width: 820px; min-height: 390px; }
 .canvas-edges { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; }
-.edge-path { fill: none; stroke-width: 2; stroke-linecap: round; stroke: var(--edge-default); }
+.edge-path { fill: none; stroke-width: 2; stroke-linecap: round; stroke: var(--edge-default); transition: opacity 160ms var(--ease-out), stroke-width 160ms var(--ease-out); }
 .edge-path.default { stroke: var(--edge-default); }
 .edge-path.active, .edge-path.approved, .edge-path.done { stroke: var(--edge-active); stroke-width: 2.25; }
 .edge-path.changes_requested, .edge-path.handoff { stroke: var(--edge-handoff); stroke-dasharray: 6 4; stroke-width: 2; }
 .edge-path.failed { stroke: var(--danger-text); stroke-dasharray: 4 3; stroke-width: 2; }
+.edge-path.traversed { stroke-width: 3; }
+.edge-path.traversed.default,
+.edge-path.traversed.active,
+.edge-path.traversed.approved,
+.edge-path.traversed.done { stroke: var(--edge-active); stroke-width: 3; }
+.edge-path.traversed.changes_requested,
+.edge-path.traversed.handoff { stroke: var(--edge-handoff); stroke-width: 3; }
+.edge-path.traversed.failed { stroke: var(--danger-text); stroke-width: 3; }
+.edge-path.dimmed { opacity: 0.36; }
 .edge-label-bg { fill: var(--surface); stroke: var(--border-strong); stroke-width: 1; }
 .edge-label-text {
   font-family: var(--font-mono);
@@ -824,8 +910,10 @@ details.fold > summary:hover { color: var(--text); }
   text-anchor: middle;
   dominant-baseline: central;
 }
-.edge-pill-group { cursor: pointer; pointer-events: all; }
-.edge-pill-group:hover .edge-label-bg { stroke: var(--running-border); }
+.edge-pill-group { cursor: pointer; pointer-events: all; transition: opacity 160ms var(--ease-out); }
+.edge-pill-group.readonly { cursor: default; }
+.edge-pill-group.dimmed { opacity: 0.68; }
+.edge-pill-group:not(.readonly):hover .edge-label-bg { stroke: var(--running-border); }
 .edge-limit-bg { fill: var(--warn-bg); stroke: var(--warn-border); stroke-width: 1; }
 .edge-limit-text {
   font-family: var(--font-mono);
@@ -835,6 +923,12 @@ details.fold > summary:hover { color: var(--text); }
   text-anchor: middle;
   dominant-baseline: central;
 }
+.edge-limit-bg.active { fill: var(--info-bg); stroke: var(--info-border); }
+.edge-limit-text.active { fill: var(--info-text); }
+.edge-limit-bg.handoff { fill: var(--warn-bg); stroke: var(--warn-border); }
+.edge-limit-text.handoff { fill: var(--warn-text); }
+.edge-limit-bg.idle { fill: var(--surface-muted); stroke: var(--border-strong); }
+.edge-limit-text.idle { fill: var(--text-muted); }
 .edge-limit-bg.exhausted { fill: var(--danger-bg); stroke: var(--danger-border); }
 .edge-limit-text.exhausted { fill: var(--danger-text); }
 

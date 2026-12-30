@@ -14,6 +14,7 @@
   let activeTab = $state<TabId>("plans");
   let showArchived = $state(false);
   let selectedIssueId = $state<string | null>(null);
+  let selectedWorkflowRunId = $state<string | null>(null);
 
   let projects = $state<ProjectSummary[]>([]);
   let issues = $state<Issue[]>([]);
@@ -104,6 +105,7 @@
     setToken("");
     me = null;
     selectedIssueId = null;
+    selectedWorkflowRunId = null;
     bannerError = "";
   }
 
@@ -120,11 +122,19 @@
     selectedIssueId = issueId;
     activeTab = "plans";
   }
+
+  function openWorkflowRunFromElsewhere(workflowRunId: string) {
+    selectedWorkflowRunId = workflowRunId;
+    activeTab = "workflows";
+  }
 </script>
 
 <TopBar
   {activeTab}
-  onTab={(t) => (activeTab = t)}
+  onTab={(t) => {
+    if (t !== "workflows") selectedWorkflowRunId = null;
+    activeTab = t;
+  }}
   {me}
   onConnectToken={handleConnectToken}
   onLogout={handleLogout}
@@ -163,11 +173,20 @@
     onRefresh={refreshAll}
   />
 {:else if activeTab === "schedules"}
-  <SchedulesView {projects} {workflows} onOpenIssue={openIssueFromElsewhere} />
+  <SchedulesView
+    {projects}
+    {workflows}
+    onOpenIssue={openIssueFromElsewhere}
+    onOpenWorkflowRun={openWorkflowRunFromElsewhere}
+  />
 {:else}
   <WorkflowsView
     {projects}
     {issues}
+    initialWorkflowRunId={selectedWorkflowRunId}
+    onWorkflowRunHandled={() => {
+      selectedWorkflowRunId = null;
+    }}
     onOpenIssue={openIssueFromElsewhere}
     onWorkflowsChanged={loadWorkflows}
   />

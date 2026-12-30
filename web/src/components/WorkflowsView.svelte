@@ -18,11 +18,20 @@
   interface Props {
     projects: ProjectSummary[];
     issues: Issue[];
+    initialWorkflowRunId?: string | null;
+    onWorkflowRunHandled?: () => void;
     onOpenIssue: (issueId: string) => void;
     onWorkflowsChanged: () => void;
   }
 
-  let { projects, issues, onOpenIssue, onWorkflowsChanged }: Props = $props();
+  let {
+    projects,
+    issues,
+    initialWorkflowRunId = null,
+    onWorkflowRunHandled,
+    onOpenIssue,
+    onWorkflowsChanged,
+  }: Props = $props();
 
   const ISSUE_STATES: IssueState[] = [
     "backlog",
@@ -108,6 +117,8 @@
     usedCount: number;
     maxCount: number | null;
     limitLabel: string | null;
+    limitClass: string;
+    traversed: boolean;
     exhausted: boolean;
   }
 
@@ -228,19 +239,56 @@
     return Math.floor(n);
   }
 
+  function draftSnapshot(d: DraftWorkflow): string {
+    return JSON.stringify({
+      id: d.id,
+      name: d.name,
+      description: d.description,
+      enabled: d.enabled,
+      project_id: d.project_id,
+      trigger_state: d.trigger_state,
+      max_loops: Number(d.max_loops) || 0,
+      budget_usd: d.budget_usd.trim(),
+      steps: d.steps.map((s) => ({
+        step_key: s.step_key,
+        name: s.name,
+        step_kind: s.step_kind,
+        check_kind: s.step_kind === "check" ? (s.check_kind ?? "has_pr") : null,
+        agent_name: s.agent_name,
+        prompt_template: s.prompt_template,
+        enter_state: s.enter_state,
+        is_entry: s.is_entry,
+        pos_x: Math.round(s.pos_x),
+        pos_y: Math.round(s.pos_y),
+      })),
+      edges: d.edges.map((e) => ({
+        from_step: e.from_step,
+        to_step: e.to_step,
+        on_outcome: e.on_outcome,
+        set_state: e.set_state,
+        label: e.label,
+        max_traversals: e.max_traversals.trim(),
+      })),
+    });
+  }
+
   // Server state
   let workflows = $state<WorkflowDetail[]>([]);
   let workflowRuns = $state<WorkflowRun[]>([]);
   let wfRunDetail = $state<WorkflowRunDetail | null>(null);
+  let fetchedRunWorkflow = $state<WorkflowDetail | null>(null);
   let issueComments = $state<Record<number, Comment>>({});
 
   // Editor state
-  let draft = $state<DraftWorkflow>(makeNewWorkflow());
+  const initialDraft = makeNewWorkflow();
+  let draft = $state<DraftWorkflow>(initialDraft);
+  let lastSavedSnapshot = $state<string>(draftSnapshot(initialDraft));
   let selectedStepKey = $state<string>("implement");
   let startIssueId = $state("");
   let runScope = $state<"workflow" | "all">("all");
   let signalComment = $state("");
   let confirmDelete = $state(false);
+  let confirmSwitchWorkflow = $state(false);
 
   // Add Edge form state
   let newEdgeFrom = $state("implement");
@@ -285,16 +333,52 @@
       : workflowRuns,
   );
 
+  const dirty = $derived(draftSnapshot(draft) !== lastSavedSnapshot);
+
+  const inspectedWorkflowDetail = $derived.by((): WorkflowDetail | null => {
+    if (!wfRunDetail) return null;
+    const targetId = wfRunDetail.workflow_run.workflow_id;
+    return (
+      workflows.find((w) => w.workflow.id === targetId) ??
+      (fetchedRunWorkflow?.workflow.id === targetId ? fetchedRunWorkflow : null)
+    );
+  });
+
+  // When the user has unsaved edits to another workflow, keep their draft intact
+  // and render the inspected run's workflow as a read-only preview on the canvas.
+  const showingReadOnlyRunPreview = $derived(
+    Boolean(
+      dirty &&
+        wfRunDetail &&
+        wfRunDetail.workflow_run.workflow_id !== draft.id &&
+        inspectedWorkflowDetail,
+    ),
+  );
+
+  const previewDraft = $derived.by((): DraftWorkflow | null => {
+    if (!showingReadOnlyRunPreview || !inspectedWorkflowDetail) return null;
+    return detailToDraft(inspectedWorkflowDetail);
+  });
+
+  const canvasDraft = $derived(previewDraft ?? draft);
+
   const activeRunForCanvas = $derived(
-    wfRunDetail && draft.id && wfRunDetail.workflow_run.workflow_id === draft.id
+    wfRunDetail &&
+      (showingReadOnlyRunPreview ||
+        (draft.id && wfRunDetail.workflow_run.workflow_id === draft.id))
       ? wfRunDetail
       : null,
+  );
+
+  const hasAnyTraversedEdge = $derived(
+    activeRunForCanvas !== null &&
+      activeRunForCanvas.steps_runs.some((r) => r.via_edge_id !== null),
   );
 
   const canvasBounds = $derived.by(() => {
     let maxX = 820;
     let maxY = 390;
-    for (const step of draft.steps) {
+    for (const step of canvasDraft.steps) {
       if (step.pos_x + NODE_WIDTH + 140 > maxX) {
         maxX = step.pos_x + NODE_WIDTH + 140;
       }
@@ -307,6 +391,10 @@
 
   function stepByKey(key: string): DraftStep | undefined {
     return draft.steps.find((s) => s.step_key === key);
+  }
+
+  function canvasStepByKey(key: string): DraftStep | undefined {
+    return canvasDraft.steps.find((s) => s.step_key === key);
   }
 
   function stepRunsFor(stepKey: string): Run[] {
@@ -405,7 +493,7 @@
     const terminalCounts = new Map<string, number>();
     const terminalSeen = new Map<string, number>();
 
-    for (const edge of draft.edges) {
+    for (const edge of canvasDraft.edges) {
       if (!edge.to_step) {
         terminalCounts.set(
           edge.from_step,
@@ -418,13 +506,14 @@
     }
 
     const result: ComputedEdge[] = [];
-    for (let index = 0; index < draft.edges.length; index++) {
-      const edge = draft.edges[index];
-      const from = stepByKey(edge.from_step);
+    for (let index = 0; index < canvasDraft.edges.length; index++) {
+      const edge = canvasDraft.edges[index];
+      const from = canvasStepByKey(edge.from_step);
       if (!from) continue;
 
       const usedCount = edgeUsedCount(edge);
       const maxCount = parseMaxTraversals(edge.max_traversals);
+      const traversed = activeRunForCanvas !== null && usedCount > 0;
       const exhausted =
         maxCount !== null && activeRunForCanvas !== null && usedCount >= maxCount;
       const limitLabel =
@@ -432,7 +521,9 @@
           ? activeRunForCanvas
             ? `${usedCount}/${maxCount}`
             : `max ${maxCount}`
-          : null;
+          : traversed
+            ? `×${usedCount}`
+            : null;
 
       let colorClass = "default";
       let markerId = "wf-arrow-default";
@@ -451,6 +542,17 @@
         const tTotal = terminalCounts.get(edge.from_step) ?? 1;
         const tIdx = terminalSeen.get(edge.from_step) ?? 0;
         terminalSeen.set(edge.from_step, tIdx + 1);
+
+        const isHandoffStyle = edge.on_outcome === "changes_requested";
+        const limitClass = exhausted
+          ? "exhausted"
+          : traversed
+            ? isHandoffStyle
+              ? "handoff"
+              : "active"
+            : activeRunForCanvas && maxCount !== null
+              ? "idle"
+              : "";
 
         const x1 = from.pos_x + NODE_WIDTH;
         const y1 = from.pos_y + NODE_HEIGHT / 2 + (tIdx - (tTotal - 1) / 2) * 18;
@@ -473,12 +575,14 @@
           usedCount,
           maxCount,
           limitLabel,
+          limitClass,
+          traversed,
           exhausted,
         });
         continue;
       }
 
-      const to = stepByKey(edge.to_step);
+      const to = canvasStepByKey(edge.to_step);
       if (!to) continue;
 
       const pairKey = `${edge.from_step}->${edge.to_step}`;
@@ -494,6 +598,13 @@
         const y = from.pos_y;
         const arch = 54 + seen * 22;
         const path = `M ${x1} ${y} C ${x1} ${y - arch}, ${x2} ${y - arch}, ${x2} ${y - 2}`;
+        const limitClass = exhausted
+          ? "exhausted"
+          : traversed
+            ? "handoff"
+            : activeRunForCanvas && maxCount !== null
+              ? "idle"
+              : "";
         result.push({
           index,
           edge,
@@ -501,7 +612,8 @@
           labelX: from.pos_x + NODE_WIDTH / 2,
           labelY: y - arch * 0.78,
           isLoopBack: true,
-          markerId: "wf-arrow-handoff",
+          markerId:
+            edge.on_outcome === "failed" ? "wf-arrow-failed" : "wf-arrow-handoff",
           colorClass:
             edge.on_outcome === "failed" ? "failed" : "changes_requested",
           terminalX: null,
@@ -509,6 +621,8 @@
           usedCount,
           maxCount,
           limitLabel,
+          limitClass,
+          traversed,
           exhausted,
         });
         continue;
@@ -525,6 +639,13 @@
         const drop = 56 + seen * 26 + Math.min(40, Math.abs(from.pos_x - to.pos_x) * 0.08);
         const lowY = Math.max(y1, y2) + drop;
         const path = `M ${x1} ${y1} C ${x1} ${lowY}, ${x2} ${lowY}, ${x2} ${y2}`;
+        const limitClass = exhausted
+          ? "exhausted"
+          : traversed
+            ? "handoff"
+            : activeRunForCanvas && maxCount !== null
+              ? "idle"
+              : "";
         result.push({
           index,
           edge,
@@ -541,6 +662,8 @@
           usedCount,
           maxCount,
           limitLabel,
+          limitClass,
+          traversed,
           exhausted,
         });
       } else {
@@ -550,6 +673,13 @@
         const y2 = to.pos_y + NODE_HEIGHT / 2 + offset;
         const dx = Math.max(48, Math.abs(x2 - x1) * 0.45);
         const path = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+        const limitClass = exhausted
+          ? "exhausted"
+          : traversed
+            ? "active"
+            : activeRunForCanvas && maxCount !== null
+              ? "idle"
+              : "";
         result.push({
           index,
           edge,
@@ -557,13 +687,15 @@
           labelX: (x1 + x2) / 2,
           labelY: (y1 + y2) / 2 - 14,
           isLoopBack: false,
-          markerId,
-          colorClass,
+          markerId: traversed && edge.on_outcome !== "failed" ? "wf-arrow-active" : markerId,
+          colorClass: traversed && colorClass === "default" ? "active" : colorClass,
           terminalX: null,
           terminalY: null,
           usedCount,
           maxCount,
           limitLabel,
+          limitClass,
+          traversed,
           exhausted,
         });
       }
@@ -571,19 +703,38 @@
     return result;
   });
 
+  function findWorkflowDetail(id: string): WorkflowDetail | undefined {
+    return (
+      workflows.find((w) => w.workflow.id === id) ??
+      (fetchedRunWorkflow?.workflow.id === id ? fetchedRunWorkflow : undefined)
+    );
+  }
+
   function workflowName(id: string): string {
-    return workflows.find((w) => w.workflow.id === id)?.workflow.name ?? id;
+    return findWorkflowDetail(id)?.workflow.name ?? id;
   }
 
   function workflowMaxLoops(id: string): number {
-    return workflows.find((w) => w.workflow.id === id)?.workflow.max_loops ?? 3;
+    return findWorkflowDetail(id)?.workflow.max_loops ?? 3;
   }
 
   function edgeLabelForId(edgeId: string | null): string {
     if (!edgeId) return "";
-    const found = draft.edges.find((e) => e.id === edgeId);
+    const found =
+      canvasDraft.edges.find((e) => e.id === edgeId) ??
+      draft.edges.find((e) => e.id === edgeId);
     if (!found) return edgeId;
     return `${found.from_step}→${found.to_step || "Finish"} (${found.on_outcome})`;
+  }
+
+  function applyDraft(next: DraftWorkflow): void {
+    draft = next;
+    lastSavedSnapshot = draftSnapshot(next);
+    confirmSwitchWorkflow = false;
+    selectedStepKey = next.steps.some((s) => s.step_key === selectedStepKey)
+      ? selectedStepKey
+      : (next.steps[0]?.step_key ?? "");
+    syncEdgeDefaults();
   }
 
   function syncEdgeDefaults(): void {
@@ -604,16 +755,12 @@
     error = "";
     notice = "";
     if (id === "__new__") {
-      draft = makeNewWorkflow();
-      selectedStepKey = draft.steps[0]?.step_key ?? "";
-      syncEdgeDefaults();
+      applyDraft(makeNewWorkflow());
       return;
     }
-    const found = workflows.find((w) => w.workflow.id === id);
+    const found = findWorkflowDetail(id);
     if (found) {
-      draft = detailToDraft(found);
-      selectedStepKey = draft.steps[0]?.step_key ?? "";
-      syncEdgeDefaults();
+      applyDraft(detailToDraft(found));
     }
   }
 
@@ -621,10 +768,44 @@
     confirmDelete = false;
     error = "";
     notice = "";
-    draft = makeNewWorkflow();
+    applyDraft(makeNewWorkflow());
     selectedStepKey = "implement";
     newEdgeFrom = "implement";
     newEdgeTo = "";
+  }
+
+  function clearInspectedRun(): void {
+    wfRunDetail = null;
+    fetchedRunWorkflow = null;
+    issueComments = {};
+    signalComment = "";
+    confirmSwitchWorkflow = false;
+  }
+
+  function switchEditorToRunWorkflow(): void {
+    if (!inspectedWorkflowDetail) return;
+    if (!workflows.some((w) => w.workflow.id === inspectedWorkflowDetail.workflow.id)) {
+      workflows = [...workflows, inspectedWorkflowDetail];
+    }
+    applyDraft(detailToDraft(inspectedWorkflowDetail));
+    confirmDelete = false;
+    confirmSwitchWorkflow = false;
+    notice = `Loaded workflow "${inspectedWorkflowDetail.workflow.name}".`;
+  }
+
+  async function ensureWorkflowDetail(workflowId: string): Promise<WorkflowDetail | null> {
+    const existing = findWorkflowDetail(workflowId);
+    if (existing) return existing;
+    try {
+      const fetched = await api<WorkflowDetail>("GET", `/workflows/${workflowId}`);
+      fetchedRunWorkflow = fetched;
+      if (!workflows.some((w) => w.workflow.id === fetched.workflow.id)) {
+        workflows = [...workflows, fetched];
+      }
+      return fetched;
+    } catch {
+      return null;
+    }
   }
 
   async function loadAll(preferredWfId?: string | null): Promise<void> {
@@ -643,13 +824,10 @@
       if (targetId) {
         const match = wfList.find((w) => w.workflow.id === targetId);
         if (match) {
-          draft = detailToDraft(match);
-          syncEdgeDefaults();
+          applyDraft(detailToDraft(match));
         }
       } else if (wfList.length > 0 && draft.id === null && preferredWfId === undefined) {
-        draft = detailToDraft(wfList[0]);
-        selectedStepKey = draft.steps[0]?.step_key ?? "";
-        syncEdgeDefaults();
+        applyDraft(detailToDraft(wfList[0]));
       }
       if (!startIssueId && activeIssues.length > 0) {
         startIssueId = activeIssues[0].id;
@@ -679,12 +857,22 @@
 
   async function selectWorkflowRun(runId: string): Promise<void> {
     error = "";
+    confirmSwitchWorkflow = false;
     try {
       const detail = await api<WorkflowRunDetail>(
         "GET",
         `/workflow-runs/${runId}`,
       );
       wfRunDetail = detail;
+
+      const wfDetail = await ensureWorkflowDetail(detail.workflow_run.workflow_id);
+      if (wfDetail) {
+        fetchedRunWorkflow = wfDetail;
+        if (!dirty && draft.id !== wfDetail.workflow.id) {
+          applyDraft(detailToDraft(wfDetail));
+        }
+      }
+
       const commentMap: Record<number, Comment> = {};
       try {
         const comments = await api<Comment[]>(
@@ -703,8 +891,35 @@
     }
   }
 
+  let initialized = false;
+  let lastHandledRunId: string | null = null;
+
   $effect(() => {
-    void loadAll();
+    const targetRunId = initialWorkflowRunId ?? null;
+    if (!initialized) {
+      initialized = true;
+      lastHandledRunId = targetRunId;
+      void (async () => {
+        await loadAll(targetRunId ? null : undefined);
+        if (targetRunId) {
+          await selectWorkflowRun(targetRunId);
+          if (!wfRunDetail && draft.id === null && workflows.length > 0) {
+            applyDraft(detailToDraft(workflows[0]));
+          }
+          onWorkflowRunHandled?.();
+        }
+      })();
+      return;
+    }
+    if (targetRunId && targetRunId !== lastHandledRunId) {
+      lastHandledRunId = targetRunId;
+      void (async () => {
+        await selectWorkflowRun(targetRunId);
+        onWorkflowRunHandled?.();
+      })();
+    } else if (!targetRunId) {
+      lastHandledRunId = null;
+    }
   });
 
   // ---------------------------------------------------------------------------
@@ -785,8 +1000,7 @@
       const saved = draft.id
         ? await api<WorkflowDetail>("PUT", `/workflows/${draft.id}`, payload)
         : await api<WorkflowDetail>("POST", "/workflows", payload);
-      draft = detailToDraft(saved);
-      syncEdgeDefaults();
+      applyDraft(detailToDraft(saved));
       workflows = workflows.some((w) => w.workflow.id === saved.workflow.id)
         ? workflows.map((w) => (w.workflow.id === saved.workflow.id ? saved : w))
         : [...workflows, saved];
@@ -810,15 +1024,13 @@
       workflows = workflows.filter((w) => w.workflow.id !== removedId);
       confirmDelete = false;
       if (workflows.length > 0) {
-        draft = detailToDraft(workflows[0]);
-        selectedStepKey = draft.steps[0]?.step_key ?? "";
+        applyDraft(detailToDraft(workflows[0]));
       } else {
-        draft = makeNewWorkflow();
+        applyDraft(makeNewWorkflow());
         selectedStepKey = "implement";
       }
-      syncEdgeDefaults();
       if (wfRunDetail?.workflow_run.workflow_id === removedId) {
-        wfRunDetail = null;
+        clearInspectedRun();
       }
       notice = `Deleted workflow "${removedName}".`;
       onWorkflowsChanged();
@@ -1045,6 +1257,7 @@
   }
 
   function openNodeMenu(event: MouseEvent, step: DraftStep): void {
+    if (showingReadOnlyRunPreview) return;
     selectedStepKey = step.step_key;
     openContextMenu(event, step.name || step.step_key, [
       {
@@ -1100,6 +1313,7 @@
   // Pointer dragging for canvas nodes
   // ---------------------------------------------------------------------------
   function onNodePointerDown(event: PointerEvent, step: DraftStep): void {
+    if (showingReadOnlyRunPreview) return;
     if (event.button !== 0) return;
     const target = event.target as HTMLElement | null;
     if (target?.closest("button, input, select, textarea")) return;
@@ -1260,211 +1474,397 @@
       </section>
 
       <!-- Visual SVG + HTML Node-Graph Canvas -->
-      <section class="canvas-shell wf-canvas" aria-label="Workflow graph canvas">
-        <div
-          class="canvas-inner"
-          style="width: {canvasBounds.width}px; height: {canvasBounds.height}px;"
-        >
-          <svg
-            class="canvas-edges"
-            width={canvasBounds.width}
-            height={canvasBounds.height}
-            viewBox="0 0 {canvasBounds.width} {canvasBounds.height}"
+      <div class="wf-canvas-panel">
+        {#if wfRunDetail}
+          {@const wr = wfRunDetail.workflow_run}
+          {@const isPaused =
+            wr.status === "paused_max_loops" || wr.status === "paused_budget"}
+          {@const isCancelable =
+            wr.status === "running" || wr.status === "waiting" || isPaused}
+          <div
+            class="wf-run-banner status-{wr.status}"
+            role="region"
+            aria-label="Inspecting workflow run {wr.id}"
           >
-            <defs>
-              <marker
-                id="wf-arrow-default"
-                viewBox="0 0 10 10"
-                refX="8"
-                refY="5"
-                markerWidth="6"
-                markerHeight="6"
-                orient="auto-start-reverse"
-              >
-                <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--edge-default)" />
-              </marker>
-              <marker
-                id="wf-arrow-active"
-                viewBox="0 0 10 10"
-                refX="8"
-                refY="5"
-                markerWidth="6"
-                markerHeight="6"
-                orient="auto-start-reverse"
-              >
-                <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--edge-active)" />
-              </marker>
-              <marker
-                id="wf-arrow-handoff"
-                viewBox="0 0 10 10"
-                refX="8"
-                refY="5"
-                markerWidth="6"
-                markerHeight="6"
-                orient="auto-start-reverse"
-              >
-                <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--edge-handoff)" />
-              </marker>
-              <marker
-                id="wf-arrow-failed"
-                viewBox="0 0 10 10"
-                refX="8"
-                refY="5"
-                markerWidth="6"
-                markerHeight="6"
-                orient="auto-start-reverse"
-              >
-                <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--danger-text)" />
-              </marker>
-            </defs>
-
-            {#each computedEdges as ce (ce.index)}
-              <path
-                class="edge-path {ce.colorClass}"
-                d={ce.path}
-                marker-end="url(#{ce.markerId})"
-              />
-              {@const primaryText = ce.edge.label || ce.edge.on_outcome}
-              {@const primaryW = Math.max(48, primaryText.length * 6.5 + 14)}
-              {@const limitW = ce.limitLabel
-                ? Math.max(42, ce.limitLabel.length * 6.5 + 12)
-                : 0}
-              {@const totalW = ce.limitLabel ? primaryW + limitW + 4 : primaryW}
-              {@const startX = ce.labelX - totalW / 2}
-              <g
-                class="edge-pill-group"
-                role="button"
-                tabindex="0"
-                aria-label="Edit edge {primaryText} max traversals"
-                onclick={() => focusEdgeMaxInput(ce.index)}
-                onkeydown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    focusEdgeMaxInput(ce.index);
-                  }
-                }}
-              >
-                <title>Click to edit max traversals</title>
-                <rect
-                  class="edge-label-bg"
-                  x={startX}
-                  y={ce.labelY - 10}
-                  width={primaryW}
-                  height={20}
-                  rx="10"
-                />
-                <text
-                  class="edge-label-text"
-                  x={startX + primaryW / 2}
-                  y={ce.labelY}
-                >
-                  {primaryText}
-                </text>
-                {#if ce.limitLabel}
-                  <rect
-                    class="edge-limit-bg"
-                    class:exhausted={ce.exhausted}
-                    x={startX + primaryW + 4}
-                    y={ce.labelY - 10}
-                    width={limitW}
-                    height={20}
-                    rx="10"
-                  />
-                  <text
-                    class="edge-limit-text"
-                    class:exhausted={ce.exhausted}
-                    x={startX + primaryW + 4 + limitW / 2}
-                    y={ce.labelY}
+            <div class="between" style="gap: 10px;">
+              <div class="row" style="gap: 7px;">
+                <span class="wf-run-banner-eyebrow">Inspecting Run</span>
+                <span class="mono" style="font-weight: 650;">{wr.id}</span>
+                <span class="pill {wr.status}">{wr.status}</span>
+                <span class="meta">{workflowName(wr.workflow_id)}</span>
+                {#if showingReadOnlyRunPreview}
+                  <span
+                    class="pill warn"
+                    title="Your unsaved draft edits are kept in the editor below"
                   >
-                    {ce.limitLabel}
-                  </text>
+                    Read-only preview
+                  </span>
                 {/if}
-              </g>
-            {/each}
-          </svg>
-
-          <!-- Terminal Finish badges -->
-          {#each computedEdges as ce (ce.index)}
-            {#if ce.terminalX !== null && ce.terminalY !== null}
-              <div
-                class="wf-terminal"
-                style="left: {ce.terminalX}px; top: {ce.terminalY}px;"
-              >
-                Finish
               </div>
-            {/if}
-          {/each}
-
-          <!-- Draggable Step nodes -->
-          {#each draft.steps as step, idx (idx)}
-            {@const runState = stepVisualState(step.step_key)}
-            {@const metrics = stepMetrics(step.step_key)}
-            <div
-              class="wf-node {runState ? runState.className : ''}"
-              class:selected={selectedStepKey === step.step_key}
-              class:dragging={draggingKey === step.step_key}
-              class:gate-step={step.step_kind === "wait"}
-              class:check-step={step.step_kind === "check"}
-              role="group"
-              aria-label={step.name || step.step_key}
-              style="left: {step.pos_x}px; top: {step.pos_y}px;"
-              onpointerdown={(e) => onNodePointerDown(e, step)}
-              onpointermove={(e) => onNodePointerMove(e, step)}
-              onpointerup={(e) => onNodePointerUp(e, step)}
-              onpointercancel={(e) => onNodePointerUp(e, step)}
-              oncontextmenu={(e) => openNodeMenu(e, step)}
-            >
-              <div class="wf-node-head">
-                <span class="meta mono">{step.step_key}</span>
-                <div class="row" style="gap: 4px; flex-wrap: nowrap;">
-                  {#if step.is_entry}
-                    <span class="pill info">entry</span>
-                  {/if}
-                  {#if step.step_kind === "wait"}
-                    <span class="pill warn">GATE</span>
-                  {:else if step.step_kind === "check"}
-                    <span class="pill ok">CHECK · $0</span>
-                  {/if}
-                  {#if runState}
-                    <span class="pill {runState.badgeClass}">{runState.badge}</span>
-                  {/if}
-                </div>
-              </div>
-
-              <div class="wf-node-title">{step.name || step.step_key}</div>
-              {#if step.step_kind === "check"}
-                <div class="meta" style="color: var(--ok-text); font-weight: 500;">
-                  {checkPresetLabel(step.check_kind)}
-                </div>
-                {#if step.enter_state}
-                  <div class="meta mono">→ {step.enter_state}</div>
-                {/if}
-              {:else}
-                <div class="meta mono">
-                  {#if step.step_kind === "wait"}
-                    Wait / Gate · $0
+              <div class="row" style="gap: 6px;">
+                {#if showingReadOnlyRunPreview}
+                  {#if confirmSwitchWorkflow}
+                    <span class="meta" style="color: var(--danger-text);">Discard draft?</span>
+                    <button
+                      class="small danger"
+                      onclick={switchEditorToRunWorkflow}
+                    >
+                      Discard &amp; switch
+                    </button>
+                    <button
+                      class="small"
+                      onclick={() => {
+                        confirmSwitchWorkflow = false;
+                      }}
+                    >
+                      Cancel
+                    </button>
                   {:else}
-                    {step.agent_name || "unassigned"}
+                    <button
+                      class="small"
+                      onclick={() => {
+                        confirmSwitchWorkflow = true;
+                      }}
+                    >
+                      Edit workflow
+                    </button>
                   {/if}
-                  {#if step.enter_state}
-                    · → {step.enter_state}
-                  {/if}
-                </div>
-              {/if}
+                {/if}
+                {#if isPaused}
+                  <button
+                    class="small ok"
+                    onclick={() => resumeWorkflowRun(wr.id)}
+                  >
+                    Resume
+                  </button>
+                {/if}
+                {#if isCancelable}
+                  <button
+                    class="small danger"
+                    onclick={() => cancelWorkflowRun(wr.id)}
+                  >
+                    Cancel
+                  </button>
+                {/if}
+                <button class="small ghost" onclick={clearInspectedRun}>
+                  Clear run
+                </button>
+              </div>
+            </div>
 
-              {#if metrics.attempts > 0}
-                <div class="wf-node-metrics">
-                  <span class="pill mono">{formatTokens(metrics.tokens)} tok</span>
-                  <span class="pill mono">{formatCost(metrics.cost)}</span>
-                  {#if metrics.attempts > 1}
-                    <span class="meta mono">×{metrics.attempts}</span>
-                  {/if}
-                </div>
+            <div class="row meta mono" style="gap: 10px;">
+              <button
+                class="small ghost mono"
+                style="padding: 1px 6px; color: var(--info-text);"
+                onclick={() => onOpenIssue(wr.issue_id)}
+              >
+                {wr.issue_id}
+              </button>
+              <span>Loop {wr.loop_count} / {workflowMaxLoops(wr.workflow_id)}</span>
+              <span>
+                {formatTokens(wr.total_input_tokens + wr.total_output_tokens)} tok
+              </span>
+              <span>{formatCost(wr.total_cost_usd)}</span>
+              {#if wr.current_step}
+                <span class="pill mono">step: {wr.current_step}</span>
               {/if}
             </div>
-          {/each}
-        </div>
-      </section>
+
+            {#if wr.status === "waiting"}
+              <div class="wf-run-banner-gate">
+                <span
+                  style="font-size: 12px; font-weight: 600; color: var(--warn-text);"
+                >
+                  Signal Gate · {wr.current_step ?? "wait"}
+                </span>
+                <input
+                  type="text"
+                  bind:value={signalComment}
+                  placeholder="Optional feedback comment…"
+                />
+                <div class="row" style="gap: 6px; flex-wrap: nowrap;">
+                  <button
+                    class="small ok"
+                    disabled={signaling}
+                    onclick={() => signalGate("approved")}
+                  >
+                    Approve
+                  </button>
+                  <button
+                    class="small warn"
+                    disabled={signaling}
+                    onclick={() => signalGate("changes_requested")}
+                  >
+                    Request changes
+                  </button>
+                  <button
+                    class="small danger"
+                    disabled={signaling}
+                    onclick={() => signalGate("failed")}
+                  >
+                    Fail
+                  </button>
+                </div>
+              </div>
+            {/if}
+          </div>
+        {/if}
+
+        <section
+          class="canvas-shell wf-canvas"
+          class:has-banner={Boolean(wfRunDetail)}
+          class:wf-canvas-readonly={showingReadOnlyRunPreview}
+          aria-label={showingReadOnlyRunPreview
+            ? "Read-only workflow run graph preview"
+            : "Workflow graph canvas"}
+        >
+          <div
+            class="canvas-inner"
+            style="width: {canvasBounds.width}px; height: {canvasBounds.height}px;"
+          >
+            <svg
+              class="canvas-edges"
+              width={canvasBounds.width}
+              height={canvasBounds.height}
+              viewBox="0 0 {canvasBounds.width} {canvasBounds.height}"
+            >
+              <defs>
+                <marker
+                  id="wf-arrow-default"
+                  viewBox="0 0 10 10"
+                  refX="8"
+                  refY="5"
+                  markerWidth="6"
+                  markerHeight="6"
+                  orient="auto-start-reverse"
+                >
+                  <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--edge-default)" />
+                </marker>
+                <marker
+                  id="wf-arrow-active"
+                  viewBox="0 0 10 10"
+                  refX="8"
+                  refY="5"
+                  markerWidth="6"
+                  markerHeight="6"
+                  orient="auto-start-reverse"
+                >
+                  <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--edge-active)" />
+                </marker>
+                <marker
+                  id="wf-arrow-handoff"
+                  viewBox="0 0 10 10"
+                  refX="8"
+                  refY="5"
+                  markerWidth="6"
+                  markerHeight="6"
+                  orient="auto-start-reverse"
+                >
+                  <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--edge-handoff)" />
+                </marker>
+                <marker
+                  id="wf-arrow-failed"
+                  viewBox="0 0 10 10"
+                  refX="8"
+                  refY="5"
+                  markerWidth="6"
+                  markerHeight="6"
+                  orient="auto-start-reverse"
+                >
+                  <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--danger-text)" />
+                </marker>
+              </defs>
+
+              {#each computedEdges as ce (ce.index)}
+                <path
+                  class="edge-path {ce.colorClass}"
+                  class:traversed={ce.traversed}
+                  class:dimmed={hasAnyTraversedEdge && !ce.traversed}
+                  d={ce.path}
+                  marker-end="url(#{ce.markerId})"
+                />
+                {@const primaryText = ce.edge.label || ce.edge.on_outcome}
+                {@const primaryW = Math.max(48, primaryText.length * 6.5 + 14)}
+                {@const limitW = ce.limitLabel
+                  ? Math.max(38, ce.limitLabel.length * 6.5 + 12)
+                  : 0}
+                {@const totalW = ce.limitLabel ? primaryW + limitW + 4 : primaryW}
+                {@const startX = ce.labelX - totalW / 2}
+                {#if showingReadOnlyRunPreview}
+                  <g
+                    class="edge-pill-group readonly"
+                    class:dimmed={hasAnyTraversedEdge && !ce.traversed}
+                  >
+                    <rect
+                      class="edge-label-bg"
+                      x={startX}
+                      y={ce.labelY - 10}
+                      width={primaryW}
+                      height={20}
+                      rx="10"
+                    />
+                    <text
+                      class="edge-label-text"
+                      x={startX + primaryW / 2}
+                      y={ce.labelY}
+                    >
+                      {primaryText}
+                    </text>
+                    {#if ce.limitLabel}
+                      <rect
+                        class="edge-limit-bg {ce.limitClass}"
+                        x={startX + primaryW + 4}
+                        y={ce.labelY - 10}
+                        width={limitW}
+                        height={20}
+                        rx="10"
+                      />
+                      <text
+                        class="edge-limit-text {ce.limitClass}"
+                        x={startX + primaryW + 4 + limitW / 2}
+                        y={ce.labelY}
+                      >
+                        {ce.limitLabel}
+                      </text>
+                    {/if}
+                  </g>
+                {:else}
+                  <g
+                    class="edge-pill-group"
+                    class:dimmed={hasAnyTraversedEdge && !ce.traversed}
+                    role="button"
+                    tabindex="0"
+                    aria-label="Edit edge {primaryText} max traversals"
+                    onclick={() => focusEdgeMaxInput(ce.index)}
+                    onkeydown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        focusEdgeMaxInput(ce.index);
+                      }
+                    }}
+                  >
+                    <title>Click to edit max traversals</title>
+                    <rect
+                      class="edge-label-bg"
+                      x={startX}
+                      y={ce.labelY - 10}
+                      width={primaryW}
+                      height={20}
+                      rx="10"
+                    />
+                    <text
+                      class="edge-label-text"
+                      x={startX + primaryW / 2}
+                      y={ce.labelY}
+                    >
+                      {primaryText}
+                    </text>
+                    {#if ce.limitLabel}
+                      <rect
+                        class="edge-limit-bg {ce.limitClass}"
+                        x={startX + primaryW + 4}
+                        y={ce.labelY - 10}
+                        width={limitW}
+                        height={20}
+                        rx="10"
+                      />
+                      <text
+                        class="edge-limit-text {ce.limitClass}"
+                        x={startX + primaryW + 4 + limitW / 2}
+                        y={ce.labelY}
+                      >
+                        {ce.limitLabel}
+                      </text>
+                    {/if}
+                  </g>
+                {/if}
+              {/each}
+            </svg>
+
+            <!-- Terminal Finish badges -->
+            {#each computedEdges as ce (ce.index)}
+              {#if ce.terminalX !== null && ce.terminalY !== null}
+                <div
+                  class="wf-terminal"
+                  style="left: {ce.terminalX}px; top: {ce.terminalY}px;"
+                >
+                  Finish
+                </div>
+              {/if}
+            {/each}
+
+            <!-- Step nodes -->
+            {#each canvasDraft.steps as step, idx (idx)}
+              {@const runState = stepVisualState(step.step_key)}
+              {@const metrics = stepMetrics(step.step_key)}
+              <div
+                class="wf-node {runState ? runState.className : ''}"
+                class:selected={!showingReadOnlyRunPreview &&
+                  selectedStepKey === step.step_key}
+                class:dragging={draggingKey === step.step_key}
+                class:gate-step={step.step_kind === "wait"}
+                class:check-step={step.step_kind === "check"}
+                role="group"
+                aria-label={step.name || step.step_key}
+                style="left: {step.pos_x}px; top: {step.pos_y}px;"
+                onpointerdown={(e) => onNodePointerDown(e, step)}
+                onpointermove={(e) => onNodePointerMove(e, step)}
+                onpointerup={(e) => onNodePointerUp(e, step)}
+                onpointercancel={(e) => onNodePointerUp(e, step)}
+                oncontextmenu={(e) => openNodeMenu(e, step)}
+              >
+                <div class="wf-node-head">
+                  <span class="meta mono">{step.step_key}</span>
+                  <div class="row" style="gap: 4px; flex-wrap: nowrap;">
+                    {#if step.is_entry}
+                      <span class="pill info">entry</span>
+                    {/if}
+                    {#if step.step_kind === "wait"}
+                      <span class="pill warn">GATE</span>
+                    {:else if step.step_kind === "check"}
+                      <span class="pill ok">CHECK · $0</span>
+                    {/if}
+                    {#if runState}
+                      <span class="pill {runState.badgeClass}">{runState.badge}</span>
+                    {/if}
+                  </div>
+                </div>
+
+                <div class="wf-node-title">{step.name || step.step_key}</div>
+                {#if step.step_kind === "check"}
+                  <div class="meta" style="color: var(--ok-text); font-weight: 500;">
+                    {checkPresetLabel(step.check_kind)}
+                  </div>
+                  {#if step.enter_state}
+                    <div class="meta mono">→ {step.enter_state}</div>
+                  {/if}
+                {:else}
+                  <div class="meta mono">
+                    {#if step.step_kind === "wait"}
+                      Wait / Gate · $0
+                    {:else}
+                      {step.agent_name || "unassigned"}
+                    {/if}
+                    {#if step.enter_state}
+                      · → {step.enter_state}
+                    {/if}
+                  </div>
+                {/if}
+
+                {#if metrics.attempts > 0}
+                  <div class="wf-node-metrics">
+                    <span class="pill mono">{formatTokens(metrics.tokens)} tok</span>
+                    <span class="pill mono">{formatCost(metrics.cost)}</span>
+                    {#if metrics.attempts > 1}
+                      <span class="meta mono">×{metrics.attempts}</span>
+                    {/if}
+                  </div>
+                {/if}
+              </div>
+            {/each}
+          </div>
+        </section>
+      </div>
 
       <!-- Step Editor -->
       <section class="panel">
@@ -1625,11 +2025,11 @@
           <div class="stack" style="gap: 6px; margin-bottom: 12px;">
             {#each draft.edges as edge, idx (idx)}
               {@const maxVal = parseMaxTraversals(edge.max_traversals)}
-              {@const usedVal = edgeUsedCount(edge)}
+              {@const showEdgeStats =
+                activeRunForCanvas !== null && !showingReadOnlyRunPreview}
+              {@const usedVal = showEdgeStats ? edgeUsedCount(edge) : 0}
               {@const exhausted =
-                maxVal !== null &&
-                activeRunForCanvas !== null &&
-                usedVal >= maxVal}
+                maxVal !== null && showEdgeStats && usedVal >= maxVal}
               <div class="edge-row">
                 <div class="row" style="gap: 6px; min-width: 0;">
                   <span class="mono" style="font-weight: 600;">{edge.from_step}</span>
@@ -1644,9 +2044,22 @@
                   {#if edge.label}
                     <span class="meta">"{edge.label}"</span>
                   {/if}
-                  {#if maxVal !== null && activeRunForCanvas}
-                    <span class="pill mono" class:bad={exhausted} class:warn={!exhausted}>
+                  {#if showEdgeStats && maxVal !== null}
+                    <span
+                      class="pill mono"
+                      class:bad={exhausted}
+                      class:warn={!exhausted && edge.on_outcome === "changes_requested"}
+                      class:info={!exhausted && edge.on_outcome !== "changes_requested" && usedVal > 0}
+                    >
                       {usedVal}/{maxVal}
+                    </span>
+                  {:else if showEdgeStats && usedVal > 0}
+                    <span
+                      class="pill mono"
+                      class:warn={edge.on_outcome === "changes_requested"}
+                      class:info={edge.on_outcome !== "changes_requested"}
+                    >
+                      ×{usedVal}
                     </span>
                   {/if}
                 </div>
@@ -1825,14 +2238,15 @@
 
       {#if wfRunDetail}
         {@const wr = wfRunDetail.workflow_run}
-        {@const isPaused =
-          wr.status === "paused_max_loops" || wr.status === "paused_budget"}
-        {@const isCancelable =
-          wr.status === "running" || wr.status === "waiting" || isPaused}
         <div class="section-divider">
           <div class="between" style="margin-bottom: 6px;">
-            <h3 style="font-size: 13px;">Run {wr.id}</h3>
-            <span class="pill {wr.status}">{wr.status}</span>
+            <div class="row" style="gap: 6px;">
+              <h3 style="font-size: 13px;">Run {wr.id}</h3>
+              <span class="pill {wr.status}">{wr.status}</span>
+            </div>
+            <button class="small ghost" onclick={clearInspectedRun}>
+              Clear
+            </button>
           </div>
 
           <div class="row meta mono" style="gap: 8px; margin-bottom: 8px;">
@@ -1849,66 +2263,6 @@
             </span>
             <span>{formatCost(wr.total_cost_usd)}</span>
           </div>
-
-          {#if wr.status === "waiting"}
-            <div class="signal-gate-bar">
-              <div class="signal-gate-head" style="margin-bottom: 6px;">
-                <span>Signal Gate · {wr.current_step ?? "wait"}</span>
-                <span class="pill waiting">waiting ($0)</span>
-              </div>
-              <div class="stack" style="gap: 6px;">
-                <input
-                  type="text"
-                  bind:value={signalComment}
-                  placeholder="Optional feedback comment…"
-                />
-                <div class="row" style="gap: 6px;">
-                  <button
-                    class="small ok"
-                    disabled={signaling}
-                    onclick={() => signalGate("approved")}
-                  >
-                    Approve
-                  </button>
-                  <button
-                    class="small warn"
-                    disabled={signaling}
-                    onclick={() => signalGate("changes_requested")}
-                  >
-                    Request changes
-                  </button>
-                  <button
-                    class="small danger"
-                    disabled={signaling}
-                    onclick={() => signalGate("failed")}
-                  >
-                    Fail
-                  </button>
-                </div>
-              </div>
-            </div>
-          {/if}
-
-          {#if isPaused || isCancelable}
-            <div class="row" style="gap: 6px; margin-top: 8px;">
-              {#if isPaused}
-                <button
-                  class="small ok"
-                  onclick={() => resumeWorkflowRun(wr.id)}
-                >
-                  Resume
-                </button>
-              {/if}
-              {#if isCancelable}
-                <button
-                  class="small danger"
-                  onclick={() => cancelWorkflowRun(wr.id)}
-                >
-                  Cancel
-                </button>
-              {/if}
-            </div>
-          {/if}
 
           <div class="section-divider">
             <h2 style="margin-bottom: 8px;">
