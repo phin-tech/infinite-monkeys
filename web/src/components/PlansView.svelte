@@ -159,6 +159,19 @@
 
   let nowSec = $state(Math.floor(Date.now() / 1000));
 
+  // Plans rail filter & inline Add Task toggle
+  let planFilter = $state("");
+  let showAddTask = $state(false);
+  let filteredProjects = $derived.by(() => {
+    const q = planFilter.trim().toLowerCase();
+    if (!q) return projects;
+    return projects.filter(
+      (p) =>
+        p.name.toLowerCase().includes(q) ||
+        (p.repo ?? "").toLowerCase().includes(q),
+    );
+  });
+
   // All Issues filter
   let stateFilter = $state<"all" | IssueState>("all");
 
@@ -1311,15 +1324,82 @@
   <aside class="plans-rail">
     <div class="between" style="margin-bottom: 10px;">
       <h2 style="margin: 0;">Plans</h2>
-      <label class="row meta" style="gap: 5px; cursor: pointer;">
-        <input
-          type="checkbox"
-          checked={showArchived}
-          onchange={(e) => onToggleShowArchived((e.currentTarget as HTMLInputElement).checked)}
-        />
-        Show archived
-      </label>
+      <button
+        type="button"
+        class="small"
+        onclick={() => (showNewPlan = !showNewPlan)}
+      >
+        {showNewPlan ? "Close" : "+ New"}
+      </button>
     </div>
+
+    <div class="rail-search">
+      <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+        <circle cx="11" cy="11" r="7" />
+        <path d="m20 20-3.5-3.5" />
+      </svg>
+      <input
+        type="search"
+        placeholder="Filter plans…"
+        aria-label="Filter plans"
+        bind:value={planFilter}
+      />
+    </div>
+
+    {#if showNewPlan}
+      <form class="panel stack" style="margin-bottom: 10px; padding: 12px;" onsubmit={createPlan}>
+        <label class="field">
+          Plan name
+          <input
+            type="text"
+            required
+            placeholder="Ship feature X"
+            bind:value={newPlanName}
+          />
+        </label>
+        <label class="field">
+          Summary
+          <input
+            type="text"
+            placeholder="One-line goal"
+            bind:value={newPlanSummary}
+          />
+        </label>
+        <label class="field">
+          Spec
+          <textarea
+            placeholder="Optional detailed spec…"
+            bind:value={newPlanSpec}
+          ></textarea>
+        </label>
+        <div class="grid-2">
+          <label class="field">
+            Repo
+            <input
+              type="text"
+              placeholder="phin-tech/infinite-monkeys or https://github.com/..."
+              bind:value={newPlanRepo}
+            />
+          </label>
+          <label class="field">
+            Branch
+            <input
+              type="text"
+              placeholder="main"
+              bind:value={newPlanDefaultBranch}
+            />
+          </label>
+        </div>
+        <div class="row">
+          <button type="submit" class="primary small" disabled={creatingPlan}>
+            {creatingPlan ? "Creating…" : "Create Plan"}
+          </button>
+          <button type="button" class="ghost small" onclick={() => (showNewPlan = false)}>
+            Cancel
+          </button>
+        </div>
+      </form>
+    {/if}
 
     <button
       type="button"
@@ -1334,7 +1414,7 @@
       <div class="meta" style="margin-top: 2px;">Across every plan &amp; standalone</div>
     </button>
 
-    {#each projects as project (project.id)}
+    {#each filteredProjects as project (project.id)}
       {@const pct = project.counts.total > 0 ? Math.round((project.counts.done / project.counts.total) * 100) : 0}
       <button
         type="button"
@@ -1344,88 +1424,41 @@
         onclick={() => selectProject(project.id)}
         oncontextmenu={(e) => openProjectMenu(e, project)}
       >
-        <div class="title">{project.name}</div>
-        <div class="row" style="gap: 5px; margin: 4px 0 6px;">
+        <div class="between" style="align-items: flex-start; gap: 6px; margin-bottom: 4px;">
+          <span class="title" style="margin: 0; font-size: 13px; flex: 1; min-width: 0;">{project.name}</span>
           <span class="pill {project.approval_status}">
             {approvalLabel(project.approval_status)}
           </span>
-          <span class="meta mono">v{project.spec_version ?? 1}</span>
-          {#if project.archived_at}
-            <span class="pill archived">archived</span>
-          {/if}
-          <span class="spacer"></span>
-          <span class="meta mono">{project.counts.done}/{project.counts.total}</span>
         </div>
+        {#if project.repo}
+          <div class="meta mono" style="margin-bottom: 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
+            {project.repo}
+          </div>
+        {/if}
         <div class="progress" aria-label="{pct}% complete">
           <div class="progress-fill" style:width="{pct}%"></div>
+        </div>
+        <div class="between" style="margin-top: 5px;">
+          <span class="meta">
+            {project.counts.done} of {project.counts.total} done
+            {#if project.archived_at}
+              · archived
+            {/if}
+          </span>
+          <span class="meta mono" style="font-weight: 600; color: var(--ok-text);">{pct}%</span>
         </div>
       </button>
     {/each}
 
-    <div class="section-divider">
-      <button
-        type="button"
-        class="small"
-        style="width: 100%;"
-        onclick={() => (showNewPlan = !showNewPlan)}
-      >
-        {showNewPlan ? "Close New Plan" : "+ New Plan"}
-      </button>
-
-      {#if showNewPlan}
-        <form class="panel stack" style="margin-top: 10px; padding: 12px;" onsubmit={createPlan}>
-          <label class="field">
-            Plan name
-            <input
-              type="text"
-              required
-              placeholder="Ship feature X"
-              bind:value={newPlanName}
-            />
-          </label>
-          <label class="field">
-            Summary
-            <input
-              type="text"
-              placeholder="One-line goal"
-              bind:value={newPlanSummary}
-            />
-          </label>
-          <label class="field">
-            Spec
-            <textarea
-              placeholder="Optional detailed spec…"
-              bind:value={newPlanSpec}
-            ></textarea>
-          </label>
-          <div class="grid-2">
-            <label class="field">
-              Repo
-              <input
-                type="text"
-                placeholder="phin-tech/infinite-monkeys or https://github.com/..."
-                bind:value={newPlanRepo}
-              />
-            </label>
-            <label class="field">
-              Branch
-              <input
-                type="text"
-                placeholder="main"
-                bind:value={newPlanDefaultBranch}
-              />
-            </label>
-          </div>
-          <div class="row">
-            <button type="submit" class="primary small" disabled={creatingPlan}>
-              {creatingPlan ? "Creating…" : "Create Plan"}
-            </button>
-            <button type="button" class="ghost small" onclick={() => (showNewPlan = false)}>
-              Cancel
-            </button>
-          </div>
-        </form>
-      {/if}
+    <div class="rail-footer">
+      <label class="row meta" style="gap: 7px; cursor: pointer;">
+        <input
+          type="checkbox"
+          checked={showArchived}
+          onchange={(e) => onToggleShowArchived((e.currentTarget as HTMLInputElement).checked)}
+        />
+        Show archived plans
+      </label>
     </div>
   </aside>
 
@@ -1925,9 +1958,20 @@
         />
       {:else}
       <!-- Quick Add Issue in Project -->
-      <details class="fold panel" style="margin: 0 0 12px;">
-        <summary>Add Task</summary>
-        <form class="stack" style="margin-top: 10px;" onsubmit={addIssue}>
+      <div class="between" style="margin: 0 0 12px;">
+        <span class="meta">
+          {projectDetail ? `${projectDetail.issues.length} tasks` : ""}
+        </span>
+        <button
+          type="button"
+          class="small"
+          onclick={() => (showAddTask = !showAddTask)}
+        >
+          {showAddTask ? "Close" : "+ Add step"}
+        </button>
+      </div>
+      {#if showAddTask}
+        <form class="panel stack" style="margin: 0 0 12px; padding: 12px;" onsubmit={addIssue}>
           <div class="row">
             <input
               type="text"
@@ -1960,7 +2004,7 @@
             style="min-height: 52px;"
           ></textarea>
         </form>
-      </details>
+      {/if}
 
       {#if loadingProject && !projectDetail}
         <p class="meta" style="margin-top: 16px;">Loading plan…</p>
@@ -2042,30 +2086,38 @@
         </button>
       </div>
 
-      <div class="filter-pills" role="group" aria-label="Filter tasks by state">
-        <button
-          type="button"
-          class="filter-pill"
-          class:active={stateFilter === "all"}
-          onclick={() => (stateFilter = "all")}
-        >
-          All
-        </button>
-        {#each ALL_STATES as st (st)}
+      <div class="between" style="gap: 10px; margin-bottom: 12px;">
+        <div class="filter-pills" role="group" aria-label="Filter tasks by state">
           <button
             type="button"
             class="filter-pill"
-            class:active={stateFilter === st}
-            onclick={() => (stateFilter = st)}
+            class:active={stateFilter === "all"}
+            onclick={() => (stateFilter = "all")}
           >
-            {stateLabel(st)}
+            All
           </button>
-        {/each}
+          {#each ALL_STATES as st (st)}
+            <button
+              type="button"
+              class="filter-pill"
+              class:active={stateFilter === st}
+              onclick={() => (stateFilter = st)}
+            >
+              {stateLabel(st)}
+            </button>
+          {/each}
+        </div>
+        <button
+          type="button"
+          class="small"
+          onclick={() => (showAddTask = !showAddTask)}
+        >
+          {showAddTask ? "Close" : "+ Add task"}
+        </button>
       </div>
 
-      <details class="fold panel" style="margin: 12px 0;">
-        <summary>Add Task</summary>
-        <form class="stack" style="margin-top: 10px;" onsubmit={addIssue}>
+      {#if showAddTask}
+        <form class="panel stack" style="margin: 0 0 12px; padding: 12px;" onsubmit={addIssue}>
           <div class="row">
             <input
               type="text"
@@ -2090,7 +2142,7 @@
             style="min-height: 52px;"
           ></textarea>
         </form>
-      </details>
+      {/if}
 
       {#if filteredAllIssues.length === 0}
         <div class="panel">

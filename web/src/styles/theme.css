@@ -656,8 +656,40 @@ a.pill.repo-badge:hover {
   grid-row: 1 / span 2;
   background: var(--bg-rail);
   border-right: 1px solid var(--border);
-  padding: 14px 12px 24px;
+  padding: 14px 12px 18px;
   align-self: stretch;
+  display: flex;
+  flex-direction: column;
+}
+.rail-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 10px;
+  margin-bottom: 12px;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  color: var(--text-muted);
+}
+.rail-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  box-shadow: none;
+  font-size: 12.5px;
+  color: var(--text);
+}
+.rail-search input:focus {
+  outline: none;
+  box-shadow: none;
+}
+.rail-footer {
+  margin-top: auto;
+  padding: 12px 4px 0;
 }
 .plans-header-slot {
   grid-column: 2 / -1;
