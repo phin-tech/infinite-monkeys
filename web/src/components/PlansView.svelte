@@ -1401,19 +1401,6 @@
       </form>
     {/if}
 
-    <button
-      type="button"
-      class="card"
-      class:selected={selectedProjectId === null}
-      onclick={() => selectProject(null)}
-    >
-      <div class="between">
-        <span class="title" style="margin: 0;">All Tasks</span>
-        <span class="pill num">{issues.length}</span>
-      </div>
-      <div class="meta" style="margin-top: 2px;">Across every plan &amp; standalone</div>
-    </button>
-
     {#each filteredProjects as project (project.id)}
       {@const pct = project.counts.total > 0 ? Math.round((project.counts.done / project.counts.total) * 100) : 0}
       <button
@@ -1451,6 +1438,16 @@
     {/each}
 
     <div class="rail-footer">
+      <button
+        type="button"
+        class="ghost small"
+        style="width: 100%; justify-content: space-between; margin-bottom: 6px; padding: 4px 2px;"
+        class:active={selectedProjectId === null}
+        onclick={() => selectProject(null)}
+      >
+        <span>All tasks</span>
+        <span class="mono">{issues.length}</span>
+      </button>
       <label class="row meta" style="gap: 7px; cursor: pointer;">
         <input
           type="checkbox"
@@ -2131,74 +2128,56 @@
   <aside class="plans-detail-col">
     <div class="detail-sticky">
       {#if selectedIssue}
-        <div class="panel">
-          <div class="between" style="align-items: flex-start;">
-            <div style="min-width: 0; flex: 1;">
-              <h3 style="font-size: 15px; word-break: break-word;">{selectedIssue.title}</h3>
-              <div class="row" style="gap: 6px; margin-top: 4px;">
-                <span class="meta mono">{selectedIssue.id}</span>
-                <span class="pill {selectedIssue.state}">{stateLabel(selectedIssue.state)}</span>
-                {#if selectedIssue.archived_at}
-                  <span class="pill archived">archived</span>
-                {/if}
-                {#if taskUsageMap.get(selectedIssue.id)}
-                  {@const u = taskUsageMap.get(selectedIssue.id)!}
-                  {#if u.tokens > 0 || u.cost > 0}
-                    <span class="task-cost-inline" title="{u.runs} run{u.runs === 1 ? '' : 's'}">
-                      {formatTokens(u.tokens)} tok · {formatCost(u.cost)}
-                    </span>
-                  {/if}
-                {/if}
-              </div>
+        {@const u = taskUsageMap.get(selectedIssue.id)}
+        <div class="panel detail-clean-card">
+          <div class="detail-meta-bar">
+            <div class="row" style="gap: 8px;">
+              <span class="meta mono" style="font-weight: 600;">{selectedIssue.id.slice(0, 8)}</span>
+              <span class="pill {selectedIssue.state}">{stateLabel(selectedIssue.state)}</span>
+              {#if selectedIssue.archived_at}
+                <span class="pill archived">archived</span>
+              {/if}
             </div>
-            <button
-              type="button"
-              class="ghost small"
-              aria-label="Close task detail"
-              onclick={() => onSelectIssue(null)}
-            >
-              ×
-            </button>
+            <div class="row" style="gap: 8px;">
+              {#if u && (u.tokens > 0 || u.cost > 0)}
+                <span class="meta mono">{formatTokens(u.tokens)} tok · {formatCost(u.cost)}</span>
+              {/if}
+              <span class="meta mono">{leaseText(selectedIssue, nowSec)}</span>
+              <button
+                type="button"
+                class="ghost small"
+                aria-label="Close task detail"
+                style="padding: 2px 6px;"
+                onclick={() => onSelectIssue(null)}
+              >
+                ×
+              </button>
+            </div>
           </div>
 
-          <!-- State & Archive controls -->
-          <div class="row section-divider" style="gap: 8px;">
-            <select
-              aria-label="Task state"
-              value={selectedIssue.state}
-              disabled={busyAction}
-              onchange={(e) =>
-                setIssueState(
-                  selectedIssue!.id,
-                  (e.currentTarget as HTMLSelectElement).value as IssueState,
-                )}
-            >
-              {#each ALL_STATES as st (st)}
-                <option value={st}>{stateLabel(st)}</option>
-              {/each}
-            </select>
-            <button
-              type="button"
-              class="small"
-              disabled={busyAction}
-              onclick={() => toggleIssueArchived(selectedIssue!)}
-            >
-              {selectedIssue.archived_at ? "Unarchive" : "Archive"}
-            </button>
-            <button
-              type="button"
-              class="ok small"
-              disabled={busyAction}
-              onclick={() => completeStep(selectedIssue!.id)}
-            >
-              Complete step
-            </button>
-          </div>
+          <h3 class="detail-title">{selectedIssue.title}</h3>
 
-          <!-- Lease controls -->
-          <div class="between section-divider" style="gap: 8px;">
-            <span class="meta mono">{leaseText(selectedIssue, nowSec)}</span>
-            <div class="row" style="gap: 5px;">
+          {#if selectedIssue.body}
+            <div class="body detail-body">{selectedIssue.body}</div>
+          {/if}
+
+          <details class="fold detail-controls-fold">
+            <summary>Actions &amp; Lease</summary>
+            <div class="row" style="gap: 8px; margin-top: 8px;">
+              <select
+                aria-label="Task state"
+                value={selectedIssue.state}
+                disabled={busyAction}
+                onchange={(e) =>
+                  setIssueState(
+                    selectedIssue!.id,
+                    (e.currentTarget as HTMLSelectElement).value as IssueState,
+                  )}
+              >
+                {#each ALL_STATES as st (st)}
+                  <option value={st}>{stateLabel(st)}</option>
+                {/each}
+              </select>
               <button
                 type="button"
                 class="small"
@@ -2217,18 +2196,30 @@
               </button>
               <button
                 type="button"
+                class="small"
+                disabled={busyAction}
+                onclick={() => toggleIssueArchived(selectedIssue!)}
+              >
+                {selectedIssue.archived_at ? "Unarchive" : "Archive"}
+              </button>
+              <button
+                type="button"
                 class="small danger"
                 disabled={busyAction || !selectedIssue.claimed_by}
                 onclick={() => leaseAction(selectedIssue!.id, "release")}
               >
                 Release
               </button>
+              <button
+                type="button"
+                class="ok small"
+                disabled={busyAction}
+                onclick={() => completeStep(selectedIssue!.id)}
+              >
+                Mark done
+              </button>
             </div>
-          </div>
-
-          {#if selectedIssue.body}
-            <div class="body section-divider">{selectedIssue.body}</div>
-          {/if}
+          </details>
 
           <!-- Workflow Runs & Start Workflow -->
           <div class="section-divider">

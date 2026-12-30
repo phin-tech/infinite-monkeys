@@ -962,6 +962,38 @@ button.issue-row.state-done .issue-row-title {
   color: var(--ok-text);
 }
 
+.detail-clean-card {
+  padding: 18px 20px;
+}
+.detail-meta-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+.detail-title {
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  line-height: 1.25;
+  margin: 0 0 8px;
+  color: var(--text);
+  word-break: break-word;
+}
+.detail-body {
+  font-size: 13px;
+  line-height: 1.48;
+  color: var(--text-secondary);
+  margin: 0 0 14px;
+}
+.detail-controls-fold {
+  padding-top: 10px;
+  margin-bottom: 4px;
+  border-top: 1px solid var(--border);
+}
+
 .task-cost-inline {
   margin-left: auto;
   font-family: var(--font-mono);

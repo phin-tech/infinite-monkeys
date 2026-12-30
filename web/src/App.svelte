@@ -34,6 +34,9 @@
       "GET",
       `/projects?include_archived=${showArchived ? "true" : "false"}`,
     );
+  }
+
+  $effect(() => {
     if (
       !autoSelectedInitialPlan &&
       activeTab === "plans" &&
@@ -45,7 +48,7 @@
       selectedProjectId = projects[0].id;
       navigate(currentRoute(), true);
     }
-  }
+  });
 
   async function loadIssues() {
     issues = await api<Issue[]>(
