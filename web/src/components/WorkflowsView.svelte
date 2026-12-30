@@ -162,6 +162,24 @@
     latestStatus: WorkflowRun["status"] | null;
   }
 
+  function editAsNewVersion() {
+    const baseName = draft.name.replace(/\s+v\d+$/i, "").trim() || "Workflow";
+    const versionMatch = draft.name.match(/\s+v(\d+)$/i);
+    const nextVersion = versionMatch ? Number(versionMatch[1]) + 1 : 2;
+    draft = {
+      ...draft,
+      id: null,
+      name: `${baseName} v${nextVersion}`,
+      steps: draft.steps.map((s) => ({ ...s, _uid: nextStepUid() })),
+      edges: draft.edges.map((e) => ({ ...e })),
+    };
+    editMode = true;
+    selectedStepKey = "";
+    selectedEdgeIndex = null;
+    confirmDelete = false;
+    toast(`Drafting "${draft.name}" — active runs stay on the previous version.`);
+  }
+
   function makeNewWorkflow(): DraftWorkflow {
     return {
       id: null,
@@ -2280,18 +2298,25 @@
             <button
               type="button"
               class="small"
-              disabled={activeRunsForDraft > 0}
               title={activeRunsForDraft > 0
-                ? `Locked while ${activeRunsForDraft} active run(s) are using this workflow`
-                : "Edit this workflow graph"}
-              onclick={() => {
-                editMode = true;
-              }}
+                ? `Active run(s) stay untouched on this version — creates an editable new version`
+                : "Create an editable new version of this workflow"}
+              onclick={editAsNewVersion}
             >
-              {activeRunsForDraft > 0
-                ? `Locked (${activeRunsForDraft} active)`
-                : "Edit Workflow"}
+              Edit as New Version
             </button>
+            {#if activeRunsForDraft === 0}
+              <button
+                type="button"
+                class="small ghost"
+                title="Edit this workflow in place"
+                onclick={() => {
+                  editMode = true;
+                }}
+              >
+                Edit In Place
+              </button>
+            {/if}
           {/if}
         {/if}
 
@@ -2522,8 +2547,8 @@
         <div class="wf-canvas-floating-bar">
           <span class="wf-canvas-hint meta">
             {activeRunsForDraft > 0
-              ? `Read-only — ${activeRunsForDraft} active run(s) using this workflow`
-              : "View mode — click Edit Workflow to modify"}
+              ? `Read-only (${activeRunsForDraft} active) — click Edit as New Version to branch safely`
+              : "View mode — click Edit as New Version or Edit In Place"}
           </span>
         </div>
       {/if}
