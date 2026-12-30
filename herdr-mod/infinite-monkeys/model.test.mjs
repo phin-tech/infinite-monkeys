@@ -9,11 +9,14 @@ import {
   buildReviewRequest,
   createInitialState,
   demoSnapshot,
+  describeRun,
   findModBlockId,
   findProfileForRun,
+  findTerminalForRun,
   formatProfileBadge,
   isRiskyProfile,
   normalizeServerUrl,
+  profileLabel,
   summarizeCounts,
 } from "./model.js";
 
@@ -137,4 +140,23 @@ test("buildAgentPrompt falls back to run prompt for non-review runs", () => {
     buildAgentPrompt({ id: "RUN-9", trigger_kind: "cron", prompt: "Run nightly check" }, null),
     "Run nightly check",
   );
+});
+
+test("findTerminalForRun prefers live terminals matching monkeys.run_id", () => {
+  const run = { id: "RUN-42" };
+  const terms = [
+    { address: "t1", state: "finished", labels: { "monkeys.run_id": "RUN-42" } },
+    { address: "t2", state: "live", labels: { "monkeys.run_id": "RUN-42" } },
+    { address: "t3", state: "live", labels: { "monkeys.run_id": "RUN-99" } },
+  ];
+  assert.equal(findTerminalForRun(run, terms)?.address, "t2");
+  assert.equal(findTerminalForRun({ id: "RUN-NONE" }, terms), null);
+});
+
+test("describeRun and profileLabel return human-readable titles and labels", () => {
+  const snap = demoSnapshot();
+  assert.equal(profileLabel("PRF-CLAUDE", snap.profiles), "Claude Opus (Herdr)");
+  const info = describeRun(snap.runs[0], snap.projects, snap.profiles);
+  assert.equal(info.title, "Spec review & plugin runner");
+  assert.equal(info.subtitle, "Plan review · Claude Opus (Herdr)");
 });

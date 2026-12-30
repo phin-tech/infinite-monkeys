@@ -144,6 +144,59 @@ export function findProfileForRun(run, profiles) {
   );
 }
 
+export function findTerminalForRun(run, liveTerminals) {
+  if (!run || !Array.isArray(liveTerminals)) return null;
+  const matches = liveTerminals.filter(
+    (t) => t && t.labels && t.labels["monkeys.run_id"] === run.id,
+  );
+  return matches.find((t) => t.state === "live") ?? matches[0] ?? null;
+}
+
+export function profileLabel(idOrName, profiles) {
+  if (!idOrName) return "unassigned";
+  const found = (profiles ?? []).find((p) => p.id === idOrName);
+  return found ? found.label : idOrName;
+}
+
+export function triggerLabel(kind) {
+  switch (kind) {
+    case "plan_review":
+      return "Plan review";
+    case "cron":
+      return "Scheduled";
+    case "state_transition":
+      return "State trigger";
+    case "plan_approved":
+      return "Plan approved";
+    case "comment_created":
+      return "Comment";
+    case "workflow":
+      return "Workflow";
+    default:
+      return kind || "Run";
+  }
+}
+
+export function truncateLine(text, max = 96) {
+  if (typeof text !== "string") return "";
+  const oneLine = text.replace(/\s+/g, " ").trim();
+  if (oneLine.length <= max) return oneLine;
+  return `${oneLine.slice(0, max - 1)}…`;
+}
+
+export function describeRun(run, projects, profiles) {
+  const project = (projects ?? []).find((p) => p.id === run?.project_id) ?? null;
+  const profile = findProfileForRun(run, profiles);
+  const title = project ? project.name : run?.project_id || run?.id || "Run";
+  const who = profile ? profile.label : run?.agent_name || "agent";
+  const subtitle = `${triggerLabel(run?.trigger_kind)} · ${who}`;
+  const detail =
+    run?.status === "failed" && run?.error
+      ? truncateLine(run.error, 110)
+      : truncateLine(run?.prompt, 110);
+  return { title, subtitle, detail };
+}
+
 export function createInitialState(serverUrl = DEFAULT_SERVER_URL) {
   return {
     serverUrl: normalizeServerUrl(serverUrl),

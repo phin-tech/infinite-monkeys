@@ -9,6 +9,7 @@ import {
   props,
   run,
   spaces,
+  terminals,
   theme,
   window as herdrWindow,
 } from "herdr";
@@ -21,11 +22,14 @@ import {
   buildReviewRequest,
   createInitialState,
   demoSnapshot,
+  describeRun,
   findModBlockId,
   findProfileForRun,
+  findTerminalForRun,
   formatProfileBadge,
   isRiskyProfile,
   normalizeServerUrl,
+  profileLabel,
   summarizeCounts,
 } from "./model.js";
 
@@ -99,6 +103,8 @@ export default class InfiniteMonkeysMod extends View {
     this.state = createInitialState(normalizeServerUrl(p.serverUrl));
     this.inFlight = false;
     this.timerStarted = false;
+    this.launchedByRunId = {};
+    this.lastLaunchedTerminal = null;
   }
 
   init(_props, cx) {
@@ -286,6 +292,10 @@ export default class InfiniteMonkeysMod extends View {
         }
         const where = addr ? ` in ${addr}` : "";
         const labelText = profile?.label || targetRun.agent_name;
+        if (addr) {
+          this.launchedByRunId[targetRun.id] = addr;
+          this.lastLaunchedTerminal = addr;
+        }
         this.state = {
           ...this.state,
           error: null,
@@ -386,6 +396,35 @@ export default class InfiniteMonkeysMod extends View {
       );
     }
     if (this.state.notice) {
+      const noticeRow = h_flex().justify_between().items_center().gap(8);
+      noticeRow.child(label(this.state.notice).text_xs().text_color(t.done));
+      if (this.lastLaunchedTerminal) {
+        const addr = this.lastLaunchedTerminal;
+        noticeRow.child(
+          h_flex()
+            .gap(4)
+            .child(
+              actionBtn()
+                .px(7)
+                .py(2)
+                .rounded(4)
+                .bg(t.accent)
+                .on_click(() => run("terminal.peek", { terminal: addr }))
+                .child(label(`Attach ${addr}`).text_xs().text_color(t.accent_foreground)),
+            )
+            .child(
+              actionBtn()
+                .px(7)
+                .py(2)
+                .rounded(4)
+                .bg(t.surface)
+                .border(1)
+                .border_color(t.border)
+                .on_click(() => run("terminal.keep", { terminal: addr, place: "tab" }))
+                .child(label("Tab").text_xs().text_color(t.foreground)),
+            ),
+        );
+      }
       banners.child(
         div()
           .px(8)
@@ -394,7 +433,7 @@ export default class InfiniteMonkeysMod extends View {
           .bg(t.surface)
           .border(1)
           .border_color(t.done)
-          .child(label(this.state.notice).text_xs().text_color(t.done)),
+          .child(noticeRow),
       );
     }
 
@@ -435,7 +474,11 @@ export default class InfiniteMonkeysMod extends View {
                   .justify_between()
                   .items_center()
                   .child(label(approvalLabel(proj.approval_status)).text_xs().text_color(badgeColor))
-                  .child(label(proj.review_agent || "no profile").text_xs().text_color(t.muted)),
+                  .child(
+                    label(profileLabel(proj.review_agent, this.state.profiles))
+                      .text_xs()
+                      .text_color(t.muted),
+                  ),
               ),
           ),
       );
@@ -525,10 +568,15 @@ export default class InfiniteMonkeysMod extends View {
       }
     }
 
-    const runRows = v_flex().gap(4);
+    const liveTerminals = checking() ? [] : terminals();
+    const runRows = v_flex().gap(6);
     runRows.child(label("Recent Runs").text_xs().text_color(t.muted).font_semibold());
     for (const r of this.state.runs.slice(0, 8)) {
       if (Date.now() - t0 > RENDER_BUDGET_MS) break;
+      const info = describeRun(r, this.state.projects, this.state.profiles);
+      const matchedTerm = findTerminalForRun(r, liveTerminals);
+      const termAddr = matchedTerm?.address || this.launchedByRunId[r.id] || null;
+      const termStatus = matchedTerm?.status || matchedTerm?.state || null;
       const statusColor =
         r.status === "running"
           ? t.working
@@ -538,8 +586,35 @@ export default class InfiniteMonkeysMod extends View {
               ? t.done
               : t.muted;
       const canLaunch = r.status === "queued" || r.status === "failed";
-      const rightControls = h_flex().gap(6).items_center();
-      rightControls.child(label(r.status).text_xs().text_color(statusColor));
+      const rightControls = h_flex().gap(5).items_center();
+      if (termAddr) {
+        rightControls.child(
+          actionBtn()
+            .px(7)
+            .py(2)
+            .rounded(4)
+            .bg(t.surface)
+            .border(1)
+            .border_color(t.accent)
+            .on_click(() => run("terminal.peek", { terminal: termAddr }))
+            .child(
+              label(termStatus ? `Attach ${termAddr} · ${termStatus}` : `Attach ${termAddr}`)
+                .text_xs()
+                .text_color(t.accent),
+            ),
+        );
+        rightControls.child(
+          actionBtn()
+            .px(6)
+            .py(2)
+            .rounded(4)
+            .bg(t.surface)
+            .border(1)
+            .border_color(t.border)
+            .on_click(() => run("terminal.keep", { terminal: termAddr, place: "tab" }))
+            .child(label("Tab").text_xs().text_color(t.foreground)),
+        );
+      }
       if (canLaunch) {
         rightControls.child(
           actionBtn()
@@ -548,28 +623,43 @@ export default class InfiniteMonkeysMod extends View {
             .rounded(4)
             .bg(t.accent)
             .on_click((_, clickCx) => this.launchRun(clickCx, r))
-            .child(label("Launch").text_xs().text_color(t.accent_foreground)),
+            .child(label(termAddr ? "Re-launch" : "Launch").text_xs().text_color(t.accent_foreground)),
+        );
+      }
+      const rowBody = v_flex()
+        .gap(3)
+        .child(
+          h_flex()
+            .justify_between()
+            .items_center()
+            .gap(6)
+            .child(label(info.title).text_xs().text_color(t.foreground).font_medium())
+            .child(label(r.status).text_xs().text_color(statusColor)),
+        )
+        .child(
+          h_flex()
+            .justify_between()
+            .items_center()
+            .gap(6)
+            .child(label(info.subtitle).text_xs().text_color(t.muted))
+            .child(rightControls),
+        );
+      if (info.detail) {
+        rowBody.child(
+          label(info.detail)
+            .text_xs()
+            .text_color(r.status === "failed" ? t.blocked : t.dim),
         );
       }
       runRows.child(
         div()
-          .px(8)
-          .py(5)
-          .rounded(5)
+          .px(9)
+          .py(7)
+          .rounded(6)
           .bg(t.surface)
           .border(1)
           .border_color(t.border)
-          .child(
-            h_flex()
-              .justify_between()
-              .items_center()
-              .child(
-                label(`${r.agent_name} · ${r.trigger_kind}`)
-                  .text_xs()
-                  .text_color(t.foreground),
-              )
-              .child(rightControls),
-          ),
+          .child(rowBody),
       );
     }
 
