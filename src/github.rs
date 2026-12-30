@@ -33,7 +33,9 @@ struct AccessTokenResponse {
 ///    `MONKEYS_GITHUB_APP_PRIVATE_KEY_FILE` are set (using `MONKEYS_GITHUB_INSTALLATION_ID`
 ///    if provided, or discovering the repo's installation via the GitHub API).
 /// 2. `MONKEYS_GITHUB_TOKEN` personal access token fallback.
-/// 3. `Ok(None)` when neither authentication mode is configured.
+/// 3. `gh auth token` by default (unless `MONKEYS_GITHUB_CLI` is `0`/`false`/`no`).
+///    When `MONKEYS_GITHUB_CLI` is unset, a missing or unauthenticated `gh` falls back to `Ok(None)`.
+/// 4. `Ok(None)` when no authentication mode is available.
 pub fn token_for_repo(owner: &str, repo: &str) -> Result<Option<String>, String> {
     let app_id = env_var("MONKEYS_GITHUB_APP_ID");
     let key_file = env_var("MONKEYS_GITHUB_APP_PRIVATE_KEY_FILE");
@@ -56,8 +58,53 @@ pub fn token_for_repo(owner: &str, repo: &str) -> Result<Option<String>, String>
             "Both MONKEYS_GITHUB_APP_ID and MONKEYS_GITHUB_APP_PRIVATE_KEY_FILE must be set for GitHub App authentication."
                 .to_string(),
         ),
-        (None, None) => Ok(env_var("MONKEYS_GITHUB_TOKEN")),
+        (None, None) => {
+            if let Some(token) = env_var("MONKEYS_GITHUB_TOKEN") {
+                return Ok(Some(token));
+            }
+            match gh_cli_mode() {
+                GhCliMode::Disabled => Ok(None),
+                GhCliMode::Explicit => gh_cli_token().map(Some),
+                GhCliMode::Default => Ok(gh_cli_token().ok()),
+            }
+        }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GhCliMode {
+    Default,
+    Explicit,
+    Disabled,
+}
+
+fn gh_cli_mode() -> GhCliMode {
+    match env_var("MONKEYS_GITHUB_CLI")
+        .map(|value| value.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("0" | "false" | "no") => GhCliMode::Disabled,
+        Some("1" | "true" | "yes") => GhCliMode::Explicit,
+        _ => GhCliMode::Default,
+    }
+}
+
+fn gh_cli_token() -> Result<String, String> {
+    let output = std::process::Command::new("gh")
+        .args(["auth", "token"])
+        .output()
+        .map_err(|error| format!("failed to run `gh auth token`: {error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("`gh auth token` failed: {}", stderr.trim()));
+    }
+    let token = String::from_utf8(output.stdout)
+        .map_err(|error| format!("`gh auth token` returned non-UTF-8 output: {error}"))?;
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return Err("`gh auth token` returned an empty token.".to_string());
+    }
+    Ok(trimmed.to_string())
 }
 
 /// Mints an RS256 GitHub App JWT (`iat = now - 60`, `exp = now + 540`, `iss = app_id`).

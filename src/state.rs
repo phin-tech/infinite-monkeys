@@ -177,14 +177,15 @@ impl RunStatus {
     ///
     /// Legal transitions:
     /// - `Queued -> Running | Canceled`
-    /// - `Running -> Running | Completed | Failed | Canceled`
+    /// - `Running -> Queued | Running | Completed | Failed | Canceled`
     /// - Terminal states (`Completed`, `Failed`, `Canceled`) reject all transitions.
     pub fn transition(self, next: RunStatus) -> Result<RunStatus, WorkError> {
         match (self, next) {
             (Self::Queued, Self::Running | Self::Canceled)
-            | (Self::Running, Self::Running | Self::Completed | Self::Failed | Self::Canceled) => {
-                Ok(next)
-            }
+            | (
+                Self::Running,
+                Self::Queued | Self::Running | Self::Completed | Self::Failed | Self::Canceled,
+            ) => Ok(next),
             _ => Err(WorkError::Conflict(format!(
                 "cannot transition run status from '{self}' to '{next}'"
             ))),

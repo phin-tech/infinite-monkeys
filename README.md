@@ -14,15 +14,16 @@ Plan, schedule, and multi-agent workflow server written in Rust (`monkeys` binar
 
 ## Quickstart
 
-Create an agent token (printed once; only its SHA-256 hash is stored):
+Start the server locally with SQLite (defaults to `monkeys.sqlite`) and no auth (loopback only):
+
+```sh
+monkeys serve --no-auth --listen 127.0.0.1:8088
+```
+
+Or require agent bearer tokens:
 
 ```sh
 monkeys agent add builder --db work.sqlite
-```
-
-Start the server with SQLite:
-
-```sh
 monkeys serve --db work.sqlite --listen 127.0.0.1:8080
 ```
 
@@ -52,12 +53,14 @@ monkeys agent revoke builder --db work.sqlite
 
 | Flag | Environment variable |
 | --- | --- |
-| `--db` | `MONKEYS_DB_PATH` |
+| `--db` | `MONKEYS_DB_PATH` (defaults to `monkeys.sqlite`) |
 | `--database-url` | `MONKEYS_DATABASE_URL` |
+| `--no-auth` | `MONKEYS_NO_AUTH` (loopback only; `1`/`true`/`yes`) |
 | `--public-url` | `MONKEYS_PUBLIC_URL` |
 | `--oidc-issuer` | `MONKEYS_OIDC_ISSUER` |
 | `--oidc-client-id` | `MONKEYS_OIDC_CLIENT_ID` |
 | `--oidc-client-secret-file` | `MONKEYS_OIDC_CLIENT_SECRET_FILE` |
+| — | `MONKEYS_GITHUB_CLI` (defaults to using `gh auth token` when available; set `0`/`false`/`no` to disable) |
 
 ## Key Endpoints
 

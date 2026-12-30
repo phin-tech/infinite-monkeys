@@ -405,7 +405,7 @@ fn check_create_pr(
         Ok(None) => {
             return Ok(CheckResult::Outcome {
                 outcome: RunOutcome::Failed,
-                comment: "GitHub authentication is not configured; set either MONKEYS_GITHUB_APP_ID + MONKEYS_GITHUB_APP_PRIVATE_KEY_FILE or MONKEYS_GITHUB_TOKEN to open a GitHub pull request.".to_string(),
+                comment: "GitHub authentication is not configured; set either MONKEYS_GITHUB_APP_ID + MONKEYS_GITHUB_APP_PRIVATE_KEY_FILE, MONKEYS_GITHUB_TOKEN, or MONKEYS_GITHUB_CLI=1 (to use `gh auth token`) to open a GitHub pull request.".to_string(),
             });
         }
         Err(message) => {

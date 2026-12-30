@@ -39,6 +39,11 @@ check: build-web
 build: build-web
     cargo build
 
+# Run locally with no auth (loopback only, SQLite, gh CLI for GitHub; no Postgres, OIDC, or GitHub App).
+dev-local:
+    env -u MONKEYS_DATABASE_URL -u MONKEYS_OIDC_ISSUER -u MONKEYS_OIDC_CLIENT_ID -u MONKEYS_OIDC_CLIENT_SECRET_FILE -u MONKEYS_GITHUB_APP_ID -u MONKEYS_GITHUB_APP_PRIVATE_KEY_FILE -u MONKEYS_GITHUB_INSTALLATION_ID \
+        cargo run -- serve --db {{db}} --listen {{listen}} --no-auth
+
 # Run locally without OIDC (uses SQLite unless MONKEYS_DATABASE_URL is set).
 dev:
     cargo run -- serve --db {{db}} --listen {{listen}}

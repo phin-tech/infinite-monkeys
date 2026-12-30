@@ -270,6 +270,92 @@ pub fn claim_next_run(
     Ok(Some(get_run(store, &run.id)?))
 }
 
+/// Atomically claims a specific queued Run (or a running Run whose lease has expired) for `agent`.
+///
+/// Returns `WorkError::NotFound` if the Run does not exist, or `WorkError::Conflict` if the Run is
+/// already held by an active, non-expired lease or is in a terminal state.
+pub fn claim_run_by_id(
+    store: &Store,
+    run_id: &str,
+    agent: &str,
+    lease_secs: i64,
+    now: i64,
+) -> Result<Run, WorkError> {
+    if lease_secs <= 0 {
+        return Err(WorkError::Invalid(
+            "lease_secs must be positive".to_string(),
+        ));
+    }
+    let run = get_run(store, run_id)?;
+    let reclaim = match run.status {
+        RunStatus::Queued => false,
+        RunStatus::Running => {
+            if run.lease_until.is_some_and(|until| until > now) {
+                return Err(WorkError::Conflict(format!(
+                    "run {run_id} is already running (claimed by {} until {})",
+                    run.claimed_by.as_deref().unwrap_or("unknown"),
+                    run.lease_until.unwrap_or_default(),
+                )));
+            }
+            true
+        }
+        other => {
+            return Err(WorkError::Conflict(format!(
+                "run {run_id} is {other} and cannot be claimed"
+            )));
+        }
+    };
+    let next_status = run.status.transition(RunStatus::Running)?;
+    let changed = store.db().execute(
+        "UPDATE runs
+         SET status = ?5,
+             claimed_by = ?2,
+             lease_until = ?3,
+             started_at = COALESCE(started_at, ?4)
+         WHERE id = ?1
+           AND (status = 'queued' OR (status = 'running' AND (lease_until IS NULL OR lease_until <= ?4)))",
+        &[
+            run_id.into(),
+            agent.into(),
+            (now + lease_secs).into(),
+            now.into(),
+            next_status.into(),
+        ],
+    )?;
+    if changed == 0 {
+        return Err(WorkError::Conflict(format!(
+            "run {run_id} was claimed concurrently"
+        )));
+    }
+    if reclaim {
+        let prev_worker = run.claimed_by.as_deref().unwrap_or("unknown");
+        let expired_at = run
+            .lease_until
+            .map(|t| t.to_string())
+            .unwrap_or_else(|| "none".to_string());
+        let note = format!(
+            "Re-claimed run {run_id} by {agent} after lease expired (previous holder: {prev_worker}, lease_until: {expired_at})."
+        );
+        if let Some(issue_id) = run.issue_id.as_deref() {
+            let _ = store.comment(issue_id, agent, &note, now)?;
+        }
+        store.record_event(
+            run.project_id.as_deref(),
+            run.issue_id.as_deref(),
+            agent,
+            "run_reclaimed",
+            &serde_json::json!({
+                "run_id": run_id,
+                "previous_claimed_by": run.claimed_by,
+                "previous_lease_until": run.lease_until,
+                "new_claimed_by": agent,
+            }),
+            now,
+        )?;
+    }
+    get_run(store, run_id)
+}
+
 /// Extends an active Run's lease for the agent holding it.
 pub fn renew_run(
     store: &Store,
@@ -308,6 +394,53 @@ pub fn renew_run(
         &[run_id.into(), (now + lease_secs).into()],
     )?;
     get_run(store, run_id)
+}
+
+/// Releases a running Run held by `agent` back to `queued` so another worker can claim it immediately.
+pub fn release_run(
+    store: &Store,
+    run_id: &str,
+    agent: &str,
+    now: i64,
+) -> Result<Run, WorkError> {
+    let run = get_run(store, run_id)?;
+    if run.status != RunStatus::Running {
+        return Err(WorkError::Conflict(format!(
+            "run {run_id} is {} and cannot be released",
+            run.status
+        )));
+    }
+    if run.claimed_by.as_deref() != Some(agent) {
+        return Err(WorkError::NotHolder {
+            id: run_id.to_string(),
+            agent: agent.to_string(),
+        });
+    }
+    let next_status = run.status.transition(RunStatus::Queued)?;
+    let changed = store.db().execute(
+        "UPDATE runs
+         SET status = ?3, claimed_by = NULL, lease_until = NULL
+         WHERE id = ?1 AND status = 'running' AND claimed_by = ?2",
+        &[run_id.into(), agent.into(), next_status.into()],
+    )?;
+    if changed == 0 {
+        return Err(WorkError::Conflict(format!(
+            "run {run_id} could not be released"
+        )));
+    }
+    let updated = get_run(store, run_id)?;
+    store.record_event(
+        updated.project_id.as_deref(),
+        updated.issue_id.as_deref(),
+        agent,
+        "run_released",
+        &serde_json::json!({
+            "run_id": updated.id,
+            "agent_name": updated.agent_name,
+        }),
+        now,
+    )?;
+    Ok(updated)
 }
 
 /// Closes any open (`queued` or `running`) `plan_review` Runs for `project_id`.
@@ -5663,5 +5796,64 @@ mod tests {
             "Sub-workflow CI Resolution ({}) completed.",
             child_run.id
         ))));
+    }
+
+    #[test]
+    fn claim_run_by_id_rejects_double_claim_and_reclaims_expired() {
+        let store = Store::in_memory().unwrap();
+        let issue = store.create_issue("Test issue", "", 1_000).unwrap();
+        let run = enqueue_run(
+            &store,
+            &EnqueueRun {
+                trigger_kind: "manual",
+                issue_id: Some(&issue.id),
+                agent_name: "builder",
+                prompt: "do work",
+                ..Default::default()
+            },
+            1_000,
+        )
+        .unwrap();
+
+        // Invalid lease duration.
+        assert!(matches!(
+            claim_run_by_id(&store, &run.id, "worker-a", 0, 1_000),
+            Err(WorkError::Invalid(_))
+        ));
+        // Missing run.
+        assert!(matches!(
+            claim_run_by_id(&store, "RUN-missing", "worker-a", 60, 1_000),
+            Err(WorkError::NotFound(_))
+        ));
+
+        // First claim succeeds.
+        let claimed = claim_run_by_id(&store, &run.id, "worker-a", 60, 1_000).unwrap();
+        assert_eq!(claimed.status, RunStatus::Running);
+        assert_eq!(claimed.claimed_by.as_deref(), Some("worker-a"));
+        assert_eq!(claimed.lease_until, Some(1_060));
+        assert_eq!(claimed.started_at, Some(1_000));
+
+        // Second claim while active lease holds fails with Conflict.
+        let err = claim_run_by_id(&store, &run.id, "worker-b", 60, 1_030).unwrap_err();
+        assert!(matches!(err, WorkError::Conflict(_)));
+
+        // Re-claim after lease expires succeeds and records comment + event.
+        let reclaimed = claim_run_by_id(&store, &run.id, "worker-b", 120, 1_060).unwrap();
+        assert_eq!(reclaimed.status, RunStatus::Running);
+        assert_eq!(reclaimed.claimed_by.as_deref(), Some("worker-b"));
+        assert_eq!(reclaimed.lease_until, Some(1_180));
+        assert_eq!(reclaimed.started_at, Some(1_000));
+
+        let comments = store.comments(&issue.id).unwrap();
+        assert!(comments.iter().any(|c| {
+            c.body.contains("Re-claimed run")
+                && c.body.contains("worker-a")
+                && c.body.contains("1060")
+        }));
+
+        // Terminal run cannot be claimed.
+        cancel_run(&store, &run.id, "worker-b", 1_070).unwrap();
+        let canceled_err = claim_run_by_id(&store, &run.id, "worker-c", 60, 1_080).unwrap_err();
+        assert!(matches!(canceled_err, WorkError::Conflict(_)));
     }
 }
