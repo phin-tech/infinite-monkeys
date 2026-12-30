@@ -48,8 +48,15 @@
   let activeRuns = $state<Run[]>([]);
   let queuedRuns = $state<Run[]>([]);
 
+  const defaultServerUrl =
+    typeof window !== "undefined" &&
+    (window.location.origin.startsWith("http://") ||
+      window.location.origin.startsWith("https://"))
+      ? window.location.origin
+      : "http://127.0.0.1:8088";
+
   let cliCommand = $derived(
-    `monkeys worker --url ${typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:8088"} --max-workers ${maxWorkers}`,
+    `monkeys worker --url ${defaultServerUrl} --max-workers ${maxWorkers}`,
   );
 
   function scrollToBottom() {
@@ -91,7 +98,7 @@
     busy = true;
     try {
       const status = await tauri.invoke<LocalWorkerStatus>("start_local_worker", {
-        serverUrl: window.location.origin,
+        serverUrl: defaultServerUrl,
         maxWorkers,
       });
       running = status.running;
