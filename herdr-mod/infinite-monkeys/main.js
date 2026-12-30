@@ -256,11 +256,22 @@ export default class InfiniteMonkeysMod extends View {
     const profile = findProfileForRun(targetRun, this.state.profiles, this.state.projects);
     const targetProject =
       this.state.projects.find((p) => p.id === targetRun.project_id) ?? null;
+    const requiresRepo = Boolean(targetProject?.repo && targetProject.repo.trim());
     const targetSpace = resolveSpaceForProject(
       targetProject,
       spaces(),
-      focused()?.space ?? null,
+      requiresRepo ? null : focused()?.space ?? null,
     );
+    if (requiresRepo && !targetSpace) {
+      delete this.autoLaunching[targetRun.id];
+      this.state = {
+        ...this.state,
+        error: `No Herdr Space matches repo "${targetProject.repo}". Open that repository in Herdr before launching.`,
+        notice: null,
+      };
+      cx.notify();
+      return;
+    }
     const options = {
       cwd: targetSpace?.folder || undefined,
       machine: targetSpace?.machine || undefined,
