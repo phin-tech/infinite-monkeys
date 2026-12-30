@@ -1484,9 +1484,12 @@
           <div class="plan-title-row">
             <div class="plan-title-group">
               <h3 class="plan-title">{proj.name}</h3>
+              <span class="pill {proj.approval_status}">
+                {approvalLabel(proj.approval_status)}
+              </span>
               {#if proj.repo}
                 {@const href = repoHref(proj.repo)}
-                {@const label = `${proj.repo}@${proj.default_branch || "main"}`}
+                {@const label = `${proj.repo} · ${proj.default_branch || "main"}`}
                 {#if href}
                   <a
                     class="pill repo-badge mono"
@@ -1501,85 +1504,94 @@
                   <span class="pill repo-badge mono">{label}</span>
                 {/if}
               {/if}
-              <button
-                type="button"
-                class="ghost small"
-                aria-expanded={showEditRepo}
-                onclick={() => openEditRepo(proj.repo, proj.default_branch)}
-              >
-                {proj.repo ? "Edit repo" : "+ Repo"}
-              </button>
-              <button
-                type="button"
-                class="ghost small"
-                aria-expanded={showEditBuilder}
-                title={builderInfo.isConfigured
-                  ? builderInfo.isExplicit
-                    ? `Explicit builder: ${builderInfo.label}`
-                    : `Default build profile: ${builderInfo.label}`
-                  : "No builder assigned and no default build profile configured"}
-                onclick={() => openEditBuilder(proj.build_agent)}
-              >
-                {builderInfo.label ? `Builder: ${builderInfo.label}` : "+ Builder"}
-              </button>
-              <button
-                type="button"
-                class={["auto-advance-toggle", "small", proj.auto_advance && "active"]}
-                aria-pressed={Boolean(proj.auto_advance)}
-                disabled={togglingAutoAdvance}
-                title={proj.auto_advance
-                  ? "Auto-advance is on: completing a task automatically queues the next ready build. Click to turn off."
-                  : "Auto-advance is off: click to automatically queue the next ready build when a task is completed."}
-                onclick={() => void toggleAutoAdvance(proj)}
-              >
-                <span class="auto-advance-dot" aria-hidden="true"></span>
-                <span>Auto-advance</span>
-              </button>
               {#if proj.archived_at}
                 <span class="pill archived">archived</span>
               {/if}
             </div>
 
             <div class="plan-util-actions">
-              {#if doneCountInScope > 0}
+              {#if proj.approval_status !== "approved"}
+                {#if specVer > 1 || loadedRevisionCount > 1}
+                  <button
+                    type="button"
+                    class="small"
+                    onclick={() => openPlanSpec("diff")}
+                  >
+                    View Diff
+                  </button>
+                {/if}
                 <button
                   type="button"
-                  class="ghost small"
-                  onclick={() => archiveDoneIssues(proj.id)}
+                  class="ok small"
+                  disabled={submittingApproval}
+                  onclick={() => setProjectApproval(proj.id, "approved")}
                 >
-                  Archive done ({doneCountInScope})
+                  Approve
+                </button>
+                <button
+                  type="button"
+                  class="primary small"
+                  onclick={() => openPlanSpec("read")}
+                >
+                  Review Spec
+                </button>
+              {:else}
+                {#if projectTab !== "spec"}
+                  <button
+                    type="button"
+                    class="small"
+                    onclick={() =>
+                      openPlanSpec(
+                        specVer > 1 || loadedRevisionCount > 1 ? "diff" : "read",
+                      )}
+                  >
+                    {specVer > 1 || loadedRevisionCount > 1 ? "View Diff" : "View Spec"}
+                  </button>
+                {:else}
+                  <button
+                    type="button"
+                    class="small"
+                    onclick={() =>
+                      (specMode = specMode === "diff" ? "read" : "diff")}
+                  >
+                    {specMode === "diff" ? "Read & Comment" : "View Diff"}
+                  </button>
+                {/if}
+                <button
+                  type="button"
+                  class="primary small"
+                  disabled={startingBuild ||
+                    Boolean(activeBuildRun) ||
+                    !proj.repo?.trim() ||
+                    !builderInfo.isConfigured}
+                  title={activeBuildRun
+                    ? `Build run ${activeBuildRun.id} is already ${activeBuildRun.status}`
+                    : !proj.repo?.trim()
+                      ? "Set a repository (+ Repo) on this plan before starting a build."
+                      : !builderInfo.isConfigured
+                        ? "Assign a builder profile on this plan or mark a default build profile in Settings."
+                        : builderInfo.label
+                          ? `Start build with ${builderInfo.label}`
+                          : "Start build"}
+                  onclick={() => void startBuild(proj.id)}
+                >
+                  {startingBuild
+                    ? "Starting…"
+                    : activeBuildRun
+                      ? activeBuildRun.status === "running"
+                        ? "Building…"
+                        : "Build queued"
+                      : "Start build"}
                 </button>
               {/if}
-              <button
-                type="button"
-                class="ghost small"
-                onclick={() => toggleProjectArchived(proj)}
-              >
-                {proj.archived_at ? "Unarchive" : "Archive"}
-              </button>
             </div>
           </div>
 
-          {#if proj.summary || counts}
-            <div class="plan-meta-row">
-              {#if proj.summary}
-                <p class="plan-summary">{proj.summary}</p>
-              {/if}
-              {#if counts}
-                <div class="stat-strip compact" aria-label="Plan progress">
-                  <span class="stat-chip">ready <strong>{counts.ready}</strong></span>
-                  <span class="stat-chip">in progress <strong>{counts.in_progress}</strong></span>
-                  <span class="stat-chip">blocked <strong>{counts.blocked}</strong></span>
-                  <span class="stat-chip">done <strong>{counts.done}</strong></span>
-                  <span class="stat-chip">
-                    criteria <strong>{counts.criteria_done}/{counts.criteria_total}</strong>
-                  </span>
-                </div>
-              {/if}
-            </div>
+          {#if proj.summary}
+            <p class="plan-summary" style="margin-top: 6px;">{proj.summary}</p>
           {/if}
 
-          {#if planCostRollup && planCostRollup.billedTasks > 0}
+          {#if planCostRollup}
             <div class="plan-cost-rollup" aria-label="Plan token and cost rollup">
               <div class="cost-rollup-totals">
                 <span class="cost-rollup-label">Tokens</span>
@@ -1589,20 +1601,32 @@
                 <span class="cost-rollup-value strong">{formatCost(planCostRollup.totalCost)}</span>
                 <span class="cost-rollup-sep" aria-hidden="true"></span>
                 <span class="cost-rollup-breakdown">
-                  Done {formatCost(planCostRollup.doneCost)} · Active {formatCost(planCostRollup.activeCost)}
-                  · {planCostRollup.billedTasks}/{planCostRollup.totalTasks} billed
+                  {#if planCostRollup.billedTasks > 0}
+                    Done {formatCost(planCostRollup.doneCost)} · Active {formatCost(planCostRollup.activeCost)}
+                  {:else}
+                    {counts ? `${counts.done}/${counts.total} tasks done · ${counts.criteria_done}/${counts.criteria_total} criteria` : `${planCostRollup.totalTasks} tasks`}
+                  {/if}
                 </span>
               </div>
               <div class="cost-rollup-by-task">
-                <span class="cost-rollup-label">By task</span>
-                <div class="cost-rollup-bar" role="img" aria-label="Relative token spend by task">
-                  {#each planCostRollup.segments as seg (seg.issueId)}
+                <span class="cost-rollup-label">
+                  {planCostRollup.billedTasks > 0 ? "By task" : "Progress"}
+                </span>
+                <div class="cost-rollup-bar" role="img" aria-label={planCostRollup.billedTasks > 0 ? "Relative token spend by task" : "Plan completion progress"}>
+                  {#if planCostRollup.billedTasks > 0}
+                    {#each planCostRollup.segments as seg (seg.issueId)}
+                      <span
+                        class="cost-rollup-segment {seg.variant}"
+                        style="width: {seg.pct.toFixed(2)}%;"
+                        title="{seg.issueId} · {seg.title}: {formatTokens(seg.tokens)} tok · {formatCost(seg.cost)}"
+                      ></span>
+                    {/each}
+                  {:else if counts && counts.total > 0}
                     <span
-                      class="cost-rollup-segment {seg.variant}"
-                      style="width: {seg.pct.toFixed(2)}%;"
-                      title="{seg.issueId} · {seg.title}: {formatTokens(seg.tokens)} tok · {formatCost(seg.cost)}"
+                      class="cost-rollup-segment"
+                      style="width: {((counts.done / counts.total) * 100).toFixed(2)}%;"
                     ></span>
-                  {/each}
+                  {/if}
                 </div>
               </div>
             </div>
@@ -1823,96 +1847,33 @@
           </div>
 
           <div class="plan-subnav-actions">
-            <span class="pill {proj.approval_status}">
-              {approvalLabel(proj.approval_status)}
-            </span>
-            <span class="subnav-sep" aria-hidden="true"></span>
-            {#if proj.approval_status !== "approved"}
-              {#if projectTab !== "spec"}
-                <button
-                  type="button"
-                  class="primary small"
-                  onclick={() => openPlanSpec("read")}
-                >
-                  Review Spec
-                </button>
-                {#if specVer > 1 || loadedRevisionCount > 1}
-                  <button
-                    type="button"
-                    class="small"
-                    onclick={() => openPlanSpec("diff")}
-                  >
-                    View Diff
-                  </button>
-                {/if}
-              {:else}
-                <button
-                  type="button"
-                  class="small"
-                  onclick={() =>
-                    (specMode = specMode === "diff" ? "read" : "diff")}
-                >
-                  {specMode === "diff" ? "Read & Comment" : "View Diff"}
-                </button>
-              {/if}
-              <button
-                type="button"
-                class="ok small"
-                disabled={submittingApproval}
-                onclick={() => setProjectApproval(proj.id, "approved")}
-              >
-                Approve
-              </button>
-            {:else}
-              <button
-                type="button"
-                class="primary small"
-                disabled={startingBuild ||
-                  Boolean(activeBuildRun) ||
-                  !proj.repo?.trim() ||
-                  !builderInfo.isConfigured}
-                title={activeBuildRun
-                  ? `Build run ${activeBuildRun.id} is already ${activeBuildRun.status}`
-                  : !proj.repo?.trim()
-                    ? "Set a repository (+ Repo) on this plan before starting a build."
-                    : !builderInfo.isConfigured
-                      ? "Assign a builder profile on this plan or mark a default build profile in Settings."
-                      : builderInfo.label
-                        ? `Start build with ${builderInfo.label}`
-                        : "Start build"}
-                onclick={() => void startBuild(proj.id)}
-              >
-                {startingBuild
-                  ? "Starting…"
-                  : activeBuildRun
-                    ? activeBuildRun.status === "running"
-                      ? "Building…"
-                      : "Build queued"
-                    : "Start Build"}
-              </button>
-              {#if projectTab !== "spec"}
-                <button
-                  type="button"
-                  class="small"
-                  onclick={() =>
-                    openPlanSpec(
-                      specVer > 1 || loadedRevisionCount > 1 ? "diff" : "read",
-                    )}
-                >
-                  {specVer > 1 || loadedRevisionCount > 1
-                    ? "View Diff"
-                    : "View Spec"}
-                </button>
-              {:else}
-                <button
-                  type="button"
-                  class="small"
-                  onclick={() =>
-                    (specMode = specMode === "diff" ? "read" : "diff")}
-                >
-                  {specMode === "diff" ? "Read & Comment" : "View Diff"}
-                </button>
-              {/if}
+            <button
+              type="button"
+              class="ghost small"
+              aria-expanded={showEditBuilder}
+              onclick={() => openEditBuilder(proj.build_agent)}
+            >
+              {builderInfo.label ? `Builder: ${builderInfo.label}` : "+ Builder"}
+            </button>
+            <button
+              type="button"
+              class="ghost small"
+              aria-expanded={showEditRepo}
+              onclick={() => openEditRepo(proj.repo, proj.default_branch)}
+            >
+              {proj.repo ? "Repo" : "+ Repo"}
+            </button>
+            <button
+              type="button"
+              class={["auto-advance-toggle", "small", proj.auto_advance && "active"]}
+              aria-pressed={Boolean(proj.auto_advance)}
+              disabled={togglingAutoAdvance}
+              onclick={() => void toggleAutoAdvance(proj)}
+            >
+              <span class="auto-advance-dot" aria-hidden="true"></span>
+              <span>Auto-advance</span>
+            </button>
+            {#if proj.approval_status === "approved"}
               <button
                 type="button"
                 class="ghost small"
@@ -1922,6 +1883,13 @@
                 Request changes
               </button>
             {/if}
+            <button
+              type="button"
+              class="ghost small"
+              onclick={() => toggleProjectArchived(proj)}
+            >
+              {proj.archived_at ? "Unarchive" : "Archive"}
+            </button>
           </div>
         </div>
       </div>

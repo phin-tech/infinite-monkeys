@@ -1103,11 +1103,16 @@ button.plan-tab.active .tab-badge {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 6px 2px;
-  border-bottom: 1px solid var(--border);
-  margin-bottom: 9px;
+  padding: 4px 2px 7px;
+  margin-bottom: 0;
 }
-.milestone-head h3 { font-size: 13px; }
+.milestone-head h3 {
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+}
 details.fold > summary {
   cursor: pointer;
   font-size: 12px;
