@@ -24,7 +24,8 @@ const ISSUE_COLUMNS: &str = "id, title, body, project, milestone, parent, state,
     position, labels, verification, claimed_by, lease_until, created_at, updated_at, archived_at";
 
 const PROJECT_COLUMNS: &str = "id, name, summary, spec, status, approval_status, approved_by, \
-    approved_at, approval_note, created_by, created_at, updated_at, archived_at, repo, default_branch";
+    approved_at, approval_note, created_by, created_at, updated_at, archived_at, repo, default_branch, \
+    spec_version, review_agent";
 
 const MILESTONE_COLUMNS: &str =
     "id, project, name, description, position, target_date, created_at, updated_at";
@@ -82,7 +83,45 @@ const V2_TABLES: &str = "
         updated_at INTEGER NOT NULL,
         archived_at INTEGER,
         repo TEXT,
-        default_branch TEXT NOT NULL DEFAULT 'main'
+        default_branch TEXT NOT NULL DEFAULT 'main',
+        spec_version INTEGER NOT NULL DEFAULT 1,
+        review_agent TEXT
+    );
+    CREATE TABLE IF NOT EXISTS project_spec_revisions (
+        project_id TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        spec TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (project_id, version)
+    );
+    CREATE TABLE IF NOT EXISTS spec_comments (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        spec_version INTEGER NOT NULL,
+        heading TEXT,
+        quote TEXT,
+        line_start INTEGER,
+        body TEXT NOT NULL,
+        author TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'open',
+        resolution_note TEXT,
+        created_at INTEGER NOT NULL,
+        resolved_at INTEGER,
+        resolved_by TEXT
+    );
+    CREATE TABLE IF NOT EXISTS agent_profiles (
+        id TEXT PRIMARY KEY,
+        label TEXT NOT NULL,
+        plugin_id TEXT,
+        agent TEXT NOT NULL,
+        model TEXT,
+        permission_mode TEXT NOT NULL DEFAULT 'ask',
+        sandbox TEXT NOT NULL DEFAULT 'default',
+        effort TEXT,
+        is_default_review INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
     );
     CREATE TABLE IF NOT EXISTS milestones (
         id TEXT PRIMARY KEY,
@@ -315,6 +354,8 @@ pub struct Project {
     pub archived_at: Option<i64>,
     pub repo: Option<String>,
     pub default_branch: String,
+    pub spec_version: i64,
+    pub review_agent: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -327,6 +368,58 @@ pub struct ProjectPatch {
     pub repo: Option<String>,
     #[serde(default)]
     pub default_branch: Option<String>,
+    #[serde(default)]
+    pub base_spec_version: Option<i64>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub review_agent: Option<Option<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentProfile {
+    pub id: String,
+    pub label: String,
+    pub plugin_id: Option<String>,
+    pub agent: String,
+    pub model: Option<String>,
+    pub permission_mode: String,
+    pub sandbox: String,
+    pub effort: Option<String>,
+    pub is_default_review: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NewAgentProfile {
+    pub label: String,
+    #[serde(default)]
+    pub plugin_id: Option<String>,
+    pub agent: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub permission_mode: Option<String>,
+    #[serde(default)]
+    pub sandbox: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub is_default_review: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AgentProfilePatch {
+    pub label: Option<String>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub plugin_id: Option<Option<String>>,
+    pub agent: Option<String>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub model: Option<Option<String>>,
+    pub permission_mode: Option<String>,
+    pub sandbox: Option<String>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub effort: Option<Option<String>>,
+    pub is_default_review: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -485,6 +578,12 @@ impl Store {
         if version < 10 {
             migrate_v10(&mut connection)?;
         }
+        if version < 11 {
+            migrate_v11(&mut connection)?;
+        }
+        if version < 12 {
+            migrate_v12(&mut connection)?;
+        }
         Ok(Store {
             db: Db::Sqlite(connection),
         })
@@ -603,20 +702,28 @@ impl Store {
         let repo = normalize_repo(repo);
         let default_branch = normalize_default_branch(default_branch);
         let id = new_id("PRJ");
-        self.db.execute(
-            "INSERT INTO projects (id, name, summary, spec, created_by, created_at, updated_at, repo, default_branch)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8)",
-            &[
-                id.as_str().into(),
-                name.into(),
-                summary.into(),
-                spec.into(),
-                created_by.into(),
-                now.into(),
-                repo.as_deref().into(),
-                default_branch.as_str().into(),
-            ],
-        )?;
+        self.db.with_transaction(|db| {
+            db.execute(
+                "INSERT INTO projects (id, name, summary, spec, created_by, created_at, updated_at, repo, default_branch, spec_version)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, 1)",
+                &[
+                    id.as_str().into(),
+                    name.into(),
+                    summary.into(),
+                    spec.into(),
+                    created_by.into(),
+                    now.into(),
+                    repo.as_deref().into(),
+                    default_branch.as_str().into(),
+                ],
+            )?;
+            db.execute(
+                "INSERT INTO project_spec_revisions (project_id, version, spec, actor, created_at)
+                 VALUES (?1, 1, ?2, ?3, ?4)",
+                &[id.as_str().into(), spec.into(), created_by.into(), now.into()],
+            )?;
+            Ok::<(), WorkError>(())
+        })?;
         self.project(&id)
     }
 
@@ -677,43 +784,98 @@ impl Store {
         patch: &ProjectPatch,
         now: i64,
     ) -> Result<Project, WorkError> {
-        let current = self.project(id)?;
-        let name = patch.name.as_deref().unwrap_or(&current.name);
-        if name.trim().is_empty() {
-            return Err(WorkError::Invalid(
-                "project name must not be empty".to_string(),
-            ));
-        }
-        let summary = patch.summary.as_deref().unwrap_or(&current.summary);
-        let spec = patch.spec.as_deref().unwrap_or(&current.spec);
-        let status = patch.status.unwrap_or(current.status);
-        let repo = match patch.repo.as_deref() {
-            Some(raw) => normalize_repo(Some(raw)),
-            None => current.repo.clone(),
-        };
-        let default_branch = match patch.default_branch.as_deref() {
-            Some(raw) => normalize_default_branch(Some(raw)),
-            None => current.default_branch.clone(),
-        };
-
-        self.db.execute(
-            "UPDATE projects
-             SET name = ?2, summary = ?3, spec = ?4, status = ?5, repo = ?6, default_branch = ?7, updated_at = ?8
-             WHERE id = ?1",
-            &[
-                id.into(),
-                name.into(),
-                summary.into(),
-                spec.into(),
-                status.into(),
-                repo.as_deref().into(),
-                default_branch.as_str().into(),
-                now.into(),
-            ],
-        )?;
-        self.project(id)
+        self.update_project_by(id, patch, "system", now)
     }
 
+    pub fn update_project_by(
+        &self,
+        id: &str,
+        patch: &ProjectPatch,
+        actor: &str,
+        now: i64,
+    ) -> Result<Project, WorkError> {
+        self.db.with_transaction(|db| {
+            let sql = format!("SELECT {PROJECT_COLUMNS} FROM projects WHERE id = ?1");
+            let current = db
+                .query_opt(&sql, &[id.into()], project_from_row)?
+                .ok_or_else(|| WorkError::NotFound(id.to_string()))?;
+            let name = patch.name.as_deref().unwrap_or(&current.name);
+            if name.trim().is_empty() {
+                return Err(WorkError::Invalid(
+                    "project name must not be empty".to_string(),
+                ));
+            }
+            let summary = patch.summary.as_deref().unwrap_or(&current.summary);
+            let spec = patch.spec.as_deref().unwrap_or(&current.spec);
+            let spec_changed = patch.spec.as_deref().is_some_and(|s| s != current.spec);
+            let next_spec_version = if spec_changed {
+                if let Some(base) = patch.base_spec_version
+                    && base != current.spec_version
+                {
+                    return Err(WorkError::Conflict(format!(
+                        "spec version conflict for {id}: expected {base}, current is {}",
+                        current.spec_version
+                    )));
+                }
+                current.spec_version + 1
+            } else {
+                current.spec_version
+            };
+            let status = patch.status.unwrap_or(current.status);
+            let repo = match patch.repo.as_deref() {
+                Some(raw) => normalize_repo(Some(raw)),
+                None => current.repo.clone(),
+            };
+            let default_branch = match patch.default_branch.as_deref() {
+                Some(raw) => normalize_default_branch(Some(raw)),
+                None => current.default_branch.clone(),
+            };
+            let review_agent = match &patch.review_agent {
+                Some(opt) => opt
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                None => current.review_agent.clone(),
+            };
+
+            db.execute(
+                "UPDATE projects
+                 SET name = ?2, summary = ?3, spec = ?4, status = ?5, repo = ?6, default_branch = ?7,
+                     spec_version = ?8, review_agent = ?9, updated_at = ?10
+                 WHERE id = ?1",
+                &[
+                    id.into(),
+                    name.into(),
+                    summary.into(),
+                    spec.into(),
+                    status.into(),
+                    repo.as_deref().into(),
+                    default_branch.as_str().into(),
+                    next_spec_version.into(),
+                    review_agent.as_deref().into(),
+                    now.into(),
+                ],
+            )?;
+            if spec_changed {
+                db.execute(
+                    "INSERT INTO project_spec_revisions (project_id, version, spec, actor, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    &[
+                        id.into(),
+                        next_spec_version.into(),
+                        spec.into(),
+                        actor.into(),
+                        now.into(),
+                    ],
+                )?;
+            }
+            db.query_opt(&sql, &[id.into()], project_from_row)?
+                .ok_or_else(|| WorkError::NotFound(id.to_string()))
+        })
+    }
+
+    #[cfg(test)]
     pub fn set_project_approval(
         &self,
         id: &str,
@@ -1441,6 +1603,156 @@ impl Store {
         }
         Ok(())
     }
+
+    /// Lists all configured agent profiles in creation order.
+    pub fn list_agent_profiles(&self) -> Result<Vec<AgentProfile>, WorkError> {
+        let rows = self.db.query_all(
+            "SELECT id, label, plugin_id, agent, model, permission_mode, sandbox, effort, \
+                    is_default_review, created_at, updated_at \
+             FROM agent_profiles \
+             ORDER BY created_at ASC, id ASC",
+            &[],
+            agent_profile_from_row,
+        )?;
+        Ok(rows)
+    }
+
+    /// Returns a single agent profile by id.
+    pub fn agent_profile(&self, id: &str) -> Result<AgentProfile, WorkError> {
+        self.db
+            .query_opt(
+                "SELECT id, label, plugin_id, agent, model, permission_mode, sandbox, effort, \
+                        is_default_review, created_at, updated_at \
+                 FROM agent_profiles \
+                 WHERE id = ?1",
+                &[id.into()],
+                agent_profile_from_row,
+            )?
+            .ok_or_else(|| WorkError::NotFound(format!("agent profile {id}")))
+    }
+
+    /// Creates a new agent profile. When `is_default_review` is true, clears the flag on all other profiles atomically.
+    pub fn create_agent_profile(
+        &self,
+        input: &NewAgentProfile,
+        now: i64,
+    ) -> Result<AgentProfile, WorkError> {
+        let label = require_non_empty(&input.label, "label")?;
+        let agent = require_non_empty(&input.agent, "agent")?;
+        let plugin_id = normalize_opt_string(input.plugin_id.as_deref());
+        let model = normalize_opt_string(input.model.as_deref());
+        let permission_mode =
+            validate_permission_mode(input.permission_mode.as_deref().unwrap_or("ask"))?;
+        let sandbox = validate_sandbox(input.sandbox.as_deref().unwrap_or("default"))?;
+        let effort = validate_effort(input.effort.as_deref())?;
+        let id = new_id("PRF");
+        let is_default_review = i64::from(input.is_default_review);
+
+        self.db.with_transaction(|db| {
+            if input.is_default_review {
+                db.execute(
+                    "UPDATE agent_profiles SET is_default_review = 0 WHERE is_default_review = 1",
+                    &[],
+                )?;
+            }
+            db.execute(
+                "INSERT INTO agent_profiles (
+                    id, label, plugin_id, agent, model, permission_mode, sandbox, effort,
+                    is_default_review, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
+                &[
+                    id.as_str().into(),
+                    label.as_str().into(),
+                    plugin_id.as_deref().into(),
+                    agent.as_str().into(),
+                    model.as_deref().into(),
+                    permission_mode.as_str().into(),
+                    sandbox.as_str().into(),
+                    effort.as_deref().into(),
+                    is_default_review.into(),
+                    now.into(),
+                ],
+            )?;
+            Ok::<(), WorkError>(())
+        })?;
+        self.agent_profile(&id)
+    }
+
+    /// Updates an existing agent profile. When setting `is_default_review` to true, clears the flag on all other profiles atomically.
+    pub fn update_agent_profile(
+        &self,
+        id: &str,
+        patch: &AgentProfilePatch,
+        now: i64,
+    ) -> Result<AgentProfile, WorkError> {
+        let mut profile = self.agent_profile(id)?;
+        if let Some(raw) = &patch.label {
+            profile.label = require_non_empty(raw, "label")?;
+        }
+        if let Some(raw) = &patch.plugin_id {
+            profile.plugin_id = normalize_opt_string(raw.as_deref());
+        }
+        if let Some(raw) = &patch.agent {
+            profile.agent = require_non_empty(raw, "agent")?;
+        }
+        if let Some(raw) = &patch.model {
+            profile.model = normalize_opt_string(raw.as_deref());
+        }
+        if let Some(raw) = &patch.permission_mode {
+            profile.permission_mode = validate_permission_mode(raw)?;
+        }
+        if let Some(raw) = &patch.sandbox {
+            profile.sandbox = validate_sandbox(raw)?;
+        }
+        if let Some(raw) = &patch.effort {
+            profile.effort = validate_effort(raw.as_deref())?;
+        }
+        if let Some(flag) = patch.is_default_review {
+            profile.is_default_review = flag;
+        }
+        profile.updated_at = now;
+
+        self.db.with_transaction(|db| {
+            if profile.is_default_review {
+                db.execute(
+                    "UPDATE agent_profiles SET is_default_review = 0 WHERE is_default_review = 1 AND id != ?1",
+                    &[id.into()],
+                )?;
+            }
+            db.execute(
+                "UPDATE agent_profiles SET
+                    label = ?1, plugin_id = ?2, agent = ?3, model = ?4,
+                    permission_mode = ?5, sandbox = ?6, effort = ?7,
+                    is_default_review = ?8, updated_at = ?9
+                 WHERE id = ?10",
+                &[
+                    profile.label.as_str().into(),
+                    profile.plugin_id.as_deref().into(),
+                    profile.agent.as_str().into(),
+                    profile.model.as_deref().into(),
+                    profile.permission_mode.as_str().into(),
+                    profile.sandbox.as_str().into(),
+                    profile.effort.as_deref().into(),
+                    i64::from(profile.is_default_review).into(),
+                    now.into(),
+                    id.into(),
+                ],
+            )?;
+            Ok::<(), WorkError>(())
+        })?;
+        self.agent_profile(id)
+    }
+
+    /// Deletes an agent profile by id.
+    pub fn delete_agent_profile(&self, id: &str) -> Result<(), WorkError> {
+        let deleted = self
+            .db
+            .execute("DELETE FROM agent_profiles WHERE id = ?1", &[id.into()])?;
+        if deleted == 0 {
+            return Err(WorkError::NotFound(format!("agent profile {id}")));
+        }
+        Ok(())
+    }
 }
 
 fn migrate_v2(connection: &mut Connection) -> Result<(), WorkError> {
@@ -1647,6 +1959,133 @@ fn migrate_v10(connection: &mut Connection) -> Result<(), WorkError> {
     Ok(())
 }
 
+fn migrate_v11(connection: &mut Connection) -> Result<(), WorkError> {
+    let tx = connection.transaction()?;
+    let project_cols: HashSet<String> = {
+        let mut statement = tx.prepare("PRAGMA table_info(projects)")?;
+        let mapped = statement.query_map([], |row| row.get::<_, String>(1))?;
+        mapped.collect::<Result<HashSet<_>, _>>()?
+    };
+    if !project_cols.contains("spec_version") {
+        tx.execute_batch(
+            "ALTER TABLE projects ADD COLUMN spec_version INTEGER NOT NULL DEFAULT 1;",
+        )?;
+    }
+    if !project_cols.contains("review_agent") {
+        tx.execute_batch("ALTER TABLE projects ADD COLUMN review_agent TEXT;")?;
+    }
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS project_spec_revisions (
+            project_id TEXT NOT NULL,
+            version INTEGER NOT NULL,
+            spec TEXT NOT NULL,
+            actor TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (project_id, version)
+        );
+        CREATE TABLE IF NOT EXISTS spec_comments (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            spec_version INTEGER NOT NULL,
+            heading TEXT,
+            quote TEXT,
+            line_start INTEGER,
+            body TEXT NOT NULL,
+            author TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'open',
+            resolution_note TEXT,
+            created_at INTEGER NOT NULL,
+            resolved_at INTEGER,
+            resolved_by TEXT
+        );
+        INSERT OR IGNORE INTO project_spec_revisions (project_id, version, spec, actor, created_at)
+        SELECT id, 1, spec, created_by, created_at FROM projects;",
+    )?;
+    tx.pragma_update(None, "user_version", 11)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn migrate_v12(connection: &mut Connection) -> Result<(), WorkError> {
+    let tx = connection.transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS agent_profiles (
+            id TEXT PRIMARY KEY,
+            label TEXT NOT NULL,
+            plugin_id TEXT,
+            agent TEXT NOT NULL,
+            model TEXT,
+            permission_mode TEXT NOT NULL DEFAULT 'ask',
+            sandbox TEXT NOT NULL DEFAULT 'default',
+            effort TEXT,
+            is_default_review INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );",
+    )?;
+    tx.pragma_update(None, "user_version", 12)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn require_non_empty(raw: &str, field: &str) -> Result<String, WorkError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(WorkError::Invalid(format!("{field} must not be empty")));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn normalize_opt_string(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn validate_permission_mode(raw: &str) -> Result<String, WorkError> {
+    match raw.trim() {
+        "ask" | "auto_edit" | "yolo" => Ok(raw.trim().to_string()),
+        other => Err(WorkError::Invalid(format!(
+            "invalid permission_mode '{other}': expected ask, auto_edit, or yolo"
+        ))),
+    }
+}
+
+fn validate_sandbox(raw: &str) -> Result<String, WorkError> {
+    match raw.trim() {
+        "default" | "off" => Ok(raw.trim().to_string()),
+        other => Err(WorkError::Invalid(format!(
+            "invalid sandbox '{other}': expected default or off"
+        ))),
+    }
+}
+
+fn validate_effort(raw: Option<&str>) -> Result<Option<String>, WorkError> {
+    match normalize_opt_string(raw) {
+        None => Ok(None),
+        Some(value) if matches!(value.as_str(), "low" | "medium" | "high") => Ok(Some(value)),
+        Some(other) => Err(WorkError::Invalid(format!(
+            "invalid effort '{other}': expected low, medium, or high"
+        ))),
+    }
+}
+
+fn agent_profile_from_row(row: &DbRow) -> Result<AgentProfile, DbError> {
+    Ok(AgentProfile {
+        id: row.get_string(0)?,
+        label: row.get_string(1)?,
+        plugin_id: row.get_opt_string(2)?,
+        agent: row.get_string(3)?,
+        model: row.get_opt_string(4)?,
+        permission_mode: row.get_string(5)?,
+        sandbox: row.get_string(6)?,
+        effort: row.get_opt_string(7)?,
+        is_default_review: row.get_i64(8)? != 0,
+        created_at: row.get_i64(9)?,
+        updated_at: row.get_i64(10)?,
+    })
+}
+
 fn normalize_repo(raw: Option<&str>) -> Option<String> {
     raw.map(str::trim)
         .filter(|value| !value.is_empty())
@@ -1671,7 +2110,7 @@ pub(crate) fn parse_opt_col<T>(
     raw.map(|text| parse_col(parse(&text))).transpose()
 }
 
-fn new_id(prefix: &str) -> String {
+pub(crate) fn new_id(prefix: &str) -> String {
     let raw = uuid::Uuid::new_v4().simple().to_string();
     format!("{prefix}-{}", &raw[..8])
 }
@@ -1702,6 +2141,8 @@ fn project_from_row(row: &DbRow) -> Result<Project, DbError> {
         archived_at: row.get_opt_i64(12)?,
         repo: row.get_opt_string(13)?,
         default_branch: row.get_string(14)?,
+        spec_version: row.get_i64(15)?,
+        review_agent: row.get_opt_string(16)?,
     })
 }
 
@@ -1977,8 +2418,10 @@ mod tests {
         // v5 adds schedules.{workflow_id, event_kind, mention_filter} and webhooks,
         // v6 adds workflow_steps.step_kind, v7 adds archived_at to projects and issues,
         // v8 adds workflow_steps.check_kind, v9 adds repo and default_branch to projects,
-        // and v10 adds workflow_steps.sub_workflow_id and workflow_runs.parent_workflow_run_id.
-        assert_eq!(v, 10);
+        // and v10 adds workflow_steps.sub_workflow_id and workflow_runs.parent_workflow_run_id,
+        // and v11 adds projects.{spec_version, review_agent}, project_spec_revisions, and spec_comments,
+        // and v12 adds agent_profiles.
+        assert_eq!(v, 12);
         store.health_check().unwrap();
 
         let issue = store.issue("WORK-old1").unwrap();
@@ -2633,5 +3076,146 @@ mod tests {
             Some("https://github.com/phin-tech/corkboard")
         );
         assert_eq!(set_again.default_branch, "trunk");
+    }
+
+    #[test]
+    fn agent_profile_crud_validation_and_default_review_exclusivity() {
+        let store = Store::in_memory().unwrap();
+
+        let p1 = store
+            .create_agent_profile(
+                &NewAgentProfile {
+                    label: "Claude Reviewer".to_string(),
+                    plugin_id: Some("herdr".to_string()),
+                    agent: "claude".to_string(),
+                    model: Some("claude-sonnet-4".to_string()),
+                    permission_mode: None,
+                    sandbox: None,
+                    effort: Some("high".to_string()),
+                    is_default_review: true,
+                },
+                100,
+            )
+            .unwrap();
+        assert!(p1.id.starts_with("PRF-"));
+        assert_eq!(p1.permission_mode, "ask");
+        assert_eq!(p1.sandbox, "default");
+        assert_eq!(p1.effort.as_deref(), Some("high"));
+        assert!(p1.is_default_review);
+
+        // Creating a second default review profile clears the flag on the first.
+        let p2 = store
+            .create_agent_profile(
+                &NewAgentProfile {
+                    label: "Codex Fast".to_string(),
+                    plugin_id: None,
+                    agent: "codex".to_string(),
+                    model: None,
+                    permission_mode: Some("auto_edit".to_string()),
+                    sandbox: Some("off".to_string()),
+                    effort: Some("low".to_string()),
+                    is_default_review: true,
+                },
+                200,
+            )
+            .unwrap();
+        assert!(p2.is_default_review);
+        assert!(!store.agent_profile(&p1.id).unwrap().is_default_review);
+
+        let listed = store.list_agent_profiles().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, p1.id);
+        assert_eq!(listed[1].id, p2.id);
+
+        // Patching p1 back to default clears p2 and updates nullable fields via double_option.
+        let updated = store
+            .update_agent_profile(
+                &p1.id,
+                &AgentProfilePatch {
+                    model: Some(None),
+                    effort: Some(Some("medium".to_string())),
+                    permission_mode: Some("yolo".to_string()),
+                    is_default_review: Some(true),
+                    ..AgentProfilePatch::default()
+                },
+                300,
+            )
+            .unwrap();
+        assert_eq!(updated.model, None);
+        assert_eq!(updated.effort.as_deref(), Some("medium"));
+        assert_eq!(updated.permission_mode, "yolo");
+        assert!(updated.is_default_review);
+        assert!(!store.agent_profile(&p2.id).unwrap().is_default_review);
+
+        // Validation errors.
+        assert!(matches!(
+            store.create_agent_profile(
+                &NewAgentProfile {
+                    label: "   ".to_string(),
+                    agent: "claude".to_string(),
+                    ..NewAgentProfile::default()
+                },
+                400,
+            ),
+            Err(WorkError::Invalid(_))
+        ));
+        assert!(matches!(
+            store.create_agent_profile(
+                &NewAgentProfile {
+                    label: "Bad".to_string(),
+                    agent: "".to_string(),
+                    ..NewAgentProfile::default()
+                },
+                400,
+            ),
+            Err(WorkError::Invalid(_))
+        ));
+        assert!(matches!(
+            store.create_agent_profile(
+                &NewAgentProfile {
+                    label: "Bad Mode".to_string(),
+                    agent: "claude".to_string(),
+                    permission_mode: Some("bypass".to_string()),
+                    ..NewAgentProfile::default()
+                },
+                400,
+            ),
+            Err(WorkError::Invalid(_))
+        ));
+        assert!(matches!(
+            store.create_agent_profile(
+                &NewAgentProfile {
+                    label: "Bad Sandbox".to_string(),
+                    agent: "claude".to_string(),
+                    sandbox: Some("strict".to_string()),
+                    ..NewAgentProfile::default()
+                },
+                400,
+            ),
+            Err(WorkError::Invalid(_))
+        ));
+        assert!(matches!(
+            store.create_agent_profile(
+                &NewAgentProfile {
+                    label: "Bad Effort".to_string(),
+                    agent: "claude".to_string(),
+                    effort: Some("max".to_string()),
+                    ..NewAgentProfile::default()
+                },
+                400,
+            ),
+            Err(WorkError::Invalid(_))
+        ));
+
+        // Delete.
+        store.delete_agent_profile(&p2.id).unwrap();
+        assert!(matches!(
+            store.agent_profile(&p2.id),
+            Err(WorkError::NotFound(_))
+        ));
+        assert!(matches!(
+            store.delete_agent_profile(&p2.id),
+            Err(WorkError::NotFound(_))
+        ));
     }
 }

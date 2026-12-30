@@ -54,6 +54,15 @@ export function setToken(token: string): void {
   }
 }
 
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
 export async function api<T = unknown>(
   method: string,
   path: string,
@@ -83,7 +92,7 @@ export async function api<T = unknown>(
       data && typeof data === "object" && "error" in data && data.error
         ? String((data as { error: unknown }).error)
         : `${response.status} ${response.statusText}`;
-    throw new Error(message);
+    throw new ApiError(response.status, message);
   }
   return data as T;
 }

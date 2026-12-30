@@ -7,7 +7,10 @@ use serde_json::{Value, json};
 use crate::automation::{self, FinishRunInput, Run, ScheduleInput, SchedulePatch, WorkflowInput};
 use crate::plan::{self, AddStepsInput, CompleteStepInput, CreatePlanInput, PlanCounts};
 use crate::state::{ApprovalStatus, IssueState, LinkKind, RunOutcome, RunStatus};
-use crate::store::{IssueDraft, IssuePatch, Project, ProjectPatch, Store, WorkError};
+use crate::store::{
+    AgentProfilePatch, IssueDraft, IssuePatch, NewAgentProfile, Project, ProjectPatch, Store,
+    WorkError,
+};
 use crate::webhooks::{self, WebhookHeaders, WebhookInput, WebhookPatch};
 
 /// The Svelte 5 Control Room single-file build at `/`, embedded at compile time.
@@ -35,6 +38,7 @@ pub struct Reply {
 pub struct HttpOutcome {
     pub reply: Reply,
     pub webhooks: Vec<(String, Value)>,
+    pub mutated: bool,
 }
 
 #[derive(Serialize)]
@@ -89,6 +93,13 @@ struct ApprovalRequest {
     status: ApprovalStatus,
     #[serde(default)]
     note: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct UpdateSpecCommentRequest {
+    status: String,
+    #[serde(default)]
+    resolution_note: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -152,7 +163,9 @@ pub fn handle(
     handle_with_query(store, method, path, "", authorization, cookie, body, now).reply
 }
 
-/// Answers one request. `path` is the URL's path and `query` is the portion after `?` (without the leading `?`).
+/// Answers one request without allowing anonymous access. `path` is the URL's path and `query` is the portion after `?`
+/// (without the leading `?`).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn handle_with_query(
     store: &Store,
@@ -163,6 +176,33 @@ pub fn handle_with_query(
     cookie: Option<&str>,
     body: &str,
     now: i64,
+) -> HttpOutcome {
+    handle_with_query_with_auth(
+        store,
+        method,
+        path,
+        query,
+        authorization,
+        cookie,
+        body,
+        now,
+        false,
+    )
+}
+
+/// Answers one request. When `no_auth` is `true`, unauthenticated requests (and expired session cookies) proceed as
+/// the synthetic `local` agent; explicit bearer tokens are still validated.
+#[allow(clippy::too_many_arguments)]
+pub fn handle_with_query_with_auth(
+    store: &Store,
+    method: &str,
+    path: &str,
+    query: &str,
+    authorization: Option<&str>,
+    cookie: Option<&str>,
+    body: &str,
+    now: i64,
+    no_auth: bool,
 ) -> HttpOutcome {
     let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
 
@@ -180,27 +220,31 @@ pub fn handle_with_query(
         return HttpOutcome {
             reply,
             webhooks: Vec::new(),
+            mutated: false,
         };
     }
 
-    let (agent, via) = match identify(store, authorization, cookie, now) {
+    let (agent, via) = match identify_with_mode(store, authorization, cookie, now, no_auth) {
         Ok(who) => who,
         Err(reply) => {
             return HttpOutcome {
                 reply,
                 webhooks: Vec::new(),
+                mutated: false,
             };
         }
     };
 
     if method == "POST" && segments.as_slice() == ["mcp"] {
-        let (status, response_body) = crate::mcp::handle(store, &agent, body, now);
+        let (status, response_body, webhooks, mutated) =
+            crate::mcp::handle_with_webhooks(store, &agent, body, now);
         return HttpOutcome {
             reply: Reply {
                 status,
                 body: response_body,
             },
-            webhooks: Vec::new(),
+            webhooks,
+            mutated,
         };
     }
 
@@ -258,7 +302,7 @@ pub fn handle_with_query(
             .map_err(Failure::Work),
         ("PATCH", ["projects", id]) => parse::<ProjectPatch>(body).and_then(|patch| {
             store
-                .update_project(id, &patch, now)
+                .update_project_by(id, &patch, &agent, now)
                 .map(|project| (200, json!(project)))
                 .map_err(Failure::Work)
         }),
@@ -274,16 +318,44 @@ pub fn handle_with_query(
             .map(|markdown| (200, json!({ "markdown": markdown })))
             .map_err(Failure::Work),
         ("POST", ["projects", id, "approve"]) => parse::<ApprovalRequest>(body).and_then(|req| {
-            let project = store
-                .set_project_approval(id, req.status, &agent, req.note.as_deref(), now)
-                .map_err(Failure::Work)?;
-            if req.status == ApprovalStatus::Approved {
-                let triggered =
-                    automation::on_plan_approved(store, id, &agent, now).map_err(Failure::Work)?;
-                collect_webhooks(&mut webhooks, triggered);
-            }
-            Ok((200, json!(project)))
+            let review_req = plan::ReviewRequest {
+                status: Some(req.status),
+                note: req.note,
+                ..plan::ReviewRequest::default()
+            };
+            let (result, triggered) =
+                plan::submit_review(store, id, &review_req, &agent, now).map_err(Failure::Work)?;
+            collect_webhooks(&mut webhooks, triggered);
+            Ok((200, json!(result.project)))
         }),
+        ("POST", ["projects", id, "reviews"]) => {
+            parse::<plan::ReviewRequest>(body).and_then(|req| {
+                let (result, triggered) =
+                    plan::submit_review(store, id, &req, &agent, now).map_err(Failure::Work)?;
+                collect_webhooks(&mut webhooks, triggered);
+                Ok((200, json!(result)))
+            })
+        }
+        ("GET", ["projects", id, "reviews"]) => {
+            let after_version = query_param(query, "after_version").and_then(|v| v.parse().ok());
+            plan::get_plan_review(store, id, after_version)
+                .map(|review| (200, json!(review)))
+                .map_err(Failure::Work)
+        }
+        ("PATCH", ["projects", id, "comments", cid]) => parse::<UpdateSpecCommentRequest>(body)
+            .and_then(|req| {
+                plan::update_spec_comment(
+                    store,
+                    id,
+                    cid,
+                    &req.status,
+                    req.resolution_note.as_deref(),
+                    &agent,
+                    now,
+                )
+                .map(|comment| (200, json!(comment)))
+                .map_err(Failure::Work)
+            }),
         ("POST", ["projects", id, "next"]) => {
             let req = if body.trim().is_empty() {
                 Ok(NextStepRequest::default())
@@ -700,6 +772,34 @@ pub fn handle_with_query(
             .map(|()| (200, json!({ "deleted": true })))
             .map_err(Failure::Work),
 
+        // ---------------------------------------------------------------------
+        // Agent Profiles
+        // ---------------------------------------------------------------------
+        ("GET", ["agent-profiles"]) => store
+            .list_agent_profiles()
+            .map(|profiles| (200, json!(profiles)))
+            .map_err(Failure::Work),
+        ("POST", ["agent-profiles"]) => parse::<NewAgentProfile>(body).and_then(|input| {
+            store
+                .create_agent_profile(&input, now)
+                .map(|profile| (201, json!(profile)))
+                .map_err(Failure::Work)
+        }),
+        ("GET", ["agent-profiles", id]) => store
+            .agent_profile(id)
+            .map(|profile| (200, json!(profile)))
+            .map_err(Failure::Work),
+        ("PATCH", ["agent-profiles", id]) => parse::<AgentProfilePatch>(body).and_then(|patch| {
+            store
+                .update_agent_profile(id, &patch, now)
+                .map(|profile| (200, json!(profile)))
+                .map_err(Failure::Work)
+        }),
+        ("DELETE", ["agent-profiles", id]) => store
+            .delete_agent_profile(id)
+            .map(|()| (204, json!(null)))
+            .map_err(Failure::Work),
+
         _ => Err(Failure::Route),
     };
 
@@ -707,7 +807,14 @@ pub fn handle_with_query(
         Ok((status, body)) => Reply { status, body },
         Err(failure) => failure.reply(),
     };
-    HttpOutcome { reply, webhooks }
+    let mutated = !matches!(method, "GET" | "HEAD" | "OPTIONS")
+        && reply.status < 400
+        && !is_claim_route(method, path);
+    HttpOutcome {
+        reply,
+        webhooks,
+        mutated,
+    }
 }
 
 /// Handles an unauthenticated inbound webhook delivery (`POST /webhooks/:id/receive`).
@@ -730,6 +837,7 @@ pub fn handle_webhook_receive(
         Err(error) => Failure::Work(error).reply(),
     };
     HttpOutcome {
+        mutated: reply.status < 400,
         reply,
         webhooks: Vec::new(),
     }
@@ -758,12 +866,15 @@ fn collect_webhooks(webhooks: &mut Vec<(String, Value)>, triggered: Vec<(Run, Op
 /// The cookie that holds a person's session after they sign in.
 pub const SESSION_COOKIE: &str = "imk_session";
 
-/// Who is asking, and how: an agent's token (`Authorization: Bearer`), or a person's session cookie.
-pub fn identify(
+/// Who is asking, and how: an agent's token (`Authorization: Bearer`), or a person's session cookie. When `no_auth`
+/// is `true`, missing credentials or expired session cookies fall back to `("local", "local")`. Explicit invalid
+/// bearer tokens are still rejected.
+pub fn identify_with_mode(
     store: &Store,
     authorization: Option<&str>,
     cookie: Option<&str>,
     now: i64,
+    no_auth: bool,
 ) -> Result<(String, &'static str), Reply> {
     let store_failed = || failure(500, "The store could not check who is asking.");
     if let Some(token) = authorization.and_then(|value| value.strip_prefix("Bearer ")) {
@@ -783,9 +894,13 @@ pub fn identify(
     if let Some(id) = session {
         return match store.session_user(&id, now) {
             Ok(Some(user)) => Ok((user, "session")),
+            Ok(None) if no_auth => Ok(("local".to_string(), "local")),
             Ok(None) => Err(failure(401, "Sign in again: the session has run out.")),
             Err(_) => Err(store_failed()),
         };
+    }
+    if no_auth {
+        return Ok(("local".to_string(), "local"));
     }
     Err(failure(
         401,
@@ -1797,5 +1912,216 @@ mod tests {
         );
         assert_eq!(unarch_proj.status, 200);
         assert!(unarch_proj.body["archived_at"].is_null());
+    }
+
+    #[test]
+    fn no_auth_mode_falls_back_to_local_while_honoring_explicit_tokens() {
+        let store = Store::in_memory().unwrap();
+        let token = store.add_agent("builder").unwrap();
+        let auth = format!("Bearer {token}");
+
+        // Without no_auth, missing credentials are rejected.
+        let denied =
+            handle_with_query_with_auth(&store, "GET", "/me", "", None, None, "", NOW, false).reply;
+        assert_eq!(denied.status, 401);
+
+        // With no_auth, missing credentials become ("local", "local").
+        let anon =
+            handle_with_query_with_auth(&store, "GET", "/me", "", None, None, "", NOW, true).reply;
+        assert_eq!(anon.status, 200);
+        assert_eq!(anon.body, json!({ "agent": "local", "via": "local" }));
+
+        // With no_auth, expired session cookies also fall back to local.
+        let stale_cookie = format!("{SESSION_COOKIE}=expired");
+        let stale = handle_with_query_with_auth(
+            &store,
+            "GET",
+            "/me",
+            "",
+            None,
+            Some(&stale_cookie),
+            "",
+            NOW,
+            true,
+        )
+        .reply;
+        assert_eq!(stale.status, 200);
+        assert_eq!(stale.body, json!({ "agent": "local", "via": "local" }));
+
+        // Valid bearer token still identifies the agent.
+        let named =
+            handle_with_query_with_auth(&store, "GET", "/me", "", Some(&auth), None, "", NOW, true)
+                .reply;
+        assert_eq!(named.status, 200);
+        assert_eq!(named.body, json!({ "agent": "builder", "via": "token" }));
+
+        // Invalid explicit bearer token is still rejected.
+        let bogus = handle_with_query_with_auth(
+            &store,
+            "GET",
+            "/me",
+            "",
+            Some("Bearer imk_wrong"),
+            None,
+            "",
+            NOW,
+            true,
+        )
+        .reply;
+        assert_eq!(bogus.status, 401);
+    }
+
+    #[test]
+    fn review_routes_and_mcp_mutated_flag_behave_properly() {
+        let store = Store::in_memory().unwrap();
+        let token = store.add_agent("reviewer").unwrap();
+        let auth = format!("Bearer {token}");
+        let created = handle_with_query(
+            &store,
+            "POST",
+            "/projects",
+            "",
+            Some(&auth),
+            None,
+            r#"{"name":"Review Plan","spec":"Initial spec"}"#,
+            NOW,
+        );
+        assert_eq!(created.reply.status, 201);
+        assert!(created.mutated);
+        let project_id = created.reply.body["project"]["id"].as_str().unwrap();
+
+        // Read-only POST /mcp does not set mutated = true.
+        let mcp_read = handle_with_query(
+            &store,
+            "POST",
+            "/mcp",
+            "",
+            Some(&auth),
+            None,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_plan_review",
+                    "arguments": { "project": project_id }
+                }
+            })
+            .to_string(),
+            NOW + 1,
+        );
+        assert_eq!(mcp_read.reply.status, 200);
+        assert!(!mcp_read.mutated);
+
+        // POST /projects/:id/reviews updates spec, adds comment, returns 200 and mutated = true.
+        let reviewed = handle_with_query(
+            &store,
+            "POST",
+            &format!("/projects/{project_id}/reviews"),
+            "",
+            Some(&auth),
+            None,
+            r#"{"status":"changes_requested","spec":"Updated spec","base_spec_version":1,"comments":[{"body":"Tighten scope"}]}"#,
+            NOW + 2,
+        );
+        assert_eq!(reviewed.reply.status, 200);
+        assert!(reviewed.mutated);
+        let cid = reviewed.reply.body["comments_added"][0]["id"]
+            .as_str()
+            .unwrap();
+
+        // GET /projects/:id/reviews?after_version=1 computes diff.
+        let fetched = handle_with_query(
+            &store,
+            "GET",
+            &format!("/projects/{project_id}/reviews"),
+            "after_version=1",
+            Some(&auth),
+            None,
+            "",
+            NOW + 3,
+        );
+        assert_eq!(fetched.reply.status, 200);
+        assert!(!fetched.mutated);
+        assert_eq!(fetched.reply.body["spec_version"], 2);
+        assert!(
+            fetched.reply.body["spec_diff"]
+                .as_str()
+                .unwrap()
+                .contains("+Updated spec")
+        );
+
+        // PATCH /projects/:id/comments/:cid resolves comment.
+        let patched = handle_with_query(
+            &store,
+            "PATCH",
+            &format!("/projects/{project_id}/comments/{cid}"),
+            "",
+            Some(&auth),
+            None,
+            r#"{"status":"resolved","resolution_note":"Fixed"}"#,
+            NOW + 4,
+        );
+        assert_eq!(patched.reply.status, 200);
+        assert!(patched.mutated);
+        assert_eq!(patched.reply.body["status"], "resolved");
+    }
+
+    #[test]
+    fn agent_profiles_http_crud_and_validation() {
+        let (store, token, _) = setup();
+
+        let created = call(
+            &store,
+            "POST",
+            "/agent-profiles",
+            &token,
+            r#"{"label":"Claude Review","plugin_id":"herdr","agent":"claude","model":"sonnet","effort":"high","is_default_review":true}"#,
+        );
+        assert_eq!(created.status, 201);
+        let id = created.body["id"].as_str().unwrap().to_string();
+        assert_eq!(created.body["permission_mode"], "ask");
+        assert_eq!(created.body["sandbox"], "default");
+        assert_eq!(created.body["is_default_review"], true);
+
+        let listed = call(&store, "GET", "/agent-profiles", &token, "");
+        assert_eq!(listed.status, 200);
+        assert_eq!(listed.body.as_array().unwrap().len(), 1);
+
+        let fetched = call(&store, "GET", &format!("/agent-profiles/{id}"), &token, "");
+        assert_eq!(fetched.status, 200);
+        assert_eq!(fetched.body["label"], "Claude Review");
+
+        let patched = call(
+            &store,
+            "PATCH",
+            &format!("/agent-profiles/{id}"),
+            &token,
+            r#"{"permission_mode":"auto_edit","model":null}"#,
+        );
+        assert_eq!(patched.status, 200);
+        assert_eq!(patched.body["permission_mode"], "auto_edit");
+        assert!(patched.body["model"].is_null());
+
+        let invalid = call(
+            &store,
+            "POST",
+            "/agent-profiles",
+            &token,
+            r#"{"label":"Bad","agent":"claude","permission_mode":"invalid_mode"}"#,
+        );
+        assert_eq!(invalid.status, 400);
+
+        let deleted = call(
+            &store,
+            "DELETE",
+            &format!("/agent-profiles/{id}"),
+            &token,
+            "",
+        );
+        assert_eq!(deleted.status, 204);
+
+        let missing = call(&store, "GET", &format!("/agent-profiles/{id}"), &token, "");
+        assert_eq!(missing.status, 404);
     }
 }

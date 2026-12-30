@@ -50,7 +50,45 @@ const POSTGRES_V2_SCHEMA: &str = "
         updated_at BIGINT NOT NULL,
         archived_at BIGINT,
         repo TEXT,
-        default_branch TEXT NOT NULL DEFAULT 'main'
+        default_branch TEXT NOT NULL DEFAULT 'main',
+        spec_version BIGINT NOT NULL DEFAULT 1,
+        review_agent TEXT
+    );
+    CREATE TABLE IF NOT EXISTS project_spec_revisions (
+        project_id TEXT NOT NULL,
+        version BIGINT NOT NULL,
+        spec TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        created_at BIGINT NOT NULL,
+        PRIMARY KEY (project_id, version)
+    );
+    CREATE TABLE IF NOT EXISTS spec_comments (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        spec_version BIGINT NOT NULL,
+        heading TEXT,
+        quote TEXT,
+        line_start BIGINT,
+        body TEXT NOT NULL,
+        author TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'open',
+        resolution_note TEXT,
+        created_at BIGINT NOT NULL,
+        resolved_at BIGINT,
+        resolved_by TEXT
+    );
+    CREATE TABLE IF NOT EXISTS agent_profiles (
+        id TEXT PRIMARY KEY,
+        label TEXT NOT NULL,
+        plugin_id TEXT,
+        agent TEXT NOT NULL,
+        model TEXT,
+        permission_mode TEXT NOT NULL DEFAULT 'ask',
+        sandbox TEXT NOT NULL DEFAULT 'default',
+        effort TEXT,
+        is_default_review BIGINT NOT NULL DEFAULT 0,
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL
     );
     CREATE TABLE IF NOT EXISTS milestones (
         id TEXT PRIMARY KEY,
@@ -822,7 +860,7 @@ impl Db {
         }
     }
 
-    /// Creates all v2 tables and indexes in Postgres if version 2 has not yet been applied, then applies v4 through v10 migrations.
+    /// Creates all v2 tables and indexes in Postgres if version 2 has not yet been applied, then applies v4 through v12 migrations.
     pub fn migrate_postgres(&self) -> Result<(), DbError> {
         self.execute_batch(POSTGRES_SCHEMA_MIGRATIONS)?;
         self.with_transaction(|tx| {
@@ -955,6 +993,73 @@ impl Db {
                 tx.execute(
                     "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
                     &[DbVal::Int(10)],
+                )?;
+            }
+            let v11_applied = tx.query_opt(
+                "SELECT version FROM schema_migrations WHERE version = ?1",
+                &[DbVal::Int(11)],
+                |row| row.get_i64(0),
+            )?;
+            if v11_applied.is_none() {
+                tx.execute_batch(
+                    "ALTER TABLE projects ADD COLUMN IF NOT EXISTS spec_version BIGINT NOT NULL DEFAULT 1;
+                     ALTER TABLE projects ADD COLUMN IF NOT EXISTS review_agent TEXT;
+                     CREATE TABLE IF NOT EXISTS project_spec_revisions (
+                         project_id TEXT NOT NULL,
+                         version BIGINT NOT NULL,
+                         spec TEXT NOT NULL,
+                         actor TEXT NOT NULL,
+                         created_at BIGINT NOT NULL,
+                         PRIMARY KEY (project_id, version)
+                     );
+                     CREATE TABLE IF NOT EXISTS spec_comments (
+                         id TEXT PRIMARY KEY,
+                         project_id TEXT NOT NULL,
+                         spec_version BIGINT NOT NULL,
+                         heading TEXT,
+                         quote TEXT,
+                         line_start BIGINT,
+                         body TEXT NOT NULL,
+                         author TEXT NOT NULL,
+                         status TEXT NOT NULL DEFAULT 'open',
+                         resolution_note TEXT,
+                         created_at BIGINT NOT NULL,
+                         resolved_at BIGINT,
+                         resolved_by TEXT
+                     );
+                     INSERT INTO project_spec_revisions (project_id, version, spec, actor, created_at)
+                     SELECT id, 1, spec, created_by, created_at FROM projects
+                     ON CONFLICT (project_id, version) DO NOTHING;",
+                )?;
+                tx.execute(
+                    "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
+                    &[DbVal::Int(11)],
+                )?;
+            }
+            let v12_applied = tx.query_opt(
+                "SELECT version FROM schema_migrations WHERE version = ?1",
+                &[DbVal::Int(12)],
+                |row| row.get_i64(0),
+            )?;
+            if v12_applied.is_none() {
+                tx.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS agent_profiles (
+                         id TEXT PRIMARY KEY,
+                         label TEXT NOT NULL,
+                         plugin_id TEXT,
+                         agent TEXT NOT NULL,
+                         model TEXT,
+                         permission_mode TEXT NOT NULL DEFAULT 'ask',
+                         sandbox TEXT NOT NULL DEFAULT 'default',
+                         effort TEXT,
+                         is_default_review BIGINT NOT NULL DEFAULT 0,
+                         created_at BIGINT NOT NULL,
+                         updated_at BIGINT NOT NULL
+                     );",
+                )?;
+                tx.execute(
+                    "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
+                    &[DbVal::Int(12)],
                 )?;
             }
             Ok::<(), DbError>(())

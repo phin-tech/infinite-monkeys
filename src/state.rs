@@ -136,6 +136,7 @@ string_enum! {
     /// Lifecycle event kind for an event-triggered Schedule.
     pub enum TriggerEventKind, label = "trigger event kind" {
         PlanApproved => "plan_approved",
+        PlanChangesRequested => "plan_changes_requested",
         IssueCreated => "issue_created",
         CommentCreated => "comment_created",
     }

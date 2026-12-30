@@ -10,7 +10,9 @@ use serde_json::{Map, Value, json};
 
 use crate::automation::{self, FinishRunInput, ScheduleInput};
 use crate::checklist;
-use crate::plan::{self, AddStepsInput, CompleteStepInput, CreatePlanInput};
+use crate::plan::{
+    self, AddStepsInput, CompleteStepInput, CreatePlanInput, ResolveSpecCommentInput, ReviewRequest,
+};
 use crate::state::{ApprovalStatus, IssueState, LinkKind, RunOutcome, RunStatus};
 use crate::store::{Issue, IssueDraft, IssuePatch, Store, WorkError};
 use crate::webhooks::{self, WebhookInput};
@@ -28,15 +30,32 @@ Infinite Monkeys coordinates multi-agent software plans, Issues, leases, Schedul
 - Schedules & Workflows: Create cron or state-transition triggers with `create_schedule` and trigger manually with `trigger_schedule`. `update_issue` automatically fires matching state-transition schedules and workflows. Start workflows explicitly with `start_workflow`.\n\
 - Runs & Usage: Pull queued automation work with `next_run` and complete it with `finish_run`. Always include `usage` (`model`, `input_tokens`, `output_tokens`, `cache_read_tokens`, optional `cost_usd`) in `finish_run` so workflow cost rollups and budget guards stay accurate.";
 
+/// Maximum long-poll wait seconds for `wait_for_plan_review`.
+pub(crate) const MAX_PLAN_WAIT_SECONDS: u64 = 20;
+
 /// Handles one JSON-RPC 2.0 MCP request over HTTP (`POST /mcp`).
 /// Returns `(http_status, json_body)`. Notifications (no `id`) return `(202, serde_json::json!({}))`.
+#[cfg(test)]
 pub fn handle(store: &Store, agent: &str, body: &str, now: i64) -> (u16, Value) {
+    let (status, value, _webhooks, _mutated) = handle_with_webhooks(store, agent, body, now);
+    (status, value)
+}
+
+/// Handles one JSON-RPC 2.0 MCP request over HTTP (`POST /mcp`), returning `(http_status, json_body, webhooks, mutated)`.
+pub fn handle_with_webhooks(
+    store: &Store,
+    agent: &str,
+    body: &str,
+    now: i64,
+) -> (u16, Value, Vec<(String, Value)>, bool) {
     let request: Value = match serde_json::from_str(body) {
         Ok(value) => value,
         Err(error) => {
             return (
                 400,
                 jsonrpc_error(Value::Null, -32700, format!("parse error: {error}")),
+                Vec::new(),
+                false,
             );
         }
     };
@@ -45,6 +64,8 @@ pub fn handle(store: &Store, agent: &str, body: &str, now: i64) -> (u16, Value) 
         return (
             400,
             jsonrpc_error(Value::Null, -32600, "invalid request: expected JSON object"),
+            Vec::new(),
+            false,
         );
     };
 
@@ -55,22 +76,26 @@ pub fn handle(store: &Store, agent: &str, body: &str, now: i64) -> (u16, Value) 
             return (
                 400,
                 jsonrpc_error(id, -32600, "invalid request: missing string 'method'"),
+                Vec::new(),
+                false,
             );
         }
     };
 
     // Notifications carry no `id` (and `notifications/initialized` is always a notification).
     let Some(id) = object.get("id").cloned() else {
-        return (202, json!({}));
+        return (202, json!({}), Vec::new(), false);
     };
     if method == "notifications/initialized" {
-        return (202, json!({}));
+        return (202, json!({}), Vec::new(), false);
     }
 
     if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return (
             400,
             jsonrpc_error(id, -32600, "invalid request: jsonrpc must be \"2.0\""),
+            Vec::new(),
+            false,
         );
     }
 
@@ -79,11 +104,13 @@ pub fn handle(store: &Store, agent: &str, body: &str, now: i64) -> (u16, Value) 
         .cloned()
         .unwrap_or_else(|| Value::Object(Map::new()));
 
+    let mut webhooks = Vec::new();
+    let mut mutated = false;
     let outcome = match method {
         "initialize" => Ok(handle_initialize()),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(handle_tools_list()),
-        "tools/call" => handle_tools_call(store, agent, &params, now),
+        "tools/call" => handle_tools_call(store, agent, &params, now, &mut webhooks, &mut mutated),
         "resources/list" => Ok(handle_resources_list()),
         "resources/templates/list" => Ok(handle_resource_templates_list()),
         "resources/read" => handle_resources_read(store, &params, now),
@@ -93,9 +120,37 @@ pub fn handle(store: &Store, agent: &str, body: &str, now: i64) -> (u16, Value) 
     };
 
     match outcome {
-        Ok(result) => (200, jsonrpc_ok(id, result)),
-        Err((code, message)) => (200, jsonrpc_error(id, code, message)),
+        Ok(result) => (200, jsonrpc_ok(id, result), webhooks, mutated),
+        Err((code, message)) => (200, jsonrpc_error(id, code, message), webhooks, false),
     }
+}
+
+/// Parses a `tools/call` request for `wait_for_plan_review` so `src/lib.rs` can wait outside the global `Store` lock.
+pub(crate) fn parse_wait_for_plan_review(body: &str) -> Option<(Value, String, Option<i64>, u64)> {
+    let request: Value = serde_json::from_str(body).ok()?;
+    let method = request.get("method").and_then(Value::as_str)?;
+    if method != "tools/call" {
+        return None;
+    }
+    let id = request.get("id")?.clone();
+    let params = request.get("params")?;
+    if params.get("name").and_then(Value::as_str)? != "wait_for_plan_review" {
+        return None;
+    }
+    let args = params.get("arguments")?;
+    let project = args.get("project").and_then(Value::as_str)?.to_string();
+    let after_version = args.get("after_version").and_then(Value::as_i64);
+    let wait_seconds = args
+        .get("wait_seconds")
+        .and_then(Value::as_u64)
+        .unwrap_or(MAX_PLAN_WAIT_SECONDS)
+        .min(MAX_PLAN_WAIT_SECONDS);
+    Some((id, project, after_version, wait_seconds))
+}
+
+/// Builds a JSON-RPC 2.0 `tools/call` response for `wait_for_plan_review`.
+pub(crate) fn format_wait_for_plan_review_reply(id: Value, value: &Value) -> Value {
+    jsonrpc_ok(id, tool_ok(value))
 }
 
 fn jsonrpc_ok(id: Value, result: Value) -> Value {
@@ -403,6 +458,83 @@ fn handle_tools_list() -> Value {
                         "description": "Approval decision (default 'approved').",
                     },
                     "note": { "type": "string", "description": "Optional review note." },
+                },
+                "required": ["project"],
+            }),
+        ),
+        tool_def(
+            "get_plan_review",
+            "Read a project's spec review state, revision history, inline comments, and optional unified diff from after_version.",
+            true,
+            json!({
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "Project id." },
+                    "after_version": { "type": "integer", "description": "Compute unified diff against this spec version." },
+                },
+                "required": ["project"],
+            }),
+        ),
+        tool_def(
+            "submit_plan_spec",
+            "Update a project's spec (with optional optimistic concurrency check) and optionally resolve inline spec comments.",
+            false,
+            json!({
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "Project id." },
+                    "spec": { "type": "string", "description": "New Markdown spec content." },
+                    "base_spec_version": { "type": "integer", "description": "Expected current spec_version for conflict detection." },
+                    "note": { "type": "string", "description": "Optional review note." },
+                    "resolve_comments": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "resolution_note": { "type": "string" },
+                            },
+                            "required": ["id"],
+                        },
+                    },
+                },
+                "required": ["project", "spec"],
+            }),
+        ),
+        tool_def(
+            "resolve_spec_comment",
+            "Resolve or reopen an inline spec comment on a project.",
+            false,
+            json!({
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "Project id." },
+                    "comment_id": { "type": "string", "description": "Spec comment id (SCM-...)." },
+                    "status": {
+                        "type": "string",
+                        "enum": ["open", "resolved"],
+                        "description": "Target comment status (default 'resolved').",
+                    },
+                    "resolution_note": { "type": "string", "description": "Optional resolution note." },
+                },
+                "required": ["project", "comment_id"],
+            }),
+        ),
+        tool_def(
+            "wait_for_plan_review",
+            "Long-poll for a plan spec update or review change (wait_seconds capped at 20).",
+            true,
+            json!({
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "Project id." },
+                    "after_version": { "type": "integer", "description": "Return immediately when spec_version > after_version." },
+                    "wait_seconds": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 20,
+                        "description": "Maximum seconds to wait (default and cap: 20).",
+                    },
                 },
                 "required": ["project"],
             }),
@@ -793,11 +925,32 @@ fn handle_tools_list() -> Value {
     json!({ "tools": tools })
 }
 
+fn is_read_only_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "list_projects"
+            | "show_project"
+            | "list_issues"
+            | "show_issue"
+            | "plan_status"
+            | "export_plan"
+            | "list_schedules"
+            | "list_runs"
+            | "list_workflows"
+            | "list_workflow_runs"
+            | "list_webhooks"
+            | "get_plan_review"
+            | "wait_for_plan_review"
+    )
+}
+
 fn handle_tools_call(
     store: &Store,
     agent: &str,
     params: &Value,
     now: i64,
+    webhooks: &mut Vec<(String, Value)>,
+    mutated: &mut bool,
 ) -> Result<Value, (i64, String)> {
     let name = params
         .get("name")
@@ -811,8 +964,11 @@ fn handle_tools_call(
         return Ok(tool_error("tool arguments must be a JSON object"));
     }
 
-    match dispatch_tool(store, agent, name, &args, now) {
-        Ok(value) => Ok(tool_ok(&value)),
+    match dispatch_tool(store, agent, name, &args, now, webhooks) {
+        Ok(value) => {
+            *mutated = !is_read_only_tool(name);
+            Ok(tool_ok(&value))
+        }
         Err(message) => Ok(tool_error(message)),
     }
 }
@@ -839,6 +995,7 @@ fn dispatch_tool(
     name: &str,
     args: &Value,
     now: i64,
+    webhooks: &mut Vec<(String, Value)>,
 ) -> Result<Value, String> {
     match name {
         // Read-only tools
@@ -985,30 +1142,96 @@ fn dispatch_tool(
                 .transpose()
                 .map_err(err_text)?
                 .unwrap_or(ApprovalStatus::Approved);
-            let note = opt_str(args, "note")?;
-            let project = store
-                .set_project_approval(project_id, approval_status, agent, note, now)
-                .map_err(err_text)?;
-            store
-                .record_event(
-                    Some(&project.id),
-                    None,
-                    agent,
-                    "approval_changed",
-                    &json!({
-                        "approval_status": project.approval_status,
-                        "note": note,
-                    }),
-                    now,
-                )
-                .map_err(err_text)?;
-            let mut value = serde_json::to_value(project).map_err(err_text)?;
-            if approval_status == ApprovalStatus::Approved {
-                let triggered = automation::on_plan_approved(store, project_id, agent, now)
-                    .map_err(err_text)?;
-                attach_triggered_runs(&mut value, triggered)?;
+            let note = opt_str(args, "note")?.map(str::to_string);
+            let req = ReviewRequest {
+                status: Some(approval_status),
+                note,
+                ..ReviewRequest::default()
+            };
+            let (result, triggered) =
+                plan::submit_review(store, project_id, &req, agent, now).map_err(err_text)?;
+            for (run, url) in &triggered {
+                if let Some(url) = url.as_deref().filter(|u| !u.trim().is_empty()) {
+                    webhooks.push((url.to_string(), crate::http::run_webhook_payload(run)));
+                }
             }
+            let mut value = serde_json::to_value(result.project).map_err(err_text)?;
+            attach_triggered_runs(&mut value, triggered)?;
             Ok(value)
+        }
+        "get_plan_review" => {
+            let project_id = req_str(args, "project")?;
+            let after_version = args.get("after_version").and_then(Value::as_i64);
+            let review =
+                plan::get_plan_review(store, project_id, after_version).map_err(err_text)?;
+            serde_json::to_value(review).map_err(err_text)
+        }
+        "submit_plan_spec" => {
+            let project_id = req_str(args, "project")?;
+            let spec = req_str(args, "spec")?.to_string();
+            let base_spec_version = args.get("base_spec_version").and_then(Value::as_i64);
+            let note = opt_str(args, "note")?.map(str::to_string);
+            let resolve_comments: Vec<ResolveSpecCommentInput> = match args.get("resolve_comments")
+            {
+                Some(v) => serde_json::from_value(v.clone())
+                    .map_err(|e| format!("bad resolve_comments: {e}"))?,
+                None => Vec::new(),
+            };
+            let req = ReviewRequest {
+                spec: Some(spec),
+                base_spec_version,
+                note,
+                resolve_comments,
+                ..ReviewRequest::default()
+            };
+            let (result, triggered) =
+                plan::submit_review(store, project_id, &req, agent, now).map_err(err_text)?;
+            for (run, url) in &triggered {
+                if let Some(url) = url.as_deref().filter(|u| !u.trim().is_empty()) {
+                    webhooks.push((url.to_string(), crate::http::run_webhook_payload(run)));
+                }
+            }
+            let mut value = serde_json::to_value(result).map_err(err_text)?;
+            attach_triggered_runs(&mut value, triggered)?;
+            Ok(value)
+        }
+        "resolve_spec_comment" => {
+            let project_id = req_str(args, "project")?;
+            let comment_id = req_str(args, "comment_id")?;
+            let status = opt_str(args, "status")?.unwrap_or("resolved");
+            let resolution_note = opt_str(args, "resolution_note")?;
+            let comment = plan::update_spec_comment(
+                store,
+                project_id,
+                comment_id,
+                status,
+                resolution_note,
+                agent,
+                now,
+            )
+            .map_err(err_text)?;
+            serde_json::to_value(comment).map_err(err_text)
+        }
+        "wait_for_plan_review" => {
+            let project_id = req_str(args, "project")?;
+            let after_version = args.get("after_version").and_then(Value::as_i64);
+            let review =
+                plan::get_plan_review(store, project_id, after_version).map_err(err_text)?;
+            let changed = after_version.is_none_or(|v| review.spec_version > v);
+            if changed {
+                let mut value = serde_json::to_value(review).map_err(err_text)?;
+                if let Some(map) = value.as_object_mut() {
+                    map.insert("timed_out".to_string(), json!(false));
+                }
+                Ok(value)
+            } else {
+                Ok(json!({
+                    "timed_out": true,
+                    "project_id": review.project_id,
+                    "spec_version": review.spec_version,
+                    "approval_status": review.approval_status,
+                }))
+            }
         }
         "next_step" => {
             let project_id = req_str(args, "project")?;
@@ -2066,10 +2289,14 @@ mod tests {
             "archive_project",
             "archive_issue",
             "archive_done",
+            "get_plan_review",
+            "submit_plan_spec",
+            "resolve_spec_comment",
+            "wait_for_plan_review",
         ] {
             assert!(names.contains(expected), "missing tool {expected}");
         }
-        assert_eq!(tools.len(), 35);
+        assert_eq!(tools.len(), 39);
 
         // create_plan
         let (is_err, created) = call_tool(

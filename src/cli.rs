@@ -20,11 +20,13 @@ pub(crate) const USAGE: &str = "\
 usage: monkeys <command> [options]
 
 server commands:
-  serve (--db <file> | --database-url <url>) [--listen <addr>]
+  serve [--db <file> | --database-url <url>] [--listen <addr>] [--no-auth]
+        [--plugins-dir <dir>]
         [--public-url <url> --oidc-issuer <url> --oidc-client-id <id>
          --oidc-client-secret-file <file>]
-  agent add <name> (--db <file> | --database-url <url>)
-  agent revoke <name> (--db <file> | --database-url <url>)
+  agent add <name> [--db <file> | --database-url <url>]
+  agent revoke <name> [--db <file> | --database-url <url>]
+  plugin-worker [--plugins-dir <dir>] [--wait <secs>] [--once]
 
 global client options (accepted anywhere; env fallbacks in parentheses):
   --url <url>      Server base URL (MONKEYS_URL, default http://127.0.0.1:8088)
@@ -119,6 +121,16 @@ enum Command {
     PlanArchive {
         id: String,
         archived: bool,
+    },
+    PlanWait {
+        id: String,
+        after_version: Option<i64>,
+        timeout_secs: u64,
+    },
+    PluginWorker {
+        plugins_dir: String,
+        wait_seconds: u64,
+        once: bool,
     },
     IssueList,
     IssueShow {
@@ -535,6 +547,7 @@ fn parse_invocation(
             Command::Health
         }
         "plan" => parse_plan(&rest[1..])?,
+        "plugin-worker" => parse_plugin_worker(&rest[1..])?,
         "issue" => parse_issue(&rest[1..])?,
         "run" => parse_run(&rest[1..])?,
         "schedule" => parse_schedule(&rest[1..])?,
@@ -710,8 +723,39 @@ fn parse_plan(args: &[String]) -> anyhow::Result<Command> {
                 archived,
             })
         }
+        "wait" => {
+            let Some(id) = tail.first() else {
+                bail!(
+                    "usage: monkeys plan wait <project> [--after-version <n>] [--timeout <secs>]"
+                );
+            };
+            let mut after_version = None;
+            let mut timeout_secs: u64 = 120;
+            let mut i = 1;
+            while i < tail.len() {
+                let arg = tail[i].as_str();
+                if arg == "--after-version" || arg.starts_with("--after-version=") {
+                    let raw = take_value(tail, &mut i, "--after-version")?;
+                    after_version = Some(parse_i64_value(&raw, "--after-version")?);
+                } else if arg == "--timeout" || arg.starts_with("--timeout=") {
+                    let raw = take_value(tail, &mut i, "--timeout")?;
+                    let parsed = parse_i64_value(&raw, "--timeout")?;
+                    if parsed < 0 {
+                        bail!("--timeout must be non-negative, got {parsed}");
+                    }
+                    timeout_secs = parsed as u64;
+                } else {
+                    bail!("unknown option '{arg}' for `plan wait`");
+                }
+            }
+            Ok(Command::PlanWait {
+                id: id.clone(),
+                after_version,
+                timeout_secs,
+            })
+        }
         _ => bail!(
-            "unknown `plan` subcommand '{sub}'; expected list, show, status, create, approve, next, export, or archive"
+            "unknown `plan` subcommand '{sub}'; expected list, show, status, create, approve, next, export, archive, or wait"
         ),
     }
 }
@@ -1388,6 +1432,52 @@ fn execute(client: &Client, command: &Command) -> anyhow::Result<Value> {
             let action = if *archived { "archive" } else { "unarchive" };
             client.post(&format!("/projects/{}/{action}", encode_segment(id)), None)
         }
+        Command::PluginWorker {
+            plugins_dir,
+            wait_seconds,
+            once,
+        } => execute_plugin_worker(client, plugins_dir, *wait_seconds, *once),
+        Command::PlanWait {
+            id,
+            after_version,
+            timeout_secs,
+        } => {
+            let path = match after_version {
+                Some(v) => format!("/projects/{}/reviews?after_version={v}", encode_segment(id)),
+                None => format!("/projects/{}/reviews", encode_segment(id)),
+            };
+            let deadline = std::time::Instant::now() + Duration::from_secs(*timeout_secs);
+            let mut initial_status: Option<String> = None;
+            loop {
+                let mut value = client.get(&path, true)?;
+                let current_version = value
+                    .get("spec_version")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let current_status = value
+                    .get("approval_status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let baseline_status = initial_status.get_or_insert_with(|| current_status.clone());
+                let changed = after_version.is_some_and(|v| current_version > v)
+                    || current_status != *baseline_status;
+                if changed {
+                    if let Some(map) = value.as_object_mut() {
+                        map.insert("timed_out".to_string(), json!(false));
+                    }
+                    break Ok(value);
+                }
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    if let Some(map) = value.as_object_mut() {
+                        map.insert("timed_out".to_string(), json!(true));
+                    }
+                    break Ok(value);
+                }
+                std::thread::sleep(remaining.min(Duration::from_secs(2)));
+            }
+        }
         Command::IssueList => client.get("/issues", true),
         Command::IssueShow { id } => client.get(&format!("/issues/{}", encode_segment(id)), true),
         Command::IssueCreate {
@@ -1889,6 +1979,33 @@ fn format_human(command: &Command, value: &Value) -> String {
             let label = if *archived { "archived" } else { "unarchived" };
             format!("{}: {label}\n", s(value, "id"))
         }
+        Command::PluginWorker { .. } => {
+            let processed = value.get("processed").and_then(Value::as_u64).unwrap_or(0);
+            format!("plugin-worker exited after processing {processed} run(s)\n")
+        }
+        Command::PlanWait { .. } => {
+            let timed_out = value
+                .get("timed_out")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let version = value
+                .get("spec_version")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            if timed_out {
+                format!(
+                    "{}: timed out at spec v{version} ({})\n",
+                    s(value, "project_id"),
+                    s(value, "approval_status"),
+                )
+            } else {
+                format!(
+                    "{}: spec v{version} ({})\n",
+                    s(value, "project_id"),
+                    s(value, "approval_status"),
+                )
+            }
+        }
         Command::IssueList => {
             let Some(items) = value.as_array() else {
                 return format!("{value}\n");
@@ -2233,6 +2350,243 @@ fn s<'a>(value: &'a Value, key: &str) -> &'a str {
 
 fn n(value: &Value, key: &str) -> i64 {
     value.get(key).and_then(Value::as_i64).unwrap_or(0)
+}
+
+fn parse_plugin_worker(args: &[String]) -> anyhow::Result<Command> {
+    let mut plugins_dir = std::env::var("MONKEYS_PLUGINS_DIR")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let mut wait_seconds: u64 = 20;
+    let mut once = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--plugins-dir" => {
+                let value = args
+                    .get(i + 1)
+                    .context("--plugins-dir requires a value")?
+                    .to_string();
+                plugins_dir = Some(value);
+                i += 2;
+            }
+            "--wait" => {
+                let raw = args.get(i + 1).context("--wait requires a value")?;
+                wait_seconds = raw
+                    .parse::<u64>()
+                    .with_context(|| format!("invalid --wait value: {raw}"))?;
+                i += 2;
+            }
+            "--once" => {
+                once = true;
+                i += 1;
+            }
+            _ => {
+                if let Some(value) = arg.strip_prefix("--plugins-dir=") {
+                    plugins_dir = Some(value.to_string());
+                    i += 1;
+                } else if let Some(value) = arg.strip_prefix("--wait=") {
+                    wait_seconds = value
+                        .parse::<u64>()
+                        .with_context(|| format!("invalid --wait value: {value}"))?;
+                    i += 1;
+                } else {
+                    bail!("unexpected plugin-worker option: {arg}");
+                }
+            }
+        }
+    }
+    let plugins_dir = plugins_dir
+        .filter(|v| !v.trim().is_empty())
+        .context("plugin-worker requires --plugins-dir or MONKEYS_PLUGINS_DIR")?;
+    Ok(Command::PluginWorker {
+        plugins_dir,
+        wait_seconds: wait_seconds.min(30),
+        once,
+    })
+}
+
+fn execute_plugin_worker(
+    client: &Client,
+    plugins_dir: &str,
+    wait_seconds: u64,
+    once: bool,
+) -> anyhow::Result<Value> {
+    let loaded = crate::plugins::discover_plugins(std::path::Path::new(plugins_dir))
+        .with_context(|| format!("could not load plugins from {plugins_dir}"))?;
+    if loaded.is_empty() {
+        bail!("no plugins found in {plugins_dir}");
+    }
+    eprintln!(
+        "plugin-worker loaded {} plugin(s) from {plugins_dir}",
+        loaded.len()
+    );
+
+    let mut processed: u64 = 0;
+    loop {
+        let profiles = client
+            .get("/agent-profiles", true)
+            .ok()
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default();
+
+        let timeout = Duration::from_secs(
+            wait_seconds
+                .saturating_add(WAIT_TIMEOUT_BUFFER_SECS)
+                .max(DEFAULT_TIMEOUT_SECS),
+        );
+        let run_resp = client.post_with_timeout(
+            "/runs/next",
+            Some(json!({ "wait_seconds": if once { 0 } else { wait_seconds } })),
+            timeout,
+        )?;
+        let run = run_resp.get("run").unwrap_or(&run_resp);
+        let Some(run_id) = run.get("id").and_then(Value::as_str) else {
+            if once {
+                break;
+            }
+            continue;
+        };
+
+        let agent_name = run
+            .get("agent_name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let project_id = run.get("project_id").and_then(Value::as_str);
+
+        let matched_profile = profiles.iter().find(|p| {
+            p.get("id").and_then(Value::as_str) == Some(agent_name)
+                || (p.get("plugin_id").and_then(Value::as_str) == Some(agent_name)
+                    && p.get("is_default_review")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false))
+        });
+        let target_plugin_id = matched_profile
+            .and_then(|p| p.get("plugin_id").and_then(Value::as_str))
+            .unwrap_or(agent_name);
+
+        let Some(plugin) = loaded.iter().find(|p| p.manifest.id == target_plugin_id) else {
+            let _ = client.post(
+                &format!("/runs/{}/finish", encode_segment(run_id)),
+                Some(json!({
+                    "outcome": "failed",
+                    "error": format!("no loaded plugin matches '{target_plugin_id}'"),
+                })),
+            );
+            if once {
+                break;
+            }
+            continue;
+        };
+
+        let review = project_id.and_then(|pid| {
+            client
+                .get(&format!("/projects/{}/reviews", encode_segment(pid)), true)
+                .ok()
+        });
+        let base_spec_version = review
+            .as_ref()
+            .and_then(|r| r.get("spec_version").and_then(Value::as_i64));
+
+        let mut payload = match &review {
+            Some(rev) => json!({
+                "run_id": run_id,
+                "project_id": rev.get("project_id"),
+                "spec_version": rev.get("spec_version"),
+                "approval_status": rev.get("approval_status"),
+                "summary_note": rev.get("approval_note"),
+                "spec": rev.get("spec"),
+                "spec_diff": rev.get("spec_diff"),
+                "comments": rev.get("comments"),
+                "prompt": run.get("prompt"),
+            }),
+            None => json!({
+                "run_id": run_id,
+                "project_id": project_id,
+                "prompt": run.get("prompt"),
+            }),
+        };
+        if let (Some(map), Some(prof)) = (payload.as_object_mut(), matched_profile) {
+            map.insert(
+                "profile".to_string(),
+                json!({
+                    "id": prof.get("id"),
+                    "label": prof.get("label"),
+                    "agent": prof.get("agent"),
+                    "model": prof.get("model"),
+                    "permission_mode": prof.get("permission_mode"),
+                    "sandbox": prof.get("sandbox"),
+                    "effort": prof.get("effort"),
+                }),
+            );
+        }
+
+        let mut context_env: Vec<(&str, &str)> = vec![("MONKEYS_RUN_ID", run_id)];
+        if let Some(pid) = project_id {
+            context_env.push(("MONKEYS_PROJECT_ID", pid));
+        }
+
+        let finish_body = match crate::plugins::invoke_plugin(
+            plugin,
+            "plan_review",
+            &payload,
+            &context_env,
+        ) {
+            Ok(outcome) => {
+                let has_updates = outcome.result.updated_spec.is_some()
+                    || outcome
+                        .result
+                        .resolved_comments
+                        .as_ref()
+                        .is_some_and(|c| !c.is_empty());
+                if outcome.result.status == crate::plugins::PluginResultStatus::Done
+                    && has_updates
+                    && let Some(pid) = project_id
+                {
+                    let review_req = json!({
+                        "status": "draft",
+                        "note": outcome.result.note,
+                        "spec": outcome.result.updated_spec,
+                        "base_spec_version": base_spec_version,
+                        "resolve_comments": outcome.result.resolved_comments.unwrap_or_default(),
+                    });
+                    match client.post(
+                        &format!("/projects/{}/reviews", encode_segment(pid)),
+                        Some(review_req),
+                    ) {
+                        Ok(_) => json!({
+                            "outcome": "done",
+                            "comment": outcome.result.note,
+                        }),
+                        Err(err) => json!({
+                            "outcome": "failed",
+                            "error": format!("failed to apply plugin result: {err}"),
+                        }),
+                    }
+                } else {
+                    json!({
+                        "outcome": "done",
+                        "comment": outcome.result.note,
+                    })
+                }
+            }
+            Err(err) => json!({
+                "outcome": "failed",
+                "error": err.to_string(),
+            }),
+        };
+
+        let _ = client.post(
+            &format!("/runs/{}/finish", encode_segment(run_id)),
+            Some(finish_body),
+        );
+        processed += 1;
+        if once {
+            break;
+        }
+    }
+
+    Ok(json!({ "processed": processed }))
 }
 
 #[cfg(test)]
@@ -2725,6 +3079,59 @@ mod tests {
             done_proj.command,
             Command::IssueArchiveDone {
                 project: Some("PRJ-9".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn plan_wait_parses_options() {
+        let parsed = parse_invocation(
+            &args(&[
+                "plan",
+                "wait",
+                "PRJ-1",
+                "--after-version",
+                "2",
+                "--timeout",
+                "30",
+            ]),
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            parsed.command,
+            Command::PlanWait {
+                id: "PRJ-1".to_string(),
+                after_version: Some(2),
+                timeout_secs: 30,
+            }
+        );
+    }
+
+    #[test]
+    fn plugin_worker_parses_options() {
+        let parsed = parse_invocation(
+            &args(&[
+                "plugin-worker",
+                "--plugins-dir",
+                "./plugins",
+                "--wait",
+                "15",
+                "--once",
+            ]),
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            parsed.command,
+            Command::PluginWorker {
+                plugins_dir: "./plugins".to_string(),
+                wait_seconds: 15,
+                once: true,
             }
         );
     }

@@ -1259,6 +1259,101 @@ pub fn on_plan_approved(
     Ok(enqueued)
 }
 
+/// Evaluates enabled `event` Schedules for `plan_changes_requested`, starting Workflows on ready Issues or enqueuing a project-level Run.
+pub fn on_plan_changes_requested(
+    store: &Store,
+    project_id: &str,
+    actor: &str,
+    now: i64,
+) -> Result<Vec<(Run, Option<String>)>, WorkError> {
+    let sql = format!(
+        "SELECT {SCHEDULE_COLUMNS} FROM schedules
+         WHERE enabled = 1 AND kind = 'event' AND event_kind = 'plan_changes_requested'
+         ORDER BY created_at ASC, id ASC"
+    );
+    let schedules = store.db().query_all(&sql, &[], schedule_from_row)?;
+    let mut enqueued = Vec::new();
+
+    for schedule in schedules {
+        if !matches_project(&schedule, Some(project_id)) {
+            continue;
+        }
+        if let Some(wf_id) = schedule
+            .workflow_id
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
+            let status = crate::plan::plan_status(store, project_id, now)?;
+            let mut started_any = false;
+            for issue in &status.ready {
+                if has_active_workflow_run(store, wf_id, &issue.id)? {
+                    continue;
+                }
+                let (wf_run, run) = start_workflow(store, wf_id, &issue.id, actor, now)?;
+                store.record_event(
+                    Some(project_id),
+                    Some(&issue.id),
+                    actor,
+                    "schedule_triggered",
+                    &serde_json::json!({
+                        "schedule_id": schedule.id,
+                        "workflow_id": wf_id,
+                        "workflow_run_id": wf_run.id,
+                        "run_id": run.id,
+                        "trigger": "event",
+                        "event_kind": TriggerEventKind::PlanChangesRequested,
+                    }),
+                    now,
+                )?;
+                enqueued.push((run, schedule.webhook_url.clone()));
+                started_any = true;
+            }
+            if started_any {
+                store.db().execute(
+                    "UPDATE schedules SET last_run_at = ?2, updated_at = ?2 WHERE id = ?1",
+                    &[schedule.id.as_str().into(), now.into()],
+                )?;
+            }
+            continue;
+        }
+        if schedule.agent_name.trim().is_empty() {
+            continue;
+        }
+        let run = enqueue_run(
+            store,
+            &EnqueueRun {
+                trigger_kind: "event",
+                trigger_id: Some(&schedule.id),
+                project_id: Some(project_id),
+                agent_name: &schedule.agent_name,
+                prompt: &schedule.prompt_template,
+                ..EnqueueRun::default()
+            },
+            now,
+        )?;
+        store.db().execute(
+            "UPDATE schedules SET last_run_at = ?2, updated_at = ?2 WHERE id = ?1",
+            &[schedule.id.as_str().into(), now.into()],
+        )?;
+        store.record_event(
+            Some(project_id),
+            None,
+            actor,
+            "schedule_triggered",
+            &serde_json::json!({
+                "schedule_id": schedule.id,
+                "run_id": run.id,
+                "trigger": "event",
+                "event_kind": TriggerEventKind::PlanChangesRequested,
+            }),
+            now,
+        )?;
+        enqueued.push((run, schedule.webhook_url));
+    }
+
+    Ok(enqueued)
+}
+
 /// Evaluates enabled `event` Schedules for `comment_created`, guarding against self-loops and matching `mention_filter`.
 pub fn on_comment_created(
     store: &Store,

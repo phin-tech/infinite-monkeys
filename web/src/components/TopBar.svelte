@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { Identity } from "../lib/types";
+  import type { TabId } from "../lib/router";
   import {
     getServerUrl,
     getToken,
@@ -8,7 +9,6 @@
     setToken,
   } from "../lib/api";
 
-  type TabId = "plans" | "schedules" | "workflows";
   type Theme = "light" | "dark";
 
   let {
@@ -150,6 +150,15 @@
       onclick={() => onTab("workflows")}
     >
       Workflows
+    </button>
+    <button
+      type="button"
+      class="tab"
+      class:active={activeTab === "settings"}
+      aria-current={activeTab === "settings" ? "page" : undefined}
+      onclick={() => onTab("settings")}
+    >
+      Settings
     </button>
   </nav>
 

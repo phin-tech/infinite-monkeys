@@ -9,12 +9,13 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::automation::{self, EnqueueRun, Run};
 use crate::checklist::{self, Checkbox};
-use crate::db::Db;
+use crate::db::{Db, DbRow};
 use crate::state::{ApprovalStatus, IssueState, LinkKind, ProjectStatus};
 use crate::store::{
     Attachment, Comment, Issue, IssueDraft, IssuePatch, Link, Milestone, Project, ProjectPatch,
-    Store, WorkError, parse_col,
+    Store, WorkError, new_id, parse_col,
 };
 
 // -----------------------------------------------------------------------------
@@ -1405,6 +1406,535 @@ fn tally_rollup(
 }
 
 // -----------------------------------------------------------------------------
+// Spec review rounds, revisions, and inline comments
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SpecRevision {
+    pub project_id: String,
+    pub version: i64,
+    pub spec: String,
+    pub actor: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SpecComment {
+    pub id: String,
+    pub project_id: String,
+    pub spec_version: i64,
+    pub heading: Option<String>,
+    pub quote: Option<String>,
+    pub line_start: Option<i64>,
+    pub body: String,
+    pub author: String,
+    pub status: String,
+    pub resolution_note: Option<String>,
+    pub created_at: i64,
+    pub resolved_at: Option<i64>,
+    pub resolved_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NewSpecComment {
+    #[serde(default)]
+    pub heading: Option<String>,
+    #[serde(default)]
+    pub quote: Option<String>,
+    #[serde(default)]
+    pub line_start: Option<i64>,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ResolveSpecCommentInput {
+    pub id: String,
+    #[serde(default)]
+    pub resolution_note: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ReviewRequest {
+    #[serde(default)]
+    pub status: Option<ApprovalStatus>,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub spec: Option<String>,
+    #[serde(default)]
+    pub base_spec_version: Option<i64>,
+    #[serde(default)]
+    pub comments: Vec<NewSpecComment>,
+    #[serde(default)]
+    pub resolve_comments: Vec<ResolveSpecCommentInput>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ReviewResult {
+    pub project: Project,
+    pub comments_added: Vec<SpecComment>,
+    pub comments_resolved: Vec<SpecComment>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PlanReviewView {
+    pub project_id: String,
+    pub spec_version: i64,
+    pub approval_status: ApprovalStatus,
+    pub approval_note: Option<String>,
+    pub spec: String,
+    pub after_version: Option<i64>,
+    pub spec_diff: Option<String>,
+    pub revisions: Vec<SpecRevision>,
+    pub comments: Vec<SpecComment>,
+}
+
+fn spec_revision_from_row(row: &DbRow) -> Result<SpecRevision, crate::db::DbError> {
+    Ok(SpecRevision {
+        project_id: row.get_string(0)?,
+        version: row.get_i64(1)?,
+        spec: row.get_string(2)?,
+        actor: row.get_string(3)?,
+        created_at: row.get_i64(4)?,
+    })
+}
+
+fn spec_comment_from_row(row: &DbRow) -> Result<SpecComment, crate::db::DbError> {
+    Ok(SpecComment {
+        id: row.get_string(0)?,
+        project_id: row.get_string(1)?,
+        spec_version: row.get_i64(2)?,
+        heading: row.get_opt_string(3)?,
+        quote: row.get_opt_string(4)?,
+        line_start: row.get_opt_i64(5)?,
+        body: row.get_string(6)?,
+        author: row.get_string(7)?,
+        status: row.get_string(8)?,
+        resolution_note: row.get_opt_string(9)?,
+        created_at: row.get_i64(10)?,
+        resolved_at: row.get_opt_i64(11)?,
+        resolved_by: row.get_opt_string(12)?,
+    })
+}
+
+/// Computes a lightweight unified line diff between `old` and `new` in safe Rust.
+/// Returns an empty string when the two texts are identical.
+pub fn compute_line_diff(old: &str, new: &str) -> String {
+    if old == new {
+        return String::new();
+    }
+    let a: Vec<&str> = old.lines().collect();
+    let b: Vec<&str> = new.lines().collect();
+    let (n, m) = (a.len(), b.len());
+    let mut ops: Vec<(char, usize, usize)> = Vec::new();
+    if n.saturating_mul(m) > 250_000 {
+        for i in 0..n {
+            ops.push(('-', i, 0));
+        }
+        for j in 0..m {
+            ops.push(('+', n, j));
+        }
+    } else {
+        let cols = m + 1;
+        let mut dp = vec![0u32; (n + 1) * cols];
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                dp[i * cols + j] = if a[i] == b[j] {
+                    dp[(i + 1) * cols + j + 1] + 1
+                } else {
+                    dp[(i + 1) * cols + j].max(dp[i * cols + j + 1])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < n && j < m {
+            if a[i] == b[j] {
+                ops.push((' ', i, j));
+                i += 1;
+                j += 1;
+            } else if dp[(i + 1) * cols + j] >= dp[i * cols + j + 1] {
+                ops.push(('-', i, j));
+                i += 1;
+            } else {
+                ops.push(('+', i, j));
+                j += 1;
+            }
+        }
+        while i < n {
+            ops.push(('-', i, j));
+            i += 1;
+        }
+        while j < m {
+            ops.push(('+', i, j));
+            j += 1;
+        }
+    }
+
+    let mut out = String::from("--- a/spec\n+++ b/spec\n");
+    let ctx = 3usize;
+    let mut idx = 0;
+    while idx < ops.len() {
+        if ops[idx].0 == ' ' {
+            idx += 1;
+            continue;
+        }
+        let start = idx.saturating_sub(ctx);
+        let mut end = idx;
+        while end < ops.len() {
+            if ops[end].0 != ' ' {
+                end += 1;
+                continue;
+            }
+            let next_change = ops[end..].iter().position(|op| op.0 != ' ');
+            match next_change {
+                Some(gap) if gap <= ctx * 2 => end += gap + 1,
+                _ => break,
+            }
+        }
+        let end = (end + ctx).min(ops.len());
+        let a_start = ops[start].1 + 1;
+        let b_start = ops[start].2 + 1;
+        let a_count = ops[start..end].iter().filter(|op| op.0 != '+').count();
+        let b_count = ops[start..end].iter().filter(|op| op.0 != '-').count();
+        let _ = writeln!(out, "@@ -{a_start},{a_count} +{b_start},{b_count} @@");
+        for &(tag, ai, bi) in &ops[start..end] {
+            let line = if tag == '+' { b[bi] } else { a[ai] };
+            let _ = writeln!(out, "{tag}{line}");
+        }
+        idx = end;
+    }
+    out
+}
+
+/// Atomically applies a spec review round: optional spec edit (with optimistic concurrency check), new inline
+/// comments anchored to the post-edit `spec_version`, comment resolutions, approval status update, event record,
+type TriggeredRuns = Vec<(Run, Option<String>)>;
+
+/// lifecycle triggers, and optional `review_agent` run enqueue on `changes_requested`.
+pub fn submit_review(
+    store: &Store,
+    project_id: &str,
+    req: &ReviewRequest,
+    actor: &str,
+    now: i64,
+) -> Result<(ReviewResult, TriggeredRuns), WorkError> {
+    let (project, comments_added, comments_resolved, spec_changed) =
+        store.db().with_transaction(|db| {
+            let current = store.project(project_id)?;
+            let spec_changed = req.spec.as_deref().is_some_and(|s| s != current.spec);
+            let next_version = if spec_changed {
+                if let Some(base) = req.base_spec_version
+                    && base != current.spec_version
+                {
+                    return Err(WorkError::Conflict(format!(
+                        "spec version conflict for {project_id}: expected {base}, current is {}",
+                        current.spec_version
+                    )));
+                }
+                let next_v = current.spec_version + 1;
+                let new_spec = req.spec.as_deref().unwrap_or(&current.spec);
+                db.execute(
+                    "UPDATE projects SET spec = ?2, spec_version = ?3, updated_at = ?4 WHERE id = ?1",
+                    &[project_id.into(), new_spec.into(), next_v.into(), now.into()],
+                )?;
+                db.execute(
+                    "INSERT INTO project_spec_revisions (project_id, version, spec, actor, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    &[
+                        project_id.into(),
+                        next_v.into(),
+                        new_spec.into(),
+                        actor.into(),
+                        now.into(),
+                    ],
+                )?;
+                next_v
+            } else {
+                current.spec_version
+            };
+
+            let mut comments_added = Vec::with_capacity(req.comments.len());
+            for c in &req.comments {
+                if c.body.trim().is_empty() {
+                    return Err(WorkError::Invalid(
+                        "spec comment body must not be empty".to_string(),
+                    ));
+                }
+                let cid = new_id("SCM");
+                db.execute(
+                    "INSERT INTO spec_comments
+                     (id, project_id, spec_version, heading, quote, line_start, body, author, status, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'open', ?9)",
+                    &[
+                        cid.as_str().into(),
+                        project_id.into(),
+                        next_version.into(),
+                        c.heading.as_deref().into(),
+                        c.quote.as_deref().into(),
+                        c.line_start.into(),
+                        c.body.as_str().into(),
+                        actor.into(),
+                        now.into(),
+                    ],
+                )?;
+                comments_added.push(SpecComment {
+                    id: cid,
+                    project_id: project_id.to_string(),
+                    spec_version: next_version,
+                    heading: c.heading.clone(),
+                    quote: c.quote.clone(),
+                    line_start: c.line_start,
+                    body: c.body.clone(),
+                    author: actor.to_string(),
+                    status: "open".to_string(),
+                    resolution_note: None,
+                    created_at: now,
+                    resolved_at: None,
+                    resolved_by: None,
+                });
+            }
+
+            let mut comments_resolved = Vec::with_capacity(req.resolve_comments.len());
+            for r in &req.resolve_comments {
+                let updated = update_spec_comment_in_db(
+                    db,
+                    project_id,
+                    &r.id,
+                    "resolved",
+                    r.resolution_note.as_deref(),
+                    actor,
+                    now,
+                )?;
+                comments_resolved.push(updated);
+            }
+
+            if let Some(status) = req.status {
+                let (approved_by, approved_at) = if status == ApprovalStatus::Draft {
+                    (None, None)
+                } else {
+                    (Some(actor), Some(now))
+                };
+                db.execute(
+                    "UPDATE projects
+                     SET approval_status = ?2, approved_by = ?3, approved_at = ?4, approval_note = ?5, updated_at = ?6
+                     WHERE id = ?1",
+                    &[
+                        project_id.into(),
+                        status.into(),
+                        approved_by.into(),
+                        approved_at.into(),
+                        req.note.as_deref().into(),
+                        now.into(),
+                    ],
+                )?;
+            } else if req.note.is_some() {
+                db.execute(
+                    "UPDATE projects SET approval_note = ?2, updated_at = ?3 WHERE id = ?1",
+                    &[project_id.into(), req.note.as_deref().into(), now.into()],
+                )?;
+            }
+
+            let project = store.project(project_id)?;
+            store.record_event(
+                Some(project_id),
+                None,
+                actor,
+                "plan_reviewed",
+                &json!({
+                    "spec_version": project.spec_version,
+                    "approval_status": project.approval_status,
+                    "note": req.note,
+                    "spec_changed": spec_changed,
+                    "comments_added": comments_added.len(),
+                    "comments_resolved": comments_resolved.len(),
+                }),
+                now,
+            )?;
+
+            Ok::<_, WorkError>((project, comments_added, comments_resolved, spec_changed))
+        })?;
+
+    let mut triggered = Vec::new();
+    match req.status {
+        Some(ApprovalStatus::Approved) => {
+            triggered = automation::on_plan_approved(store, project_id, actor, now)?;
+        }
+        Some(ApprovalStatus::ChangesRequested) => {
+            triggered = automation::on_plan_changes_requested(store, project_id, actor, now)?;
+            if let Some(agent_name) = project
+                .review_agent
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                let note_part = req
+                    .note
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|n| format!("\n\nReview note:\n{n}"))
+                    .unwrap_or_default();
+                let prompt = format!(
+                    "Review feedback requested changes on project {project_id} (spec v{}).{note_part}",
+                    project.spec_version
+                );
+                let run = automation::enqueue_run(
+                    store,
+                    &EnqueueRun {
+                        trigger_kind: "plan_review",
+                        trigger_id: Some(project_id),
+                        project_id: Some(project_id),
+                        issue_id: None,
+                        agent_name,
+                        prompt: &prompt,
+                        ..EnqueueRun::default()
+                    },
+                    now,
+                )?;
+                triggered.push((run, None));
+            }
+        }
+        _ => {
+            let _ = spec_changed;
+        }
+    }
+
+    Ok((
+        ReviewResult {
+            project,
+            comments_added,
+            comments_resolved,
+        },
+        triggered,
+    ))
+}
+
+/// Returns the current spec review state, revision history, inline comments, and optional unified diff from `after_version`.
+pub fn get_plan_review(
+    store: &Store,
+    project_id: &str,
+    after_version: Option<i64>,
+) -> Result<PlanReviewView, WorkError> {
+    let project = store.project(project_id)?;
+    let revisions = store.db().query_all(
+        "SELECT project_id, version, spec, actor, created_at
+         FROM project_spec_revisions
+         WHERE project_id = ?1
+         ORDER BY version ASC",
+        &[project_id.into()],
+        spec_revision_from_row,
+    )?;
+    let comments = store.db().query_all(
+        "SELECT id, project_id, spec_version, heading, quote, line_start, body, author,
+                status, resolution_note, created_at, resolved_at, resolved_by
+         FROM spec_comments
+         WHERE project_id = ?1
+         ORDER BY created_at ASC, id ASC",
+        &[project_id.into()],
+        spec_comment_from_row,
+    )?;
+    let spec_diff = after_version.map(|v| {
+        if v >= project.spec_version {
+            String::new()
+        } else {
+            let old_spec = revisions
+                .iter()
+                .find(|r| r.version == v)
+                .map(|r| r.spec.as_str())
+                .unwrap_or("");
+            compute_line_diff(old_spec, &project.spec)
+        }
+    });
+    Ok(PlanReviewView {
+        project_id: project.id,
+        spec_version: project.spec_version,
+        approval_status: project.approval_status,
+        approval_note: project.approval_note,
+        spec: project.spec,
+        after_version,
+        spec_diff,
+        revisions,
+        comments,
+    })
+}
+
+/// Resolves or reopens a spec comment belonging to `project_id`.
+pub fn update_spec_comment(
+    store: &Store,
+    project_id: &str,
+    comment_id: &str,
+    status: &str,
+    resolution_note: Option<&str>,
+    actor: &str,
+    now: i64,
+) -> Result<SpecComment, WorkError> {
+    update_spec_comment_in_db(
+        store.db(),
+        project_id,
+        comment_id,
+        status,
+        resolution_note,
+        actor,
+        now,
+    )
+}
+
+fn update_spec_comment_in_db(
+    db: &Db,
+    project_id: &str,
+    comment_id: &str,
+    status: &str,
+    resolution_note: Option<&str>,
+    actor: &str,
+    now: i64,
+) -> Result<SpecComment, WorkError> {
+    if !matches!(status, "open" | "resolved") {
+        return Err(WorkError::Invalid(format!(
+            "spec comment status must be 'open' or 'resolved', got '{status}'"
+        )));
+    }
+    let existing = db
+        .query_opt(
+            "SELECT id, project_id, spec_version, heading, quote, line_start, body, author,
+                    status, resolution_note, created_at, resolved_at, resolved_by
+             FROM spec_comments
+             WHERE id = ?1 AND project_id = ?2",
+            &[comment_id.into(), project_id.into()],
+            spec_comment_from_row,
+        )?
+        .ok_or_else(|| WorkError::NotFound(comment_id.to_string()))?;
+    let (resolved_at, resolved_by, note) = if status == "resolved" {
+        (
+            Some(now),
+            Some(actor),
+            resolution_note.or(existing.resolution_note.as_deref()),
+        )
+    } else {
+        (None, None, resolution_note)
+    };
+    db.execute(
+        "UPDATE spec_comments
+         SET status = ?2, resolution_note = ?3, resolved_at = ?4, resolved_by = ?5
+         WHERE id = ?1 AND project_id = ?6",
+        &[
+            comment_id.into(),
+            status.into(),
+            note.into(),
+            resolved_at.into(),
+            resolved_by.into(),
+            project_id.into(),
+        ],
+    )?;
+    db.query_opt(
+        "SELECT id, project_id, spec_version, heading, quote, line_start, body, author,
+                status, resolution_note, created_at, resolved_at, resolved_by
+         FROM spec_comments
+         WHERE id = ?1 AND project_id = ?2",
+        &[comment_id.into(), project_id.into()],
+        spec_comment_from_row,
+    )?
+    .ok_or_else(|| WorkError::NotFound(comment_id.to_string()))
+}
+
+// -----------------------------------------------------------------------------
 // Tests
 // -----------------------------------------------------------------------------
 
@@ -1936,5 +2466,109 @@ mod tests {
             Some("phin-tech/infinite-monkeys")
         );
         assert_eq!(next.project_default_branch.as_deref(), Some("develop"));
+    }
+
+    #[test]
+    fn spec_review_rounds_track_revisions_comments_conflicts_and_triggers() {
+        let store = Store::in_memory().unwrap();
+        let created = create_plan(&store, &basic_plan(), "planner", 1_000).unwrap();
+        let project_id = &created.project.id;
+        assert_eq!(created.project.spec_version, 1);
+
+        // Configure a review agent so changes_requested enqueues a plan_review Run.
+        store
+            .update_project_by(
+                project_id,
+                &ProjectPatch {
+                    review_agent: Some(Some("claude-reviewer".to_string())),
+                    ..ProjectPatch::default()
+                },
+                "sam",
+                1_005,
+            )
+            .unwrap();
+
+        // Atomic review round: edit spec + add comment anchored to post-edit version (2) + request changes.
+        let req = ReviewRequest {
+            status: Some(ApprovalStatus::ChangesRequested),
+            note: Some("Clarify rollback".to_string()),
+            spec: Some("# Plan\n\nLine 1\nLine 2\n".to_string()),
+            base_spec_version: Some(1),
+            comments: vec![NewSpecComment {
+                heading: Some("Plan".to_string()),
+                quote: Some("Line 2".to_string()),
+                line_start: Some(4),
+                body: "Add metrics".to_string(),
+            }],
+            resolve_comments: Vec::new(),
+        };
+        let (result, triggered) = submit_review(&store, project_id, &req, "sam", 1_010).unwrap();
+        assert_eq!(result.project.spec_version, 2);
+        assert_eq!(
+            result.project.approval_status,
+            ApprovalStatus::ChangesRequested
+        );
+        assert_eq!(result.comments_added.len(), 1);
+        assert_eq!(result.comments_added[0].spec_version, 2);
+        assert!(result.comments_added[0].id.starts_with("SCM-"));
+
+        assert_eq!(triggered.len(), 1);
+        assert_eq!(triggered[0].0.trigger_kind, "plan_review");
+        assert_eq!(triggered[0].0.issue_id, None);
+        assert_eq!(triggered[0].0.agent_name, "claude-reviewer");
+
+        // Stale base_spec_version must return Conflict.
+        let stale = submit_review(
+            &store,
+            project_id,
+            &ReviewRequest {
+                spec: Some("stale overwrite".to_string()),
+                base_spec_version: Some(1),
+                ..ReviewRequest::default()
+            },
+            "other",
+            1_020,
+        );
+        assert!(matches!(stale, Err(WorkError::Conflict(_))));
+
+        // Diff from v1 to v2 is computed on read.
+        let view = get_plan_review(&store, project_id, Some(1)).unwrap();
+        assert_eq!(view.spec_version, 2);
+        assert_eq!(view.revisions.len(), 2);
+        assert_eq!(view.comments.len(), 1);
+        let diff = view.spec_diff.unwrap();
+        assert!(diff.contains("--- a/spec"));
+        assert!(diff.contains("+Line 2"));
+
+        // Resolve and reopen comment.
+        let cid = &result.comments_added[0].id;
+        let resolved = update_spec_comment(
+            &store,
+            project_id,
+            cid,
+            "resolved",
+            Some("Done"),
+            "planner",
+            1_030,
+        )
+        .unwrap();
+        assert_eq!(resolved.status, "resolved");
+        assert_eq!(resolved.resolved_by.as_deref(), Some("planner"));
+        let reopened =
+            update_spec_comment(&store, project_id, cid, "open", None, "sam", 1_040).unwrap();
+        assert_eq!(reopened.status, "open");
+        assert!(reopened.resolved_at.is_none());
+
+        // plan_reviewed event is recorded.
+        let events = store.events_for_project(project_id).unwrap();
+        assert!(events.iter().any(|e| e.kind == "plan_reviewed"));
+    }
+
+    #[test]
+    fn compute_line_diff_handles_identical_and_changed_inputs() {
+        assert_eq!(compute_line_diff("a\nb\n", "a\nb\n"), "");
+        let diff = compute_line_diff("a\nb\nc\n", "a\nB\nc\n");
+        assert!(diff.contains("-b"));
+        assert!(diff.contains("+B"));
     }
 }

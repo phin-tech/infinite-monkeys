@@ -7,6 +7,7 @@
   import PlansView from "./components/PlansView.svelte";
   import SchedulesView from "./components/SchedulesView.svelte";
   import WorkflowsView from "./components/WorkflowsView.svelte";
+  import SettingsView from "./components/SettingsView.svelte";
 
   const initialRoute = parseRoute(
     typeof window !== "undefined" ? window.location.pathname : "/",
@@ -253,7 +254,7 @@
     onOpenIssue={openIssueFromElsewhere}
     onOpenWorkflowRun={openWorkflowRunFromElsewhere}
   />
-{:else}
+{:else if activeTab === "workflows"}
   <WorkflowsView
     {projects}
     {issues}
@@ -264,6 +265,8 @@
     onOpenIssue={openIssueFromElsewhere}
     onWorkflowsChanged={loadWorkflows}
   />
+{:else}
+  <SettingsView />
 {/if}
 
 <ContextMenu />

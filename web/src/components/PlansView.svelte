@@ -1,5 +1,6 @@
 <script lang="ts">
   import { orderIssues } from "../lib/orderIssues";
+  import SpecPanel from "./SpecPanel.svelte";
   import type {
     ApprovalStatus,
     Attachment,
@@ -7,6 +8,7 @@
     Issue,
     IssueState,
     Milestone,
+    PlanReviewResponse,
     PlanStatus,
     ProjectDetail,
     ProjectSummary,
@@ -128,6 +130,8 @@
   let projectDetail = $state<ProjectDetail | null>(null);
   let projectStatus = $state<PlanStatus | null>(null);
   let loadingProject = $state(false);
+  let projectTab = $state<"issues" | "spec">("issues");
+  let openSpecCommentCount = $state(0);
 
   let error = $state("");
   let notice = $state("");
@@ -268,18 +272,26 @@
     loadingProject = true;
     try {
       const encoded = encodeURIComponent(projectId);
-      const [detail, status, wfRuns] = await Promise.all([
+      const [detail, status, wfRuns, reviewSummary] = await Promise.all([
         api<ProjectDetail>(
           "GET",
           `/projects/${encoded}?include_archived=${includeArchived ? "true" : "false"}`,
         ),
         api<PlanStatus>("GET", `/projects/${encoded}/status`),
         api<WorkflowRun[]>("GET", "/workflow-runs"),
+        api<PlanReviewResponse>("GET", `/projects/${encoded}/reviews`).catch(
+          () => null,
+        ),
       ]);
       if (seq !== projectLoadSeq) return;
       projectDetail = detail;
       projectStatus = status;
       allWorkflowRuns = wfRuns;
+      if (reviewSummary) {
+        openSpecCommentCount = reviewSummary.comments.filter(
+          (c) => c.status === "open",
+        ).length;
+      }
     } catch (err) {
       if (seq !== projectLoadSeq) return;
       error = err instanceof Error ? err.message : String(err);
@@ -300,6 +312,8 @@
       editRepo = "";
       editDefaultBranch = "";
       newIssueMilestone = "";
+      projectTab = "issues";
+      openSpecCommentCount = 0;
       error = "";
     }
     if (!pid) {
@@ -1163,14 +1177,42 @@
           </div>
         {/if}
 
-        {#if proj.spec}
-          <details class="fold" style="margin-top: 10px;">
-            <summary>Specification</summary>
-            <div class="spec-box">{proj.spec}</div>
-          </details>
-        {/if}
+        <div class="tabs" role="tablist" aria-label="Plan section" style="margin-top: 12px;">
+          <button
+            type="button"
+            class="tab"
+            role="tab"
+            aria-selected={projectTab === "issues"}
+            class:active={projectTab === "issues"}
+            onclick={() => (projectTab = "issues")}
+          >
+            Issues
+          </button>
+          <button
+            type="button"
+            class="tab"
+            role="tab"
+            aria-selected={projectTab === "spec"}
+            class:active={projectTab === "spec"}
+            onclick={() => (projectTab = "spec")}
+          >
+            Spec
+            {#if openSpecCommentCount > 0}
+              <span class="pill warn num" style="margin-left: 4px; padding: 0 6px; font-size: 11px;">
+                {openSpecCommentCount}
+              </span>
+            {/if}
+          </button>
+        </div>
       </div>
 
+      {#if projectTab === "spec"}
+        <SpecPanel
+          project={proj}
+          onProjectUpdated={refreshAll}
+          onOpenCommentCountChange={(count) => (openSpecCommentCount = count)}
+        />
+      {:else}
       <!-- Quick Add Issue in Project -->
       <details class="fold panel" style="margin: 12px 0;">
         <summary>Add Issue</summary>
@@ -1267,6 +1309,7 @@
             {/each}
           </div>
         </div>
+      {/if}
       {/if}
 
     {:else}

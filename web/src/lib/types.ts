@@ -66,6 +66,8 @@ export interface Project {
   name: string;
   summary: string;
   spec: string;
+  spec_version?: number;
+  review_agent?: string | null;
   status: ProjectStatusValue;
   approval_status: ApprovalStatus;
   approved_by: string | null;
@@ -321,6 +323,114 @@ export interface WorkflowRun {
 export interface WorkflowRunDetail {
   workflow_run: WorkflowRun;
   steps_runs: Run[];
+}
+
+export type SpecCommentStatus = "open" | "resolved";
+
+export interface SpecRevision {
+  project_id: string;
+  version: number;
+  spec: string;
+  actor: string;
+  created_at: number;
+}
+
+export interface SpecComment {
+  id: string;
+  project_id: string;
+  spec_version: number;
+  heading: string | null;
+  quote: string | null;
+  line_start: number | null;
+  body: string;
+  author: string;
+  status: SpecCommentStatus;
+  resolution_note: string | null;
+  created_at: number;
+  resolved_at: number | null;
+  resolved_by: string | null;
+}
+
+export interface PlanReviewResponse {
+  project_id: string;
+  spec_version: number;
+  approval_status: ApprovalStatus;
+  approval_note: string | null;
+  spec: string;
+  after_version: number | null;
+  spec_diff: string;
+  revisions: SpecRevision[];
+  comments: SpecComment[];
+}
+
+export interface SubmitReviewCommentInput {
+  heading?: string | null;
+  quote?: string | null;
+  line_start?: number | null;
+  body: string;
+}
+
+export interface ResolveCommentInput {
+  id: string;
+  resolution_note?: string | null;
+}
+
+export interface SubmitReviewRequest {
+  status?: ApprovalStatus;
+  note?: string;
+  spec?: string;
+  base_spec_version?: number;
+  comments?: SubmitReviewCommentInput[];
+  resolve_comments?: ResolveCommentInput[];
+}
+
+export interface PluginInfo {
+  id: string;
+  name: string;
+  description?: string | null;
+  hooks: string[];
+}
+
+export type PermissionMode = "ask" | "auto_edit" | "yolo";
+
+export type SandboxMode = "default" | "off";
+
+export type EffortLevel = "low" | "medium" | "high";
+
+export interface AgentProfile {
+  id: string;
+  label: string;
+  plugin_id: string | null;
+  agent: string;
+  model: string | null;
+  permission_mode: PermissionMode;
+  sandbox: SandboxMode;
+  effort: EffortLevel | null;
+  is_default_review: boolean;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface NewAgentProfile {
+  label: string;
+  plugin_id?: string | null;
+  agent: string;
+  model?: string | null;
+  permission_mode?: PermissionMode;
+  sandbox?: SandboxMode;
+  effort?: EffortLevel | null;
+  is_default_review?: boolean;
+}
+
+export interface AgentProfilePatch {
+  label?: string;
+  plugin_id?: string | null;
+  agent?: string;
+  model?: string | null;
+  permission_mode?: PermissionMode;
+  sandbox?: SandboxMode;
+  effort?: EffortLevel | null;
+  is_default_review?: boolean;
 }
 
 export interface CheckboxItem {
