@@ -9,7 +9,7 @@ use crate::plan::{self, AddStepsInput, CompleteStepInput, CreatePlanInput, PlanC
 use crate::state::{ApprovalStatus, IssueState, LinkKind, RunOutcome, RunStatus};
 use crate::store::{
     AgentProfilePatch, AgentTypePatch, IssueDraft, IssuePatch, NewAgentProfile, NewAgentType,
-    Project, ProjectPatch, Store, WorkError,
+    Project, ProjectPatch, Store, WorkError, WorkerHeartbeatInput,
 };
 use crate::webhooks::{self, WebhookHeaders, WebhookInput, WebhookPatch};
 
@@ -657,6 +657,9 @@ pub fn handle_with_query_with_auth(
                 .map(|run| (200, json!(run)))
                 .map_err(Failure::Work)
         }),
+        ("POST", ["runs", id, "release"]) => automation::release_run(store, id, &agent, now)
+            .map(|run| (200, json!(run)))
+            .map_err(Failure::Work),
         ("POST", ["runs", id, "finish"]) => parse::<FinishRunInput>(body).and_then(|input| {
             automation::finish_run(store, id, &agent, &input, now)
                 .map(|finished| (200, json!(finished)))
@@ -857,6 +860,34 @@ pub fn handle_with_query_with_auth(
         }),
         ("DELETE", ["agent-types", id]) => store
             .delete_agent_type(id)
+            .map(|()| (204, json!(null)))
+            .map_err(Failure::Work),
+
+        // ---------------------------------------------------------------------
+        // Workers
+        // ---------------------------------------------------------------------
+        ("POST", ["workers", "heartbeat"]) => {
+            parse::<WorkerHeartbeatInput>(body).and_then(|input| {
+                store
+                    .upsert_worker_heartbeat(&agent, &input, now)
+                    .map(|worker| (200, json!(worker)))
+                    .map_err(Failure::Work)
+            })
+        }
+        ("GET", ["workers"]) => {
+            let scope_all = query_param(query, "scope").as_deref() == Some("all");
+            let owner = if scope_all {
+                None
+            } else {
+                Some(agent.as_str())
+            };
+            store
+                .list_workers(owner, now)
+                .map(|workers| (200, json!(workers)))
+                .map_err(Failure::Work)
+        }
+        ("DELETE", ["workers", id]) => store
+            .delete_worker(id, &agent)
             .map(|()| (204, json!(null)))
             .map_err(Failure::Work),
 
@@ -2270,6 +2301,14 @@ mod tests {
             r#"{"status":"approved"}"#,
         );
         assert_eq!(approved.status, 200);
+        let with_repo = call(
+            &store,
+            "PATCH",
+            &format!("/projects/{project_id}"),
+            &token,
+            r#"{"repo":"phin-tech/infinite-monkeys"}"#,
+        );
+        assert_eq!(with_repo.status, 200);
 
         // No build agent -> 400.
         let missing_agent = call(
@@ -2358,5 +2397,170 @@ mod tests {
         assert_eq!(reclaimed.status, 200);
         assert_eq!(reclaimed.body["claimed_by"], "reviewer");
         assert_eq!(reclaimed.body["lease_until"], NOW + 120 + DEFAULT_LEASE_SECS);
+    }
+
+    #[test]
+    fn post_runs_release_returns_run_to_queued_only_for_holder() {
+        let (store, builder, reviewer) = setup();
+        let run = automation::enqueue_run(
+            &store,
+            &automation::EnqueueRun {
+                trigger_kind: "manual",
+                agent_name: "builder",
+                prompt: "release me",
+                ..Default::default()
+            },
+            NOW,
+        )
+        .unwrap();
+
+        let claimed = call(&store, "POST", &format!("/runs/{}/claim", run.id), &builder, "");
+        assert_eq!(claimed.status, 200);
+
+        let wrong_holder = call(
+            &store,
+            "POST",
+            &format!("/runs/{}/release", run.id),
+            &reviewer,
+            "",
+        );
+        assert_eq!(wrong_holder.status, 403);
+
+        let released = call(
+            &store,
+            "POST",
+            &format!("/runs/{}/release", run.id),
+            &builder,
+            "",
+        );
+        assert_eq!(released.status, 200);
+        assert_eq!(released.body["status"], "queued");
+        assert!(released.body["claimed_by"].is_null());
+        assert!(released.body["lease_until"].is_null());
+
+        let claimed_again = call(
+            &store,
+            "POST",
+            &format!("/runs/{}/claim", run.id),
+            &reviewer,
+            "",
+        );
+        assert_eq!(claimed_again.status, 200);
+        assert_eq!(claimed_again.body["claimed_by"], "reviewer");
+    }
+
+    #[test]
+    fn workers_heartbeat_list_scoping_and_delete() {
+        let store = Store::in_memory().unwrap();
+        let alice = store.add_agent("alice").unwrap();
+        let bob = store.add_agent("bob").unwrap();
+
+        // Owner in request body is ignored; authenticated agent always wins.
+        let alice_hb = handle_with_query(
+            &store,
+            "POST",
+            "/workers/heartbeat",
+            "",
+            Some(&format!("Bearer {alice}")),
+            None,
+            r#"{"owner":"spoofed","name":"laptop","kind":"herdr","repos":["a/b"],"status":"online"}"#,
+            1000,
+        )
+        .reply;
+        assert_eq!(alice_hb.status, 200);
+        let alice_id = alice_hb.body["id"].as_str().unwrap().to_string();
+        assert_eq!(alice_hb.body["owner"], "alice");
+        assert_eq!(alice_hb.body["name"], "laptop");
+        assert_eq!(alice_hb.body["online"], true);
+
+        let bob_hb = handle_with_query(
+            &store,
+            "POST",
+            "/workers/heartbeat",
+            "",
+            Some(&format!("Bearer {bob}")),
+            None,
+            r#"{"name":"server","repos":["c/d"]}"#,
+            1010,
+        )
+        .reply;
+        assert_eq!(bob_hb.status, 200);
+        assert_eq!(bob_hb.body["owner"], "bob");
+
+        // Default GET /workers is scoped to caller.
+        let alice_list = handle_with_query(
+            &store,
+            "GET",
+            "/workers",
+            "",
+            Some(&format!("Bearer {alice}")),
+            None,
+            "",
+            1020,
+        )
+        .reply;
+        assert_eq!(alice_list.status, 200);
+        let rows = alice_list.body.as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["owner"], "alice");
+
+        // GET /workers?scope=all returns everyone's workers.
+        let all_list = handle_with_query(
+            &store,
+            "GET",
+            "/workers",
+            "scope=all",
+            Some(&format!("Bearer {alice}")),
+            None,
+            "",
+            1020,
+        )
+        .reply;
+        assert_eq!(all_list.status, 200);
+        let all_rows = all_list.body.as_array().unwrap();
+        assert_eq!(all_rows.len(), 2);
+        assert_eq!(all_rows[0]["owner"], "bob");
+        assert_eq!(all_rows[1]["owner"], "alice");
+
+        // Bob cannot delete Alice's worker.
+        let forbidden = handle_with_query(
+            &store,
+            "DELETE",
+            &format!("/workers/{alice_id}"),
+            "",
+            Some(&format!("Bearer {bob}")),
+            None,
+            "",
+            1020,
+        )
+        .reply;
+        assert_eq!(forbidden.status, 409);
+
+        // Alice can delete her own worker.
+        let deleted = handle_with_query(
+            &store,
+            "DELETE",
+            &format!("/workers/{alice_id}"),
+            "",
+            Some(&format!("Bearer {alice}")),
+            None,
+            "",
+            1020,
+        )
+        .reply;
+        assert_eq!(deleted.status, 204);
+
+        let missing = handle_with_query(
+            &store,
+            "DELETE",
+            &format!("/workers/{alice_id}"),
+            "",
+            Some(&format!("Bearer {alice}")),
+            None,
+            "",
+            1020,
+        )
+        .reply;
+        assert_eq!(missing.status, 404);
     }
 }

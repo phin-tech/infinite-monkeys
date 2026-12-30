@@ -12,6 +12,7 @@
     PermissionMode,
     PluginInfo,
     SandboxMode,
+    Worker,
   } from "../lib/types";
 
   type SettingsSection = "profiles" | "agent_types" | "plugins";
@@ -169,9 +170,11 @@
   let agentTypes = $state<AgentType[]>(DEFAULT_AGENT_TYPES);
   let usingFallbackAgentTypes = $state(false);
   let plugins = $state<PluginInfo[]>([]);
+  let workers = $state<Worker[]>([]);
   let loading = $state(false);
   let saving = $state(false);
   let deletingId = $state<string | null>(null);
+  let deletingWorkerId = $state<string | null>(null);
 
   // Agent Type form state
   let editingAgentTypeId = $state<string | null>(null);
@@ -275,6 +278,7 @@
   });
 
   let queueProfileCount = $derived(profileCountsByPlugin.get("__queue__") ?? 0);
+  let onlineWorkerCount = $derived(workers.filter((w) => w.online).length);
 
   function permissionLabel(mode: PermissionMode): string {
     switch (mode) {
@@ -389,11 +393,13 @@
   async function loadAll() {
     loading = true;
     try {
-      const [profilesRes, pluginsRes, agentTypesRes] = await Promise.allSettled([
-        api<AgentProfile[]>("GET", "/agent-profiles"),
-        api<PluginInfo[]>("GET", "/plugins"),
-        api<AgentType[]>("GET", "/agent-types"),
-      ]);
+      const [profilesRes, pluginsRes, agentTypesRes, workersRes] =
+        await Promise.allSettled([
+          api<AgentProfile[]>("GET", "/agent-profiles"),
+          api<PluginInfo[]>("GET", "/plugins"),
+          api<AgentType[]>("GET", "/agent-types"),
+          api<Worker[]>("GET", "/workers"),
+        ]);
       if (profilesRes.status === "fulfilled") {
         profiles = Array.isArray(profilesRes.value) ? profilesRes.value : [];
       } else {
@@ -402,6 +408,10 @@
       plugins =
         pluginsRes.status === "fulfilled" && Array.isArray(pluginsRes.value)
           ? pluginsRes.value
+          : [];
+      workers =
+        workersRes.status === "fulfilled" && Array.isArray(workersRes.value)
+          ? workersRes.value
           : [];
       if (
         agentTypesRes.status === "fulfilled" &&
@@ -577,6 +587,24 @@
       deletingId = null;
     }
   }
+
+  async function handleDeleteWorker(worker: Worker) {
+    const confirmed = window.confirm(
+      `Remove worker "${worker.name}" (${worker.id})? It will need to re-register before claiming runs again.`,
+    );
+    if (!confirmed) return;
+
+    deletingWorkerId = worker.id;
+    try {
+      await api("DELETE", `/workers/${encodeURIComponent(worker.id)}`);
+      toast(`Removed worker "${worker.name}".`);
+      await loadAll();
+    } catch (err) {
+      toastError(err instanceof Error ? err.message : String(err));
+    } finally {
+      deletingWorkerId = null;
+    }
+  }
 </script>
 
 <div class="settings-shell">
@@ -631,6 +659,9 @@
           </span>
           <span class="stat-chip">
             plugins <strong>{plugins.length}</strong>
+          </span>
+          <span class="stat-chip">
+            workers <strong>{workers.length}</strong>
           </span>
         </div>
       </div>
@@ -719,7 +750,7 @@
             <circle cx="12" cy="12" r="4" />
           </svg>
           <span>Runners / Plugins</span>
-          <span class="tab-badge mono">{plugins.length}</span>
+          <span class="tab-badge mono">{plugins.length + workers.length}</span>
         </button>
       </div>
 
@@ -749,10 +780,12 @@
             <span class="pill ok">Server definitions</span>
           {/if}
         {:else}
-          <span class={["pill", { ok: plugins.length > 0 }]}>
-            {plugins.length > 0
-              ? `${plugins.length} loaded`
-              : "MCP / Queue mode"}
+          <span class={["pill", { ok: onlineWorkerCount > 0 || plugins.length > 0 }]}>
+            {workers.length > 0
+              ? `${onlineWorkerCount} online · ${plugins.length} loaded`
+              : plugins.length > 0
+                ? `${plugins.length} loaded`
+                : "MCP / Queue mode"}
           </span>
           <span class="subnav-sep" aria-hidden="true"></span>
           <button
@@ -1369,6 +1402,76 @@
       <section class="stack" style="gap: 10px; min-width: 0;">
         <div class="milestone-head" style="margin-bottom: 0;">
           <div class="row" style="gap: 8px;">
+            <h3>Registered Workers</h3>
+            <span class="pill num">{workers.length}</span>
+            {#if onlineWorkerCount > 0}
+              <span class="pill ok num">{onlineWorkerCount} online</span>
+            {/if}
+          </div>
+          <span class="meta">
+            External pull-based workers registered with this server
+          </span>
+        </div>
+
+        {#if workers.length === 0}
+          <div class="empty-box">
+            <p class="empty-box-title">No workers registered yet</p>
+            <p class="meta" style="margin: 0;">
+              External runners (such as the Herdr mod or <span class="mono">monkeys plugin-worker</span>) appear here once they check in with <span class="mono">POST /workers/heartbeat</span>.
+            </p>
+          </div>
+        {:else}
+          <div class="stack" style="gap: 8px;">
+            {#each workers as worker (worker.id)}
+              <div class="panel profile-card">
+                <div class="between" style="align-items: flex-start; gap: 10px;">
+                  <div style="min-width: 0;">
+                    <div class="row" style="gap: 6px; flex-wrap: wrap;">
+                      <span
+                        class={["worker-dot", { online: worker.online }]}
+                        title={worker.online ? "Online" : "Offline"}
+                        aria-label={worker.online ? "Online" : "Offline"}
+                      ></span>
+                      <strong class="profile-label">{worker.name}</strong>
+                      <span class="pill mono">{worker.kind}</span>
+                      <span class="pill">{worker.owner}</span>
+                      <span class={["pill", { ok: worker.online }]}>
+                        {worker.online ? "Online" : "Offline"}
+                      </span>
+                    </div>
+                    <div class="meta mono" style="margin-top: 3px;">
+                      last seen {formatTime(worker.last_seen_at)}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    class="small danger"
+                    style="flex: none;"
+                    disabled={deletingWorkerId === worker.id}
+                    onclick={() => void handleDeleteWorker(worker)}
+                  >
+                    {deletingWorkerId === worker.id ? "Removing…" : "Remove"}
+                  </button>
+                </div>
+
+                <div class="row profile-badges">
+                  {#if worker.repos.length > 0}
+                    {#each worker.repos as repo (repo)}
+                      <span class="pill info mono">{repo}</span>
+                    {/each}
+                  {:else}
+                    <span class="meta" style="font-size: 12px;">
+                      No repos advertised.
+                    </span>
+                  {/if}
+                </div>
+              </div>
+            {/each}
+          </div>
+        {/if}
+
+        <div class="milestone-head" style="margin-bottom: 0; margin-top: 6px;">
+          <div class="row" style="gap: 8px;">
             <h3>Runners &amp; Plugins</h3>
             <span class="pill num">{plugins.length} loaded</span>
           </div>
@@ -1568,6 +1671,20 @@
   }
   .profile-badges {
     gap: 6px;
+  }
+
+  .worker-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    background: var(--text-muted);
+    opacity: 0.45;
+    flex: none;
+  }
+  .worker-dot.online {
+    background: var(--ok);
+    opacity: 1;
+    box-shadow: 0 0 0 3px var(--ok-bg);
   }
 
   .risk-warning {

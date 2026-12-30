@@ -306,6 +306,17 @@ const POSTGRES_V2_SCHEMA: &str = "
         started_at BIGINT,
         finished_at BIGINT
     );
+    CREATE TABLE IF NOT EXISTS workers (
+        id TEXT PRIMARY KEY,
+        owner TEXT NOT NULL,
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'herdr',
+        repos_json TEXT NOT NULL DEFAULT '[]',
+        status TEXT NOT NULL DEFAULT 'online',
+        last_seen_at BIGINT NOT NULL,
+        created_at BIGINT NOT NULL,
+        UNIQUE (owner, name)
+    );
     CREATE INDEX IF NOT EXISTS idx_milestones_project ON milestones(project);
     CREATE INDEX IF NOT EXISTS idx_issues_project ON issues(project);
     CREATE INDEX IF NOT EXISTS idx_issues_milestone ON issues(milestone);
@@ -1144,6 +1155,30 @@ impl Db {
                 tx.execute(
                     "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
                     &[DbVal::Int(16)],
+                )?;
+            }
+            let v17_applied = tx.query_opt(
+                "SELECT version FROM schema_migrations WHERE version = ?1",
+                &[DbVal::Int(17)],
+                |row| row.get_i64(0),
+            )?;
+            if v17_applied.is_none() {
+                tx.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS workers (
+                        id TEXT PRIMARY KEY,
+                        owner TEXT NOT NULL,
+                        name TEXT NOT NULL,
+                        kind TEXT NOT NULL DEFAULT 'herdr',
+                        repos_json TEXT NOT NULL DEFAULT '[]',
+                        status TEXT NOT NULL DEFAULT 'online',
+                        last_seen_at BIGINT NOT NULL,
+                        created_at BIGINT NOT NULL,
+                        UNIQUE (owner, name)
+                    );",
+                )?;
+                tx.execute(
+                    "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
+                    &[DbVal::Int(17)],
                 )?;
             }
             Ok::<(), DbError>(())

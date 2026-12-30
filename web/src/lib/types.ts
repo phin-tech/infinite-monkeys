@@ -403,6 +403,18 @@ export interface PluginInfo {
   hooks: string[];
 }
 
+export interface Worker {
+  id: string;
+  owner: string;
+  name: string;
+  kind: string;
+  repos: string[];
+  status: string;
+  online: boolean;
+  last_seen_at: number;
+  created_at: number;
+}
+
 export type PermissionMode = "ask" | "auto_edit" | "yolo";
 
 export type SandboxMode = "default" | "off";

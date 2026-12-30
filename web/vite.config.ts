@@ -27,6 +27,7 @@ export default defineConfig({
       "/workflow-runs": apiTarget,
       "/webhooks": apiTarget,
       "/plugins": apiTarget,
+      "/workers": apiTarget,
       "/agent-profiles": apiTarget,
       "/agent-types": apiTarget,
       "/mcp": apiTarget,

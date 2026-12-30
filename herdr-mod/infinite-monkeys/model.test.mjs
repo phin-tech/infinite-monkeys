@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  ALL_PROFILES,
   agentCliFlags,
   applySnapshot,
   approvalLabel,
   buildAgentPrompt,
   buildHcLaunchArgs,
   buildReviewRequest,
+  buildWorkerHeartbeat,
   createInitialState,
   demoSnapshot,
   describeRun,
@@ -16,14 +18,17 @@ import {
   formatClaimConflict,
   formatHttpError,
   formatProfileBadge,
+  formatProfileFilterLabel,
   groupRuns,
   isDefaultForRole,
   isLiveTerminalForRun,
   isRiskyProfile,
+  nextProfileFilter,
   normalizeServerUrl,
   parseCurlResponse,
   profileLabel,
   resolveSpaceForProject,
+  selectAutoGrabCandidate,
   stalledReason,
   summarizeCounts,
 } from "./model.js";
@@ -509,6 +514,94 @@ test("isLiveTerminalForRun ignores finished terminals", () => {
   );
 });
 
+test("selectAutoGrabCandidate filters by Space repo, autoPlanId, and profile", () => {
+  const profiles = [
+    { id: "PRF-CLAUDE", label: "Claude", plugin_id: "herdr", default_roles: ["plan_review"] },
+    { id: "PRF-CODEX", label: "Codex", plugin_id: "herdr", default_roles: ["build"] },
+  ];
+  const projects = [
+    { id: "PRJ-A", repo: "phin-tech/ashgate" },
+    { id: "PRJ-B", repo: "phin-tech/infinite-monkeys.git" },
+  ];
+  const runs = [
+    { id: "RUN-1", project_id: "PRJ-A", agent_name: "PRF-CLAUDE", trigger_kind: "plan_review", status: "queued" },
+    { id: "RUN-2", project_id: "PRJ-B", agent_name: "PRF-CLAUDE", trigger_kind: "plan_review", status: "queued" },
+    { id: "RUN-3", project_id: "PRJ-B", agent_name: "PRF-CODEX", trigger_kind: "plan_build", status: "queued" },
+  ];
+
+  // Requires repo + folderBase when autoPlanId is unset.
+  assert.equal(
+    selectAutoGrabCandidate(runs, { projects, profiles, folderBase: "", profileFilter: ALL_PROFILES }),
+    null,
+  );
+
+  // Active Space matches infinite-monkeys; All profiles picks RUN-2.
+  assert.equal(
+    selectAutoGrabCandidate(runs, {
+      projects,
+      profiles,
+      folderBase: "infinite-monkeys",
+      profileFilter: ALL_PROFILES,
+    })?.id,
+    "RUN-2",
+  );
+
+  // Filtering to PRF-CODEX skips RUN-2 and selects RUN-3.
+  assert.equal(
+    selectAutoGrabCandidate(runs, {
+      projects,
+      profiles,
+      folderBase: "infinite-monkeys",
+      profileFilter: "PRF-CODEX",
+    })?.id,
+    "RUN-3",
+  );
+
+  // autoPlanId overrides Space matching while still honoring profile filter.
+  assert.equal(
+    selectAutoGrabCandidate(runs, {
+      projects,
+      profiles,
+      autoPlanId: "PRJ-A",
+      profileFilter: "PRF-CODEX",
+    }),
+    null,
+  );
+  assert.equal(
+    selectAutoGrabCandidate(runs, {
+      projects,
+      profiles,
+      autoPlanId: "PRJ-A",
+      profileFilter: "PRF-CLAUDE",
+    })?.id,
+    "RUN-1",
+  );
+
+  // Skips runs with a live terminal already attached.
+  assert.equal(
+    selectAutoGrabCandidate(runs, {
+      projects,
+      profiles,
+      folderBase: "infinite-monkeys",
+      profileFilter: "PRF-CODEX",
+      liveTerminals: [{ address: "t9", state: "live", labels: { "monkeys.run_id": "RUN-3" } }],
+    }),
+    null,
+  );
+});
+
+test("nextProfileFilter cycles through All profiles and each profile id", () => {
+  const profiles = [
+    { id: "PRF-1", label: "Claude" },
+    { id: "PRF-2", label: "Codex" },
+  ];
+  assert.equal(nextProfileFilter(ALL_PROFILES, profiles), "PRF-1");
+  assert.equal(nextProfileFilter("PRF-1", profiles), "PRF-2");
+  assert.equal(nextProfileFilter("PRF-2", profiles), ALL_PROFILES);
+  assert.equal(formatProfileFilterLabel(ALL_PROFILES, profiles), "All profiles");
+  assert.equal(formatProfileFilterLabel("PRF-1", profiles), "Claude");
+});
+
 test("stalledReason flags expired leases, non-zero exits, and idle live terminals", () => {
   assert.equal(stalledReason({ status: "queued", lease_until: 10 }, null, 20), null);
   assert.equal(stalledReason({ status: "running", lease_until: 10 }, null, 20), "lease expired");
@@ -524,4 +617,49 @@ test("stalledReason flags expired leases, non-zero exits, and idle live terminal
     stalledReason({ status: "running", lease_until: 999 }, { state: "live", status: "working" }, 20),
     null,
   );
+});
+
+test("buildWorkerHeartbeat extracts unique repo suffixes and derives status", () => {
+  const allSpaces = [
+    { id: "s1", folder: "/Users/a/src/github.com/phin-tech/infinite-monkeys/" },
+    { id: "s2", folder: "/Users/b/src/github.com/phin-tech/infinite-monkeys" },
+    { id: "s3", folder: "/Users/a/src/github.com/phin-tech/ashgate" },
+    { id: "s4", folder: "standalone-repo" },
+    { id: "s5", folder: "" },
+    null,
+  ];
+
+  assert.deepEqual(
+    buildWorkerHeartbeat(allSpaces, [{ id: "r1", status: "queued" }]),
+    {
+      name: "herdr-local",
+      kind: "herdr",
+      repos: ["phin-tech/infinite-monkeys", "phin-tech/ashgate", "standalone-repo"],
+      status: "online",
+    },
+  );
+
+  assert.deepEqual(
+    buildWorkerHeartbeat(
+      allSpaces,
+      [
+        { id: "r1", status: "queued" },
+        { id: "r2", status: "running" },
+      ],
+      "herdr-macbook",
+    ),
+    {
+      name: "herdr-macbook",
+      kind: "herdr",
+      repos: ["phin-tech/infinite-monkeys", "phin-tech/ashgate", "standalone-repo"],
+      status: "busy",
+    },
+  );
+
+  assert.deepEqual(buildWorkerHeartbeat([], [], "  "), {
+    name: "herdr-local",
+    kind: "herdr",
+    repos: [],
+    status: "online",
+  });
 });

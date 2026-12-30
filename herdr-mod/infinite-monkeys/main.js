@@ -19,6 +19,7 @@ import {
   ALL_PROFILES,
   applySnapshot,
   buildHcLaunchArgs,
+  buildWorkerHeartbeat,
   createInitialState,
   demoSnapshot,
   describeRun,
@@ -174,6 +175,18 @@ export default class InfiniteMonkeysMod extends View {
           { projects, runs, profiles, plugins: [], agentTypes },
           { seq, startedAtMutation },
         );
+        const allSpaces = spaces();
+        const focusedSpace = allSpaces.find((s) => s.id === focused()?.space) ?? null;
+        const propWorkerName =
+          typeof props()?.workerName === "string" ? props().workerName.trim() : "";
+        const workerName =
+          propWorkerName ||
+          (focusedSpace?.machine ? `herdr-${focusedSpace.machine}` : "herdr-local");
+        void fetchJson(`${base}/workers/heartbeat`, {
+          method: "POST",
+          token: this.token,
+          body: buildWorkerHeartbeat(allSpaces, this.state.runs, workerName),
+        }).catch(() => {});
         await this.reconcileFinishedRuns(base, opts);
         this.maybeAutoGrab(spawnCx);
       } catch (err) {

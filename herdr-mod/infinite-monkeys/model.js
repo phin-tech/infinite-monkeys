@@ -2,6 +2,59 @@
 // Zero `herdr` or `gpui-kit` imports so `node --test model.test.mjs` runs anywhere.
 
 export const DEFAULT_SERVER_URL = "http://127.0.0.1:8088";
+export const ALL_PROFILES = "*";
+
+export function selectAutoGrabCandidate(
+  runs,
+  {
+    projects = [],
+    profiles = [],
+    liveTerminals = [],
+    launchedByRunId = {},
+    autoLaunching = {},
+    autoPlanId = null,
+    folderBase = "",
+    profileFilter = ALL_PROFILES,
+  } = {},
+) {
+  const list = Array.isArray(runs) ? runs : [];
+  for (const r of list) {
+    if (!r || r.status !== "queued") continue;
+    if (launchedByRunId[r.id] || autoLaunching[r.id]) continue;
+    if (isLiveTerminalForRun(r, liveTerminals)) continue;
+
+    if (autoPlanId) {
+      if (r.project_id !== autoPlanId) continue;
+    } else {
+      const proj = projects.find((p) => p && p.id === r.project_id);
+      if (!proj?.repo || !folderBase) continue;
+      const repoBase = proj.repo.replace(/\.git$/, "").split("/").filter(Boolean).pop() || "";
+      if (repoBase.toLowerCase() !== folderBase.toLowerCase()) continue;
+    }
+
+    if (profileFilter && profileFilter !== ALL_PROFILES) {
+      const resolved = findProfileForRun(r, profiles, projects);
+      if (r.agent_name !== profileFilter && resolved?.id !== profileFilter) continue;
+    }
+
+    return r;
+  }
+  return null;
+}
+
+export function nextProfileFilter(current, profiles = []) {
+  const ids = [
+    ALL_PROFILES,
+    ...(Array.isArray(profiles) ? profiles.map((p) => p?.id).filter(Boolean) : []),
+  ];
+  const idx = ids.indexOf(current);
+  return ids[(idx + 1) % ids.length];
+}
+
+export function formatProfileFilterLabel(filter, profiles = []) {
+  if (!filter || filter === ALL_PROFILES) return "All profiles";
+  return profileLabel(filter, profiles);
+}
 
 export function findModBlockId(node, modName) {
   if (!node || typeof node !== "object") return null;
@@ -537,6 +590,31 @@ export function demoSnapshot() {
       { id: "herdr", name: "Herdr Agent (hc)", hooks: ["plan_review", "plan_build"] },
     ],
   };
+}
+
+export function buildWorkerHeartbeat(allSpaces, runs, workerName = "herdr-local") {
+  const spaceList = Array.isArray(allSpaces) ? allSpaces : [];
+  const seen = new Set();
+  const repos = [];
+  for (const space of spaceList) {
+    const raw = typeof space?.folder === "string" ? space.folder.trim() : "";
+    if (!raw) continue;
+    const segments = raw.replace(/\\/g, "/").replace(/\/+$/, "").split("/").filter(Boolean);
+    if (segments.length === 0) continue;
+    const repo =
+      segments.length >= 2
+        ? `${segments[segments.length - 2]}/${segments[segments.length - 1]}`
+        : segments[0];
+    if (!seen.has(repo)) {
+      seen.add(repo);
+      repos.push(repo);
+    }
+  }
+  const runList = Array.isArray(runs) ? runs : [];
+  const status = runList.some((r) => r?.status === "running") ? "busy" : "online";
+  const name =
+    typeof workerName === "string" && workerName.trim() ? workerName.trim() : "herdr-local";
+  return { name, kind: "herdr", repos, status };
 }
 
 export function stalledReason(run, matchedTerm = null, nowSec = Math.floor(Date.now() / 1000)) {

@@ -351,6 +351,17 @@ const V2_TABLES: &str = "
         started_at INTEGER,
         finished_at INTEGER
     );
+    CREATE TABLE IF NOT EXISTS workers (
+        id TEXT PRIMARY KEY,
+        owner TEXT NOT NULL,
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'herdr',
+        repos_json TEXT NOT NULL DEFAULT '[]',
+        status TEXT NOT NULL DEFAULT 'online',
+        last_seen_at BIGINT NOT NULL,
+        created_at BIGINT NOT NULL,
+        UNIQUE (owner, name)
+    );
 ";
 
 const V2_ISSUE_COLUMNS: &[(&str, &str)] = &[
@@ -559,6 +570,33 @@ pub struct NewAgentType {
     pub extra_args: Vec<String>,
 }
 
+/// Window in seconds during which a worker heartbeat counts as online.
+pub const WORKER_ONLINE_WINDOW_SECS: i64 = 60;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Worker {
+    pub id: String,
+    pub owner: String,
+    pub name: String,
+    pub kind: String,
+    pub repos: Vec<String>,
+    pub status: String,
+    pub last_seen_at: i64,
+    pub created_at: i64,
+    pub online: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkerHeartbeatInput {
+    pub name: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub repos: Vec<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AgentTypePatch {
     pub label: Option<String>,
@@ -753,6 +791,9 @@ impl Store {
         }
         if version < 16 {
             migrate_v16(&mut connection)?;
+        }
+        if version < 17 {
+            migrate_v17(&mut connection)?;
         }
         Ok(Store {
             db: Db::Sqlite(connection),
@@ -2130,6 +2171,140 @@ impl Store {
         }
         Ok(())
     }
+
+    /// Inserts or updates a worker registration for the authenticated owner.
+    pub fn upsert_worker_heartbeat(
+        &self,
+        owner: &str,
+        input: &WorkerHeartbeatInput,
+        now: i64,
+    ) -> Result<Worker, WorkError> {
+        let owner = owner.trim();
+        if owner.is_empty() {
+            return Err(WorkError::Invalid(
+                "worker owner must not be empty".to_string(),
+            ));
+        }
+        let name = input.name.trim();
+        if name.is_empty() {
+            return Err(WorkError::Invalid(
+                "worker name must not be empty".to_string(),
+            ));
+        }
+        let kind = input
+            .kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("herdr");
+        let status = input
+            .status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("online");
+
+        let mut seen = HashSet::new();
+        let mut repos = Vec::new();
+        for raw in &input.repos {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                repos.push(trimmed.to_string());
+            }
+        }
+        let repos_json = encode_string_vec(&repos, "repos")?;
+        let id = new_id("WRK");
+
+        self.db.execute(
+            "INSERT INTO workers (
+                id, owner, name, kind, repos_json, status, last_seen_at, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT (owner, name) DO UPDATE SET
+                kind = excluded.kind,
+                repos_json = excluded.repos_json,
+                status = excluded.status,
+                last_seen_at = excluded.last_seen_at",
+            &[
+                id.as_str().into(),
+                owner.into(),
+                name.into(),
+                kind.into(),
+                repos_json.as_str().into(),
+                status.into(),
+                now.into(),
+                now.into(),
+            ],
+        )?;
+
+        self.db
+            .query_row(
+                "SELECT id, owner, name, kind, repos_json, status, last_seen_at, created_at
+                 FROM workers
+                 WHERE owner = ?1 AND name = ?2",
+                &[owner.into(), name.into()],
+                |row| worker_from_row(row, now),
+            )
+            .map_err(WorkError::from)
+    }
+
+    /// Lists registered workers, optionally scoped to a single owner, ordered by recency then name.
+    pub fn list_workers(&self, owner: Option<&str>, now: i64) -> Result<Vec<Worker>, WorkError> {
+        match owner {
+            Some(owner) => self.db.query_all(
+                "SELECT id, owner, name, kind, repos_json, status, last_seen_at, created_at
+                 FROM workers
+                 WHERE owner = ?1
+                 ORDER BY last_seen_at DESC, name ASC",
+                &[owner.into()],
+                |row| worker_from_row(row, now),
+            ),
+            None => self.db.query_all(
+                "SELECT id, owner, name, kind, repos_json, status, last_seen_at, created_at
+                 FROM workers
+                 ORDER BY last_seen_at DESC, name ASC",
+                &[],
+                |row| worker_from_row(row, now),
+            ),
+        }
+        .map_err(WorkError::from)
+    }
+
+    /// Deletes a worker registration if owned by `owner`.
+    pub fn delete_worker(&self, id: &str, owner: &str) -> Result<(), WorkError> {
+        let existing_owner = self.db.query_opt(
+            "SELECT owner FROM workers WHERE id = ?1",
+            &[id.into()],
+            |row| row.get_string(0),
+        )?;
+        match existing_owner {
+            None => Err(WorkError::NotFound(format!("worker {id}"))),
+            Some(existing) if existing != owner => Err(WorkError::Conflict(format!(
+                "worker {id} is owned by another user"
+            ))),
+            Some(_) => {
+                self.db.execute(
+                    "DELETE FROM workers WHERE id = ?1 AND owner = ?2",
+                    &[id.into(), owner.into()],
+                )?;
+                Ok(())
+            }
+        }
+    }
+}
+
+fn worker_from_row(row: &DbRow, now: i64) -> Result<Worker, DbError> {
+    let last_seen_at = row.get_i64(6)?;
+    Ok(Worker {
+        id: row.get_string(0)?,
+        owner: row.get_string(1)?,
+        name: row.get_string(2)?,
+        kind: row.get_string(3)?,
+        repos: decode_string_vec(row.get_string(4)?, "repos")?,
+        status: row.get_string(5)?,
+        last_seen_at,
+        created_at: row.get_i64(7)?,
+        online: now.saturating_sub(last_seen_at) <= WORKER_ONLINE_WINDOW_SECS,
+    })
 }
 
 fn migrate_v2(connection: &mut Connection) -> Result<(), WorkError> {
@@ -2477,6 +2652,26 @@ fn migrate_v16(connection: &mut Connection) -> Result<(), WorkError> {
            AND id IN ('claude', 'agy', 'pi', 'omp', 'cursor-agent');",
     )?;
     tx.pragma_update(None, "user_version", 16)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn migrate_v17(connection: &mut Connection) -> Result<(), WorkError> {
+    let tx = connection.transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS workers (
+            id TEXT PRIMARY KEY,
+            owner TEXT NOT NULL,
+            name TEXT NOT NULL,
+            kind TEXT NOT NULL DEFAULT 'herdr',
+            repos_json TEXT NOT NULL DEFAULT '[]',
+            status TEXT NOT NULL DEFAULT 'online',
+            last_seen_at BIGINT NOT NULL,
+            created_at BIGINT NOT NULL,
+            UNIQUE (owner, name)
+        );",
+    )?;
+    tx.pragma_update(None, "user_version", 17)?;
     tx.commit()?;
     Ok(())
 }
@@ -3023,8 +3218,9 @@ mod tests {
         // and v13 adds agent_types with seeded built-in defaults,
         // v14 adds projects.build_agent and agent_profiles.default_roles_json,
         // v15 adds projects.auto_advance,
-        // and v16 adds agent_types.print_prompt_flag.
-        assert_eq!(v, 16);
+        // v16 adds agent_types.print_prompt_flag,
+        // and v17 adds workers tracking by owner.
+        assert_eq!(v, 17);
         store.health_check().unwrap();
 
         let issue = store.issue("WORK-old1").unwrap();
@@ -4022,7 +4218,7 @@ mod tests {
             .db()
             .query_row("PRAGMA user_version", &[], |row| row.get_i64(0))
             .unwrap();
-        assert_eq!(v, 16);
+        assert_eq!(v, 17);
 
         let proj = store.project("PRJ-1").unwrap();
         assert_eq!(proj.build_agent, None);
@@ -4126,5 +4322,114 @@ mod tests {
         assert!(!p1_updated.is_default_review);
         assert!(p1_updated.is_default_build);
         assert!(!store.agent_profile(&p2.id).unwrap().is_default_build);
+    }
+
+    #[test]
+    fn workers_upsert_scope_online_and_delete() {
+        let store = Store::in_memory().unwrap();
+
+        let created = store
+            .upsert_worker_heartbeat(
+                "alice",
+                &WorkerHeartbeatInput {
+                    name: "  macbook-pro  ".to_string(),
+                    kind: None,
+                    repos: vec![
+                        "org/repo-a".to_string(),
+                        "  ".to_string(),
+                        "org/repo-a".to_string(),
+                        "org/repo-b".to_string(),
+                    ],
+                    status: None,
+                },
+                1000,
+            )
+            .unwrap();
+        assert!(created.id.starts_with("WRK-"));
+        assert_eq!(created.owner, "alice");
+        assert_eq!(created.name, "macbook-pro");
+        assert_eq!(created.kind, "herdr");
+        assert_eq!(created.status, "online");
+        assert_eq!(
+            created.repos,
+            vec!["org/repo-a".to_string(), "org/repo-b".to_string()]
+        );
+        assert_eq!(created.created_at, 1000);
+        assert_eq!(created.last_seen_at, 1000);
+        assert!(created.online);
+
+        // Idempotent upsert preserves id and created_at while updating fields.
+        let updated = store
+            .upsert_worker_heartbeat(
+                "alice",
+                &WorkerHeartbeatInput {
+                    name: "macbook-pro".to_string(),
+                    kind: Some("cli".to_string()),
+                    repos: vec!["org/repo-c".to_string()],
+                    status: Some("busy".to_string()),
+                },
+                1045,
+            )
+            .unwrap();
+        assert_eq!(updated.id, created.id);
+        assert_eq!(updated.created_at, 1000);
+        assert_eq!(updated.last_seen_at, 1045);
+        assert_eq!(updated.kind, "cli");
+        assert_eq!(updated.status, "busy");
+        assert_eq!(updated.repos, vec!["org/repo-c".to_string()]);
+
+        // Same worker name under another owner gets a distinct row.
+        let bob = store
+            .upsert_worker_heartbeat(
+                "bob",
+                &WorkerHeartbeatInput {
+                    name: "macbook-pro".to_string(),
+                    ..WorkerHeartbeatInput::default()
+                },
+                1020,
+            )
+            .unwrap();
+        assert_ne!(bob.id, created.id);
+        assert_eq!(bob.owner, "bob");
+
+        // Owner scoping and online threshold (60s).
+        let alice_only = store.list_workers(Some("alice"), 1105).unwrap();
+        assert_eq!(alice_only.len(), 1);
+        assert_eq!(alice_only[0].id, created.id);
+        assert!(alice_only[0].online); // 1105 - 1045 == 60
+
+        let alice_stale = store.list_workers(Some("alice"), 1106).unwrap();
+        assert!(!alice_stale[0].online); // 1106 - 1045 == 61
+
+        let all = store.list_workers(None, 1100).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].owner, "alice"); // 1045 > 1020
+        assert_eq!(all[1].owner, "bob");
+        assert!(!all[1].online); // 1100 - 1020 == 80
+
+        // Blank name rejected.
+        assert!(matches!(
+            store.upsert_worker_heartbeat(
+                "alice",
+                &WorkerHeartbeatInput {
+                    name: "   ".to_string(),
+                    ..WorkerHeartbeatInput::default()
+                },
+                1100,
+            ),
+            Err(WorkError::Invalid(_))
+        ));
+
+        // Delete ownership check.
+        assert!(matches!(
+            store.delete_worker(&created.id, "bob"),
+            Err(WorkError::Conflict(_))
+        ));
+        assert!(matches!(
+            store.delete_worker("WRK-missing", "alice"),
+            Err(WorkError::NotFound(_))
+        ));
+        store.delete_worker(&created.id, "alice").unwrap();
+        assert!(store.list_workers(Some("alice"), 1100).unwrap().is_empty());
     }
 }

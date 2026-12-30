@@ -965,6 +965,19 @@ fn handle_tools_list() -> Value {
             }),
         ),
         tool_def(
+            "claim_run",
+            "Claim a specific queued run (or expired running run) by ID for a lease so you can finish it with `finish_run`.",
+            false,
+            json!({
+                "type": "object",
+                "required": ["run_id"],
+                "properties": {
+                    "run_id": { "type": "string", "description": "Run ID to claim (e.g. RUN-...)." },
+                    "lease_seconds": { "type": "integer", "description": "Lease duration in seconds (default 300)." }
+                }
+            }),
+        ),
+        tool_def(
             "finish_run",
             "Finish an active run held by the calling agent, reporting outcome, optional comment/error, and token usage/cost.",
             false,
@@ -1567,6 +1580,15 @@ fn dispatch_tool(
                 "archived": issues.len(),
                 "issues": issues,
             }))
+        }
+        "claim_run" => {
+            let run_id = req_str(args, "run_id")?;
+            let lease_secs = opt_i64(args, "lease_seconds")?
+                .unwrap_or(crate::http::DEFAULT_LEASE_SECS)
+                .clamp(1, crate::http::MAX_LEASE_SECS);
+            let run = automation::claim_run_by_id(store, run_id, agent, lease_secs, now)
+                .map_err(err_text)?;
+            serde_json::to_value(run).map_err(err_text)
         }
         "finish_run" => {
             let run_id = req_str(args, "run_id")?;
@@ -2402,6 +2424,7 @@ mod tests {
             "start_workflow",
             "signal_workflow_run",
             "next_run",
+            "claim_run",
             "finish_run",
             "archive_project",
             "archive_issue",
@@ -2417,7 +2440,7 @@ mod tests {
         ] {
             assert!(names.contains(expected), "missing tool {expected}");
         }
-        assert_eq!(tools.len(), 44);
+        assert_eq!(tools.len(), 45);
 
         // create_plan
         let (is_err, created) = call_tool(
