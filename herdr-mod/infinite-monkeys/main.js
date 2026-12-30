@@ -17,20 +17,15 @@ import { View, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import {
   applySnapshot,
-  approvalLabel,
   buildHcLaunchArgs,
-  buildReviewRequest,
   createInitialState,
   demoSnapshot,
   describeRun,
   findModBlockId,
   findProfileForRun,
   findTerminalForRun,
-  formatProfileBadge,
   groupRuns,
-  isRiskyProfile,
   normalizeServerUrl,
-  profileLabel,
   summarizeCounts,
 } from "./model.js";
 
@@ -106,7 +101,7 @@ export default class InfiniteMonkeysMod extends View {
     this.timerStarted = false;
     this.launchedByRunId = {};
     this.lastLaunchedTerminal = null;
-    this.showCanceled = false;
+    this.showHistory = false;
   }
 
   init(_props, cx) {
@@ -145,16 +140,15 @@ export default class InfiniteMonkeysMod extends View {
     cx.spawn(async (spawnCx) => {
       try {
         const opts = { token: this.token };
-        const [projects, runs, profiles, plugins, agentTypes] = await Promise.all([
+        const [projects, runs, profiles, agentTypes] = await Promise.all([
           fetchJson(`${base}/projects`, opts),
           fetchJson(`${base}/runs?limit=40`, opts),
           fetchJson(`${base}/agent-profiles`, opts).catch(() => []),
-          fetchJson(`${base}/plugins`, opts).catch(() => []),
           fetchJson(`${base}/agent-types`, opts).catch(() => []),
         ]);
         this.state = applySnapshot(
           this.state,
-          { projects, runs, profiles, plugins, agentTypes },
+          { projects, runs, profiles, plugins: [], agentTypes },
           { seq, startedAtMutation },
         );
       } catch (err) {
@@ -163,122 +157,6 @@ export default class InfiniteMonkeysMod extends View {
         }
       } finally {
         this.inFlight = false;
-        spawnCx.notify();
-      }
-    });
-  }
-
-  submitReview(cx, project, status) {
-    if (this.demo) {
-      const updated = this.state.projects.map((p) =>
-        p.id === project.id ? { ...p, approval_status: status } : p,
-      );
-      this.state = {
-        ...this.state,
-        projects: updated,
-        notice: `Demo: marked ${project.name} as ${approvalLabel(status)}.`,
-      };
-      cx.notify();
-      return;
-    }
-
-    const base = this.state.serverUrl;
-    this.state = { ...this.state, mutationSeq: this.state.mutationSeq + 1, error: null };
-    const body = buildReviewRequest({
-      status,
-      baseSpecVersion: project.spec_version,
-    });
-    cx.spawn(async (spawnCx) => {
-      try {
-        await fetchJson(`${base}/projects/${encodeURIComponent(project.id)}/reviews`, {
-          method: "POST",
-          token: this.token,
-          body,
-        });
-        const updated = this.state.projects.map((p) =>
-          p.id === project.id ? { ...p, approval_status: status } : p,
-        );
-        this.state = {
-          ...this.state,
-          projects: updated,
-          mutationSeq: this.state.mutationSeq + 1,
-          notice: `${project.name}: ${approvalLabel(status)}.`,
-        };
-        this.poll(spawnCx, true);
-      } catch (err) {
-        this.state = { ...this.state, error: String(err?.message || err) };
-      } finally {
-        spawnCx.notify();
-      }
-    });
-  }
-
-  startBuild(cx, project) {
-    if (this.demo) {
-      this.state = {
-        ...this.state,
-        notice: `Demo: started build for ${project.name}.`,
-      };
-      cx.notify();
-      return;
-    }
-
-    const base = this.state.serverUrl;
-    this.state = { ...this.state, mutationSeq: this.state.mutationSeq + 1, error: null };
-    cx.spawn(async (spawnCx) => {
-      try {
-        await fetchJson(`${base}/projects/${encodeURIComponent(project.id)}/build`, {
-          method: "POST",
-          token: this.token,
-        });
-        this.state = {
-          ...this.state,
-          mutationSeq: this.state.mutationSeq + 1,
-          notice: `Started build for ${project.name}.`,
-        };
-        this.poll(spawnCx, true);
-      } catch (err) {
-        this.state = { ...this.state, error: String(err?.message || err) };
-      } finally {
-        spawnCx.notify();
-      }
-    });
-  }
-
-  assignProfile(cx, project, profileId, field) {
-    const targetField =
-      field || (project.approval_status === "approved" ? "build_agent" : "review_agent");
-    if (this.demo) {
-      const updated = this.state.projects.map((p) =>
-        p.id === project.id ? { ...p, [targetField]: profileId || null } : p,
-      );
-      this.state = { ...this.state, projects: updated, selectedProfileId: profileId };
-      cx.notify();
-      return;
-    }
-    const base = this.state.serverUrl;
-    this.state = { ...this.state, mutationSeq: this.state.mutationSeq + 1, error: null };
-    cx.spawn(async (spawnCx) => {
-      try {
-        await fetchJson(`${base}/projects/${encodeURIComponent(project.id)}`, {
-          method: "PATCH",
-          token: this.token,
-          body: { [targetField]: profileId || null },
-        });
-        const updated = this.state.projects.map((p) =>
-          p.id === project.id ? { ...p, [targetField]: profileId || null } : p,
-        );
-        this.state = {
-          ...this.state,
-          projects: updated,
-          mutationSeq: this.state.mutationSeq + 1,
-          selectedProfileId: profileId,
-          notice: `Assigned ${profileId || "none"} as ${targetField === "build_agent" ? "build" : "review"} agent for ${project.name}.`,
-        };
-        this.poll(spawnCx, true);
-      } catch (err) {
-        this.state = { ...this.state, error: String(err?.message || err) };
-      } finally {
         spawnCx.notify();
       }
     });
@@ -310,7 +188,7 @@ export default class InfiniteMonkeysMod extends View {
     cx.spawn(async (spawnCx) => {
       try {
         let review = null;
-        if (targetRun.trigger_kind === "plan_review" && targetRun.project_id) {
+        if (targetRun.project_id && targetRun.trigger_kind === "plan_review") {
           review = await fetchJson(
             `${base}/projects/${encodeURIComponent(targetRun.project_id)}/reviews`,
             { token: this.token },
@@ -337,7 +215,7 @@ export default class InfiniteMonkeysMod extends View {
         this.state = {
           ...this.state,
           error: null,
-          notice: `Launched ${labelText}${where} for ${targetRun.id}.`,
+          notice: `Launched ${labelText}${where}.`,
         };
       } catch (err) {
         this.state = { ...this.state, error: String(err?.message || err), notice: null };
@@ -403,9 +281,11 @@ export default class InfiniteMonkeysMod extends View {
     const t = theme();
     const p = props() ?? {};
     const t0 = Date.now();
+    const liveTerminals = checking() ? [] : terminals();
     const counts = summarizeCounts(this.state.projects, this.state.runs);
-    const activeProject =
-      this.state.projects.find((item) => item.id === this.state.selectedProjectId) ?? null;
+    const liveCount = liveTerminals.filter(
+      (term) => term?.state === "live" && term?.labels?.["monkeys.run_id"],
+    ).length;
 
     const header = h_flex()
       .items_center()
@@ -418,11 +298,9 @@ export default class InfiniteMonkeysMod extends View {
       .child(
         v_flex()
           .gap(1)
-          .child(label("Infinite Monkeys").text_color(t.foreground).text_sm().font_semibold())
+          .child(label("Monkeys Runner").text_color(t.foreground).text_sm().font_semibold())
           .child(
-            label(
-              `${counts.plans} plans · ${counts.waitingReview} review · ${counts.running} running · ${counts.queued} queued`,
-            )
+            label(`${counts.queued} queued · ${counts.running} running · ${liveCount} live`)
               .text_color(t.muted)
               .text_xs(),
           ),
@@ -439,7 +317,7 @@ export default class InfiniteMonkeysMod extends View {
               .bg(t.surface)
               .border(1)
               .border_color(t.border)
-              .on_click((_, clickCx) => this.poll(clickCx)),
+              .on_click((_, clickCx) => this.poll(clickCx, true)),
           )
           .child(
             actionBtn()
@@ -520,193 +398,24 @@ export default class InfiniteMonkeysMod extends View {
       );
     }
 
-    const planRows = v_flex().gap(6);
-    for (const proj of this.state.projects) {
-      if (Date.now() - t0 > RENDER_BUDGET_MS) break;
-      const selected = proj.id === this.state.selectedProjectId;
-      const badgeColor =
-        proj.approval_status === "approved"
-          ? t.done
-          : proj.approval_status === "changes_requested"
-            ? t.blocked
-            : t.muted;
-      planRows.child(
-        div()
-          .px(10)
-          .py(8)
-          .rounded(6)
-          .bg(selected ? t.selected : t.surface)
-          .border(1)
-          .border_color(selected ? t.accent : t.border)
-          .on_click((_, clickCx) => {
-            this.state = { ...this.state, selectedProjectId: proj.id };
-            clickCx.notify();
-          })
-          .child(
-            v_flex()
-              .gap(3)
-              .child(
-                h_flex()
-                  .justify_between()
-                  .items_center()
-                  .child(label(proj.name).text_sm().text_color(t.foreground).font_medium())
-                  .child(label(`v${proj.spec_version ?? 1}`).text_xs().text_color(t.dim)),
-              )
-              .child(
-                h_flex()
-                  .justify_between()
-                  .items_center()
-                  .child(label(approvalLabel(proj.approval_status)).text_xs().text_color(badgeColor))
-                  .child(
-                    label(
-                      profileLabel(
-                        proj.approval_status === "approved"
-                          ? proj.build_agent
-                          : proj.review_agent,
-                        this.state.profiles,
-                      ),
-                    )
-                      .text_xs()
-                      .text_color(t.muted),
-                  ),
-              ),
-          ),
-      );
-    }
-
-    const detail = v_flex().gap(8);
-    if (activeProject) {
-      const isApproved = activeProject.approval_status === "approved";
-      const profileField = isApproved ? "build_agent" : "review_agent";
-      const actionRow = isApproved
-        ? h_flex()
-            .gap(6)
-            .child(
-              actionBtn()
-                .child(label("Start Build").text_xs().text_color(t.accent_foreground))
-                .px(10)
-                .py(4)
-                .rounded(5)
-                .bg(t.done)
-                .on_click((_, clickCx) => this.startBuild(clickCx, activeProject)),
-            )
-            .child(
-              actionBtn()
-                .child(label("Request Changes").text_xs().text_color(t.muted))
-                .px(10)
-                .py(4)
-                .rounded(5)
-                .bg(t.surface)
-                .border(1)
-                .border_color(t.border)
-                .on_click((_, clickCx) =>
-                  this.submitReview(clickCx, activeProject, "changes_requested"),
-                ),
-            )
-        : h_flex()
-            .gap(6)
-            .child(
-              actionBtn()
-                .child(label("Approve").text_xs().text_color(t.accent_foreground))
-                .px(10)
-                .py(4)
-                .rounded(5)
-                .bg(t.done)
-                .on_click((_, clickCx) =>
-                  this.submitReview(clickCx, activeProject, "approved"),
-                ),
-            )
-            .child(
-              actionBtn()
-                .child(label("Request Changes").text_xs().text_color(t.accent_foreground))
-                .px(10)
-                .py(4)
-                .rounded(5)
-                .bg(t.blocked)
-                .on_click((_, clickCx) =>
-                  this.submitReview(clickCx, activeProject, "changes_requested"),
-                ),
-            );
-
-      detail.child(
-        div()
-          .p(10)
-          .rounded(6)
-          .bg(t.raised)
-          .border(1)
-          .border_color(t.border)
-          .child(
-            v_flex()
-              .gap(8)
-              .child(
-                label(`Selected: ${activeProject.name} (${activeProject.id})`)
-                  .text_xs()
-                  .text_color(t.foreground)
-                  .font_semibold(),
-              )
-              .child(actionRow),
-          ),
-      );
-
-      if (this.state.profiles.length > 0 && Date.now() - t0 <= RENDER_BUDGET_MS) {
-        const profileList = v_flex().gap(4);
-        profileList.child(
-          label(isApproved ? "Build Agent Profiles" : "Review Agent Profiles")
-            .text_xs()
-            .text_color(t.muted)
-            .font_semibold(),
-        );
-        for (const profile of this.state.profiles) {
-          if (Date.now() - t0 > RENDER_BUDGET_MS) break;
-          const assigned = activeProject[profileField] === profile.id;
-          const risky = isRiskyProfile(profile);
-          profileList.child(
-            actionBtn()
-              .px(8)
-              .py(6)
-              .rounded(5)
-              .bg(assigned ? t.selected : t.surface)
-              .border(1)
-              .border_color(risky ? t.blocked : assigned ? t.accent : t.border)
-              .on_click((_, clickCx) =>
-                this.assignProfile(clickCx, activeProject, profile.id, profileField),
-              )
-              .child(
-                h_flex()
-                  .justify_between()
-                  .items_center()
-                  .child(
-                    label(formatProfileBadge(profile))
-                      .text_xs()
-                      .text_color(risky ? t.blocked : t.foreground),
-                  )
-                  .child(
-                    label(assigned ? "assigned" : "assign")
-                      .text_xs()
-                      .text_color(assigned ? t.accent : t.dim),
-                  ),
-              ),
-          );
-        }
-        detail.child(profileList);
-      }
-    }
-
-    const liveTerminals = checking() ? [] : terminals();
-    const visibleRuns = this.showCanceled
+    const isActiveRun = (r) => r.status === "queued" || r.status === "running";
+    const historyCount = this.state.runs.filter((r) => !isActiveRun(r)).length;
+    const visibleRuns = this.showHistory
       ? this.state.runs
-      : this.state.runs.filter((r) => r.status !== "canceled");
-    const canceledCount =
-      this.state.runs.length - this.state.runs.filter((r) => r.status !== "canceled").length;
+      : this.state.runs.filter((r) => {
+          if (isActiveRun(r)) return true;
+          const term = findTerminalForRun(r, liveTerminals);
+          return Boolean(term && term.state === "live");
+        });
     const { planReviews, buildRuns } = groupRuns(visibleRuns);
 
-    const renderRunRow = (r) => {
+    const renderRunRow = (r, isBuildGroup) => {
       const info = describeRun(r, this.state.projects, this.state.profiles);
       const matchedTerm = findTerminalForRun(r, liveTerminals);
       const termAddr = matchedTerm?.address || this.launchedByRunId[r.id] || null;
       const termStatus = matchedTerm?.status || matchedTerm?.state || null;
       const termIsLive = matchedTerm ? matchedTerm.state === "live" : Boolean(termAddr);
-      const isPlanBuild = r.trigger_kind === "plan_build";
+      const isPlanBuild = isBuildGroup && r.trigger_kind === "plan_build";
       const statusColor =
         r.status === "running"
           ? t.working
@@ -718,6 +427,7 @@ export default class InfiniteMonkeysMod extends View {
       const canLaunch = r.status === "queued" || r.status === "failed";
       const canCancel = r.status === "queued" || r.status === "running";
       const rightControls = h_flex().gap(5).items_center();
+
       if (termAddr) {
         rightControls.child(
           actionBtn()
@@ -775,7 +485,7 @@ export default class InfiniteMonkeysMod extends View {
       if (canLaunch) {
         rightControls.child(
           actionBtn()
-            .px(7)
+            .px(8)
             .py(2)
             .rounded(4)
             .bg(t.accent)
@@ -783,14 +493,15 @@ export default class InfiniteMonkeysMod extends View {
             .child(label(termAddr ? "Re-launch" : "Launch").text_xs().text_color(t.accent_foreground)),
         );
       }
+
       const rowBody = v_flex()
-        .gap(3)
+        .gap(4)
         .child(
           h_flex()
             .justify_between()
             .items_center()
             .gap(6)
-            .child(label(info.title).text_xs().text_color(t.foreground).font_medium())
+            .child(label(info.title).text_xs().text_color(t.foreground).font_semibold())
             .child(label(r.status).text_xs().text_color(statusColor)),
         )
         .child(
@@ -798,7 +509,7 @@ export default class InfiniteMonkeysMod extends View {
             .justify_between()
             .items_center()
             .gap(6)
-            .child(label(info.subtitle).text_xs().text_color(isPlanBuild ? t.foreground : t.muted))
+            .child(label(info.subtitle).text_xs().text_color(t.muted))
             .child(rightControls),
         );
       if (info.detail) {
@@ -809,8 +520,8 @@ export default class InfiniteMonkeysMod extends View {
         );
       }
       return div()
-        .px(9)
-        .py(7)
+        .px(10)
+        .py(8)
         .rounded(6)
         .bg(isPlanBuild ? t.raised : t.surface)
         .border(1)
@@ -818,73 +529,97 @@ export default class InfiniteMonkeysMod extends View {
         .child(rowBody);
     };
 
-    const runRows = v_flex().gap(8);
-    const runsHeader = h_flex().justify_between().items_center();
-    runsHeader.child(label("Recent Runs").text_xs().text_color(t.muted).font_semibold());
-    if (canceledCount > 0) {
-      runsHeader.child(
-        actionBtn()
-          .px(6)
-          .py(2)
-          .rounded(4)
-          .bg(t.surface)
-          .border(1)
-          .border_color(t.border)
-          .on_click((_, clickCx) => {
-            this.showCanceled = !this.showCanceled;
-            clickCx.notify();
-          })
-          .child(
-            label(this.showCanceled ? "Hide canceled" : `Show canceled (${canceledCount})`)
-              .text_xs()
-              .text_color(t.dim),
-          ),
-      );
-    }
-    runRows.child(runsHeader);
-
-    const reviewSection = v_flex().gap(6);
-    reviewSection.child(
-      label(`Plan Reviews (${planReviews.length})`).text_xs().text_color(t.muted).font_semibold(),
-    );
-    if (planReviews.length === 0) {
-      reviewSection.child(label("No plan review runs.").text_xs().text_color(t.dim));
-    } else {
-      for (const r of planReviews.slice(0, 8)) {
-        if (Date.now() - t0 > RENDER_BUDGET_MS) break;
-        reviewSection.child(renderRunRow(r));
-      }
-    }
-    runRows.child(reviewSection);
+    const body = v_flex().flex_1().p(12).gap(14).overflow_y_scroll();
 
     const buildSection = v_flex().gap(6);
     buildSection.child(
-      label(`Build Runs (${buildRuns.length})`).text_xs().text_color(t.muted).font_semibold(),
+      h_flex()
+        .justify_between()
+        .items_center()
+        .child(label(`Build Runs (${buildRuns.length})`).text_xs().text_color(t.foreground).font_semibold())
+        .child(label("Active Space cwd").text_xs().text_color(t.dim)),
     );
     if (buildRuns.length === 0) {
-      buildSection.child(label("No build runs.").text_xs().text_color(t.dim));
+      buildSection.child(
+        div()
+          .px(10)
+          .py(10)
+          .rounded(6)
+          .bg(t.surface)
+          .border(1)
+          .border_color(t.border)
+          .child(
+            label("No queued build runs. Start a build from Infinite Monkeys.")
+              .text_xs()
+              .text_color(t.muted),
+          ),
+      );
     } else {
-      for (const r of buildRuns.slice(0, 8)) {
+      for (const r of buildRuns.slice(0, 12)) {
         if (Date.now() - t0 > RENDER_BUDGET_MS) break;
-        buildSection.child(renderRunRow(r));
+        buildSection.child(renderRunRow(r, true));
       }
     }
-    runRows.child(buildSection);
+    body.child(buildSection);
+
+    const reviewSection = v_flex().gap(6);
+    reviewSection.child(
+      label(`Plan Reviews (${planReviews.length})`).text_xs().text_color(t.foreground).font_semibold(),
+    );
+    if (planReviews.length === 0) {
+      reviewSection.child(
+        div()
+          .px(10)
+          .py(10)
+          .rounded(6)
+          .bg(t.surface)
+          .border(1)
+          .border_color(t.border)
+          .child(label("No pending plan reviews.").text_xs().text_color(t.muted)),
+      );
+    } else {
+      for (const r of planReviews.slice(0, 8)) {
+        if (Date.now() - t0 > RENDER_BUDGET_MS) break;
+        reviewSection.child(renderRunRow(r, false));
+      }
+    }
+    body.child(reviewSection);
+
+    if (historyCount > 0) {
+      body.child(
+        h_flex()
+          .justify_center()
+          .pt(2)
+          .child(
+            actionBtn()
+              .px(10)
+              .py(4)
+              .rounded(5)
+              .bg(t.surface)
+              .border(1)
+              .border_color(t.border)
+              .on_click((_, clickCx) => {
+                this.showHistory = !this.showHistory;
+                clickCx.notify();
+              })
+              .child(
+                label(
+                  this.showHistory
+                    ? "Hide completed / failed / canceled"
+                    : `Show history (${historyCount})`,
+                )
+                  .text_xs()
+                  .text_color(t.muted),
+              ),
+          ),
+      );
+    }
 
     return v_flex()
       .size_full()
       .bg(t.background)
       .child(header)
       .child(banners)
-      .child(
-        v_flex()
-          .flex_1()
-          .p(12)
-          .gap(12)
-          .overflow_y_scroll()
-          .child(planRows)
-          .child(detail)
-          .child(runRows),
-      );
+      .child(body);
   }
 }
