@@ -24,6 +24,7 @@ import {
   parseCurlResponse,
   profileLabel,
   resolveSpaceForProject,
+  stalledReason,
   summarizeCounts,
 } from "./model.js";
 
@@ -505,5 +506,22 @@ test("isLiveTerminalForRun ignores finished terminals", () => {
       { address: "t2", state: "live", labels: { "monkeys.run_id": "RUN-42" } },
     ])?.address,
     "t2",
+  );
+});
+
+test("stalledReason flags expired leases, non-zero exits, and idle live terminals", () => {
+  assert.equal(stalledReason({ status: "queued", lease_until: 10 }, null, 20), null);
+  assert.equal(stalledReason({ status: "running", lease_until: 10 }, null, 20), "lease expired");
+  assert.equal(
+    stalledReason({ status: "running", lease_until: 999 }, { state: "finished", exit_code: 1 }, 20),
+    "terminal exited (1)",
+  );
+  assert.equal(
+    stalledReason({ status: "running", lease_until: 999 }, { state: "live", status: "idle" }, 20),
+    "terminal idle",
+  );
+  assert.equal(
+    stalledReason({ status: "running", lease_until: 999 }, { state: "live", status: "working" }, 20),
+    null,
   );
 });

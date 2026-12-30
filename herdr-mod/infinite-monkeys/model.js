@@ -538,3 +538,17 @@ export function demoSnapshot() {
     ],
   };
 }
+
+export function stalledReason(run, matchedTerm = null, nowSec = Math.floor(Date.now() / 1000)) {
+  if (!run || run.status !== "running") return null;
+  if (matchedTerm && matchedTerm.state === "finished" && matchedTerm.exit_code !== 0) {
+    return `terminal exited (${matchedTerm.exit_code ?? "?"})`;
+  }
+  if (run.lease_until && run.lease_until <= nowSec) {
+    return "lease expired";
+  }
+  if (matchedTerm && matchedTerm.state === "live" && matchedTerm.status === "idle") {
+    return "terminal idle";
+  }
+  return null;
+}

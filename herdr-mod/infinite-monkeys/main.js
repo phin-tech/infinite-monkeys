@@ -31,6 +31,7 @@ import {
   normalizeServerUrl,
   parseCurlResponse,
   resolveSpaceForProject,
+  stalledReason,
   summarizeCounts,
 } from "./model.js";
 
@@ -597,15 +598,18 @@ export default class InfiniteMonkeysMod extends View {
       const termStatus = matchedTerm?.status || matchedTerm?.state || null;
       const termIsLive = matchedTerm ? matchedTerm.state === "live" : Boolean(termAddr);
       const isPlanBuild = isBuildGroup && r.trigger_kind === "plan_build";
-      const statusColor =
-        r.status === "running"
+      const stalled = stalledReason(r, matchedTerm);
+      const statusLabel = stalled ? `stalled · ${stalled}` : r.status;
+      const statusColor = stalled
+        ? t.blocked
+        : r.status === "running"
           ? t.working
           : r.status === "failed"
             ? t.blocked
             : r.status === "completed"
               ? t.done
               : t.muted;
-      const canLaunch = r.status === "queued" || r.status === "failed";
+      const canLaunch = r.status === "queued" || r.status === "failed" || Boolean(stalled);
       const canCancel = r.status === "queued" || r.status === "running";
       const rightControls = h_flex().gap(5).items_center();
 
@@ -683,7 +687,7 @@ export default class InfiniteMonkeysMod extends View {
             .items_center()
             .gap(6)
             .child(label(info.title).text_xs().text_color(t.foreground).font_semibold())
-            .child(label(r.status).text_xs().text_color(statusColor)),
+            .child(label(statusLabel).text_xs().text_color(statusColor)),
         )
         .child(
           h_flex()
@@ -706,7 +710,7 @@ export default class InfiniteMonkeysMod extends View {
         .rounded(6)
         .bg(isPlanBuild ? t.raised : t.surface)
         .border(1)
-        .border_color(isPlanBuild ? t.accent : t.border)
+        .border_color(stalled ? t.blocked : isPlanBuild ? t.accent : t.border)
         .child(rowBody);
     };
 
