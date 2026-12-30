@@ -11,10 +11,11 @@ use serde_json::{Map, Value, json};
 use crate::automation::{self, FinishRunInput, ScheduleInput};
 use crate::checklist;
 use crate::plan::{
-    self, AddStepsInput, CompleteStepInput, CreatePlanInput, ResolveSpecCommentInput, ReviewRequest,
+    self, AddStepsInput, CompleteStepInput, CreatePlanInput, ResolveSpecCommentInput,
+    ReviewRequest, StartBuildRequest,
 };
 use crate::state::{ApprovalStatus, IssueState, LinkKind, RunOutcome, RunStatus};
-use crate::store::{Issue, IssueDraft, IssuePatch, Store, WorkError};
+use crate::store::{Issue, IssueDraft, IssuePatch, ProjectPatch, Store, WorkError};
 use crate::webhooks::{self, WebhookInput};
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -353,6 +354,26 @@ fn handle_tools_list() -> Value {
                 },
             }),
         ),
+        tool_def(
+            "list_agent_profiles",
+            "List all configured agent profiles.",
+            true,
+            json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false,
+            }),
+        ),
+        tool_def(
+            "list_agent_types",
+            "List all configured agent types.",
+            true,
+            json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false,
+            }),
+        ),
         // Mutating tools
         tool_def(
             "create_plan",
@@ -458,6 +479,39 @@ fn handle_tools_list() -> Value {
                         "description": "Approval decision (default 'approved').",
                     },
                     "note": { "type": "string", "description": "Optional review note." },
+                },
+                "required": ["project"],
+            }),
+        ),
+        tool_def(
+            "update_plan",
+            "Patch a project's metadata fields (name, summary, repo, default_branch, review_agent, build_agent).",
+            false,
+            json!({
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "Project id (e.g. PRJ-...)." },
+                    "name": { "type": "string", "description": "Updated project name." },
+                    "summary": { "type": "string", "description": "Updated project summary." },
+                    "repo": { "type": "string", "description": "Repository (e.g. 'owner/repo' or URL)." },
+                    "default_branch": { "type": "string", "description": "Default branch for the repository." },
+                    "review_agent": { "type": ["string", "null"], "description": "Agent profile id for plan review (null to clear)." },
+                    "build_agent": { "type": ["string", "null"], "description": "Agent profile id for builds (null to clear)." },
+                },
+                "required": ["project"],
+            }),
+        ),
+        tool_def(
+            "start_build",
+            "Explicitly enqueue a plan_build run for an approved project.",
+            false,
+            json!({
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "Project id (e.g. PRJ-...)." },
+                    "agent_name": { "type": "string", "description": "Optional agent profile override." },
+                    "issue_id": { "type": "string", "description": "Optional issue id to scope the build run to." },
+                    "prompt": { "type": "string", "description": "Optional custom build prompt." },
                 },
                 "required": ["project"],
             }),
@@ -939,6 +993,8 @@ fn is_read_only_tool(name: &str) -> bool {
             | "list_workflows"
             | "list_workflow_runs"
             | "list_webhooks"
+            | "list_agent_profiles"
+            | "list_agent_types"
             | "get_plan_review"
             | "wait_for_plan_review"
     )
@@ -966,7 +1022,11 @@ fn handle_tools_call(
 
     match dispatch_tool(store, agent, name, &args, now, webhooks) {
         Ok(value) => {
-            *mutated = !is_read_only_tool(name);
+            *mutated = if name == "start_build" {
+                value.get("already_queued").and_then(Value::as_bool) != Some(true)
+            } else {
+                !is_read_only_tool(name)
+            };
             Ok(tool_ok(&value))
         }
         Err(message) => Ok(tool_error(message)),
@@ -1120,6 +1180,14 @@ fn dispatch_tool(
             let runs = automation::list_runs(store, run_agent, status, limit).map_err(err_text)?;
             Ok(json!({ "runs": runs }))
         }
+        "list_agent_profiles" => {
+            let profiles = store.list_agent_profiles().map_err(err_text)?;
+            Ok(json!({ "agent_profiles": profiles }))
+        }
+        "list_agent_types" => {
+            let types = store.list_agent_types().map_err(err_text)?;
+            Ok(json!({ "agent_types": types }))
+        }
         // Mutating tools
         "create_plan" => {
             let input: CreatePlanInput =
@@ -1158,6 +1226,23 @@ fn dispatch_tool(
             let mut value = serde_json::to_value(result.project).map_err(err_text)?;
             attach_triggered_runs(&mut value, triggered)?;
             Ok(value)
+        }
+        "update_plan" => {
+            let project_id = req_str(args, "project")?;
+            let patch: ProjectPatch =
+                serde_json::from_value(args.clone()).map_err(|e| format!("bad arguments: {e}"))?;
+            let project = store
+                .update_project_by(project_id, &patch, agent, now)
+                .map_err(err_text)?;
+            serde_json::to_value(project).map_err(err_text)
+        }
+        "start_build" => {
+            let project_id = req_str(args, "project")?;
+            let req: StartBuildRequest =
+                serde_json::from_value(args.clone()).map_err(|e| format!("bad arguments: {e}"))?;
+            let result =
+                plan::start_build(store, project_id, &req, agent, now).map_err(err_text)?;
+            serde_json::to_value(result).map_err(err_text)
         }
         "get_plan_review" => {
             let project_id = req_str(args, "project")?;
@@ -2293,10 +2378,14 @@ mod tests {
             "submit_plan_spec",
             "resolve_spec_comment",
             "wait_for_plan_review",
+            "update_plan",
+            "start_build",
+            "list_agent_profiles",
+            "list_agent_types",
         ] {
             assert!(names.contains(expected), "missing tool {expected}");
         }
-        assert_eq!(tools.len(), 39);
+        assert_eq!(tools.len(), 43);
 
         // create_plan
         let (is_err, created) = call_tool(
@@ -2844,5 +2933,86 @@ mod tests {
         let text = issue_md["result"]["contents"][0]["text"].as_str().unwrap();
         assert!(text.contains("- **Repo:** phin-tech/infinite-monkeys"));
         assert!(text.contains("- **Default branch:** develop"));
+    }
+
+    #[test]
+    fn mcp_update_plan_profiles_types_and_start_build() {
+        let store = Store::in_memory().unwrap();
+
+        let (is_err, profiles) = call_tool(&store, "reader", "list_agent_profiles", json!({}));
+        assert!(!is_err, "list_agent_profiles failed: {profiles}");
+        assert!(profiles["agent_profiles"].is_array());
+
+        let (is_err, types) = call_tool(&store, "reader", "list_agent_types", json!({}));
+        assert!(!is_err, "list_agent_types failed: {types}");
+        assert!(types["agent_types"].is_array());
+
+        let (is_err, created) = call_tool(
+            &store,
+            "planner",
+            "create_plan",
+            json!({
+                "name": "Build MCP Plan",
+                "issues": [{ "ref": "i1", "title": "Build step" }],
+            }),
+        );
+        assert!(!is_err, "create_plan failed: {created}");
+        let project_id = created["project"]["id"].as_str().unwrap();
+
+        let (is_err, updated) = call_tool(
+            &store,
+            "planner",
+            "update_plan",
+            json!({
+                "project": project_id,
+                "repo": "phin-tech/infinite-monkeys",
+                "default_branch": "release",
+                "build_agent": "builder-profile",
+            }),
+        );
+        assert!(!is_err, "update_plan failed: {updated}");
+        assert_eq!(updated["repo"], "phin-tech/infinite-monkeys");
+        assert_eq!(updated["default_branch"], "release");
+        assert_eq!(updated["build_agent"], "builder-profile");
+
+        let (is_err, approved) = call_tool(
+            &store,
+            "reviewer",
+            "approve_plan",
+            json!({ "project": project_id }),
+        );
+        assert!(!is_err, "approve_plan failed: {approved}");
+
+        let start_req = json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "start_build",
+                "arguments": {
+                    "project": project_id,
+                    "prompt": "Ship it",
+                },
+            },
+        })
+        .to_string();
+        let (status, first_body, _, first_mutated) =
+            handle_with_webhooks(&store, "builder", &start_req, NOW);
+        assert_eq!(status, 200);
+        assert!(first_mutated, "first start_build should mark mutated=true");
+        let first_res = &first_body["result"]["structuredContent"];
+        assert_eq!(first_res["already_queued"], false);
+        assert_eq!(first_res["run"]["agent_name"], "builder-profile");
+
+        let (status, second_body, _, second_mutated) =
+            handle_with_webhooks(&store, "builder", &start_req, NOW + 1);
+        assert_eq!(status, 200);
+        assert!(
+            !second_mutated,
+            "idempotent start_build should mark mutated=false"
+        );
+        let second_res = &second_body["result"]["structuredContent"];
+        assert_eq!(second_res["already_queued"], true);
+        assert_eq!(second_res["run"]["id"], first_res["run"]["id"]);
     }
 }

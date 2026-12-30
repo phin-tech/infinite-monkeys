@@ -40,10 +40,15 @@ client commands:
   plan show <id>
   plan status <id>
   plan create --file <path|->
+  plan update <id> [--repo <r>] [--branch <b>] [--review-agent <p>]
+              [--build-agent <p>] [--name <n>] [--summary <s>]
   plan approve <id> [--status approved|changes_requested] [--note <text>]
+  plan build <id> [--agent <p>] [--issue <id>] [--prompt <text>]
   plan next <id> [--lease <secs>] [--force]
   plan export <id>
   plan archive <id> [--unarchive]
+  profile list
+  agent-type list
   issue list
   issue show <id>
   issue create <title> [--body <text>] [--project <id>] [--milestone <id>]
@@ -105,10 +110,25 @@ enum Command {
     PlanCreate {
         file: String,
     },
+    PlanUpdate {
+        id: String,
+        repo: Option<String>,
+        default_branch: Option<String>,
+        review_agent: Option<String>,
+        build_agent: Option<String>,
+        name: Option<String>,
+        summary: Option<String>,
+    },
     PlanApprove {
         id: String,
         status: String,
         note: Option<String>,
+    },
+    PlanBuild {
+        id: String,
+        agent_name: Option<String>,
+        issue_id: Option<String>,
+        prompt: Option<String>,
     },
     PlanNext {
         id: String,
@@ -257,6 +277,8 @@ enum Command {
         outcome: String,
         comment: Option<String>,
     },
+    ProfileList,
+    AgentTypeList,
 }
 
 #[derive(Debug, PartialEq)]
@@ -553,6 +575,8 @@ fn parse_invocation(
         "schedule" => parse_schedule(&rest[1..])?,
         "webhook" => parse_webhook(&rest[1..])?,
         "workflow" => parse_workflow(&rest[1..])?,
+        "profile" => parse_profile(&rest[1..])?,
+        "agent-type" => parse_agent_type(&rest[1..])?,
         _ => return Ok(None),
     };
 
@@ -613,7 +637,9 @@ fn parse_f64_value(raw: &str, flag: &str) -> anyhow::Result<f64> {
 
 fn parse_plan(args: &[String]) -> anyhow::Result<Command> {
     let Some(sub) = args.first().map(String::as_str) else {
-        bail!("usage: monkeys plan <list|show|status|create|approve|next|export|archive> ...");
+        bail!(
+            "usage: monkeys plan <list|show|status|create|update|approve|build|next|export|archive|wait> ..."
+        );
     };
     let tail = &args[1..];
     match sub {
@@ -652,6 +678,74 @@ fn parse_plan(args: &[String]) -> anyhow::Result<Command> {
             }
             let file = file.context("usage: monkeys plan create --file <path|->")?;
             Ok(Command::PlanCreate { file })
+        }
+        "update" => {
+            let Some(id) = tail.first() else {
+                bail!(
+                    "usage: monkeys plan update <id> [--repo <r>] [--branch <b>] [--review-agent <p>] [--build-agent <p>] [--name <n>] [--summary <s>]"
+                );
+            };
+            let mut repo = None;
+            let mut default_branch = None;
+            let mut review_agent = None;
+            let mut build_agent = None;
+            let mut name = None;
+            let mut summary = None;
+            let mut i = 1;
+            while i < tail.len() {
+                let arg = tail[i].as_str();
+                if arg == "--repo" || arg.starts_with("--repo=") {
+                    repo = Some(take_value(tail, &mut i, "--repo")?);
+                } else if arg == "--branch" || arg.starts_with("--branch=") {
+                    default_branch = Some(take_value(tail, &mut i, "--branch")?);
+                } else if arg == "--review-agent" || arg.starts_with("--review-agent=") {
+                    review_agent = Some(take_value(tail, &mut i, "--review-agent")?);
+                } else if arg == "--build-agent" || arg.starts_with("--build-agent=") {
+                    build_agent = Some(take_value(tail, &mut i, "--build-agent")?);
+                } else if arg == "--name" || arg.starts_with("--name=") {
+                    name = Some(take_value(tail, &mut i, "--name")?);
+                } else if arg == "--summary" || arg.starts_with("--summary=") {
+                    summary = Some(take_value(tail, &mut i, "--summary")?);
+                } else {
+                    bail!("unknown option '{arg}' for `plan update`");
+                }
+            }
+            Ok(Command::PlanUpdate {
+                id: id.clone(),
+                repo,
+                default_branch,
+                review_agent,
+                build_agent,
+                name,
+                summary,
+            })
+        }
+        "build" => {
+            let Some(id) = tail.first() else {
+                bail!("usage: monkeys plan build <id> [--agent <p>] [--issue <id>] [--prompt <text>]");
+            };
+            let mut agent_name = None;
+            let mut issue_id = None;
+            let mut prompt = None;
+            let mut i = 1;
+            while i < tail.len() {
+                let arg = tail[i].as_str();
+                if arg == "--agent" || arg.starts_with("--agent=") {
+                    agent_name = Some(take_value(tail, &mut i, "--agent")?);
+                } else if arg == "--issue" || arg.starts_with("--issue=") {
+                    issue_id = Some(take_value(tail, &mut i, "--issue")?);
+                } else if arg == "--prompt" || arg.starts_with("--prompt=") {
+                    prompt = Some(take_value(tail, &mut i, "--prompt")?);
+                } else {
+                    bail!("unknown option '{arg}' for `plan build`");
+                }
+            }
+            Ok(Command::PlanBuild {
+                id: id.clone(),
+                agent_name,
+                issue_id,
+                prompt,
+            })
         }
         "approve" => {
             let Some(id) = tail.first() else {
@@ -755,7 +849,7 @@ fn parse_plan(args: &[String]) -> anyhow::Result<Command> {
             })
         }
         _ => bail!(
-            "unknown `plan` subcommand '{sub}'; expected list, show, status, create, approve, next, export, archive, or wait"
+            "unknown `plan` subcommand '{sub}'; expected list, show, status, create, update, approve, build, next, export, archive, or wait"
         ),
     }
 }
@@ -1354,6 +1448,34 @@ fn parse_workflow(args: &[String]) -> anyhow::Result<Command> {
     }
 }
 
+fn parse_profile(args: &[String]) -> anyhow::Result<Command> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        bail!("usage: monkeys profile list");
+    };
+    let tail = &args[1..];
+    match sub {
+        "list" => {
+            ensure_no_extra(tail, "profile list")?;
+            Ok(Command::ProfileList)
+        }
+        _ => bail!("unknown `profile` subcommand '{sub}'; expected list"),
+    }
+}
+
+fn parse_agent_type(args: &[String]) -> anyhow::Result<Command> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        bail!("usage: monkeys agent-type list");
+    };
+    let tail = &args[1..];
+    match sub {
+        "list" => {
+            ensure_no_extra(tail, "agent-type list")?;
+            Ok(Command::AgentTypeList)
+        }
+        _ => bail!("unknown `agent-type` subcommand '{sub}'; expected list"),
+    }
+}
+
 fn parse_id_and_lease(tail: &[String], context: &str) -> anyhow::Result<(String, Option<i64>)> {
     let Some(id) = tail.first() else {
         bail!("usage: monkeys {context} <id> [--lease <secs>]");
@@ -1396,6 +1518,60 @@ fn execute(client: &Client, command: &Command) -> anyhow::Result<Value> {
             let payload: Value =
                 serde_json::from_str(&raw).context("plan input is not valid JSON")?;
             client.post("/projects", Some(payload))
+        }
+        Command::PlanUpdate {
+            id,
+            repo,
+            default_branch,
+            review_agent,
+            build_agent,
+            name,
+            summary,
+        } => {
+            let mut body = Map::new();
+            if let Some(repo) = repo {
+                body.insert("repo".to_string(), json!(repo));
+            }
+            if let Some(default_branch) = default_branch {
+                body.insert("default_branch".to_string(), json!(default_branch));
+            }
+            if let Some(review_agent) = review_agent {
+                body.insert("review_agent".to_string(), json!(review_agent));
+            }
+            if let Some(build_agent) = build_agent {
+                body.insert("build_agent".to_string(), json!(build_agent));
+            }
+            if let Some(name) = name {
+                body.insert("name".to_string(), json!(name));
+            }
+            if let Some(summary) = summary {
+                body.insert("summary".to_string(), json!(summary));
+            }
+            client.patch(
+                &format!("/projects/{}", encode_segment(id)),
+                Value::Object(body),
+            )
+        }
+        Command::PlanBuild {
+            id,
+            agent_name,
+            issue_id,
+            prompt,
+        } => {
+            let mut body = Map::new();
+            if let Some(agent_name) = agent_name {
+                body.insert("agent_name".to_string(), json!(agent_name));
+            }
+            if let Some(issue_id) = issue_id {
+                body.insert("issue_id".to_string(), json!(issue_id));
+            }
+            if let Some(prompt) = prompt {
+                body.insert("prompt".to_string(), json!(prompt));
+            }
+            client.post(
+                &format!("/projects/{}/build", encode_segment(id)),
+                Some(Value::Object(body)),
+            )
         }
         Command::PlanApprove { id, status, note } => {
             let mut body = Map::new();
@@ -1773,6 +1949,8 @@ fn execute(client: &Client, command: &Command) -> anyhow::Result<Value> {
                 Some(Value::Object(payload)),
             )
         }
+        Command::ProfileList => client.get("/agent-profiles", true),
+        Command::AgentTypeList => client.get("/agent-types", true),
     }
 }
 
@@ -1862,6 +2040,16 @@ fn format_human(command: &Command, value: &Value) -> String {
             if !summary.is_empty() {
                 out.push_str(&format!("{summary}\n"));
             }
+            for (label, key) in [
+                ("repo", "repo"),
+                ("default_branch", "default_branch"),
+                ("review_agent", "review_agent"),
+                ("build_agent", "build_agent"),
+            ] {
+                if let Some(val) = p.get(key).and_then(Value::as_str).filter(|v| !v.is_empty()) {
+                    out.push_str(&format!("{label}: {val}\n"));
+                }
+            }
             if let Some(issues) = value.get("issues").and_then(Value::as_array) {
                 for issue in issues {
                     out.push_str(&format!(
@@ -1935,6 +2123,29 @@ fn format_human(command: &Command, value: &Value) -> String {
                 "created {} ({}): {issue_count} issue(s), {ready_count} ready\n",
                 s(p, "id"),
                 s(p, "name"),
+            )
+        }
+        Command::PlanUpdate { .. } => {
+            format!(
+                "updated {}  {}  [{}/{}]\n",
+                s(value, "id"),
+                s(value, "name"),
+                s(value, "approval_status"),
+                s(value, "status"),
+            )
+        }
+        Command::PlanBuild { .. } => {
+            let run = &value["run"];
+            let queued = if value.get("already_queued").and_then(Value::as_bool) == Some(true) {
+                " (already queued)"
+            } else {
+                ""
+            };
+            format!(
+                "{}  [{}]  {}{queued}\n",
+                s(run, "id"),
+                s(run, "status"),
+                s(run, "agent_name"),
             )
         }
         Command::PlanApprove { .. } => {
@@ -2323,6 +2534,47 @@ fn format_human(command: &Command, value: &Value) -> String {
                     s(wf_run, "workflow_id"),
                     s(wf_run, "issue_id"),
                     n(wf_run, "loop_count"),
+                ));
+            }
+            out
+        }
+        Command::ProfileList => {
+            let Some(items) = value.as_array() else {
+                return format!("{value}\n");
+            };
+            if items.is_empty() {
+                return "no agent profiles\n".to_string();
+            }
+            let mut out = String::new();
+            for p in items {
+                let model = p
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .filter(|m| !m.is_empty())
+                    .unwrap_or("-");
+                out.push_str(&format!(
+                    "{}  {}  agent={}  model={model}\n",
+                    s(p, "id"),
+                    s(p, "label"),
+                    s(p, "agent"),
+                ));
+            }
+            out
+        }
+        Command::AgentTypeList => {
+            let Some(items) = value.as_array() else {
+                return format!("{value}\n");
+            };
+            if items.is_empty() {
+                return "no agent types\n".to_string();
+            }
+            let mut out = String::new();
+            for t in items {
+                out.push_str(&format!(
+                    "{}  {}  bin={}\n",
+                    s(t, "id"),
+                    s(t, "label"),
+                    s(t, "bin"),
                 ));
             }
             out
@@ -3134,5 +3386,105 @@ mod tests {
                 once: true,
             }
         );
+    }
+
+    #[test]
+    fn plan_update_build_profile_and_agent_type_subcommands_parse() {
+        let update = parse_invocation(
+            &args(&[
+                "plan",
+                "update",
+                "PRJ-1",
+                "--repo",
+                "phin-tech/infinite-monkeys",
+                "--branch",
+                "develop",
+                "--review-agent",
+                "rev-prof",
+                "--build-agent",
+                "bld-prof",
+                "--name",
+                "Renamed",
+                "--summary",
+                "Updated summary",
+            ]),
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            update.command,
+            Command::PlanUpdate {
+                id: "PRJ-1".to_string(),
+                repo: Some("phin-tech/infinite-monkeys".to_string()),
+                default_branch: Some("develop".to_string()),
+                review_agent: Some("rev-prof".to_string()),
+                build_agent: Some("bld-prof".to_string()),
+                name: Some("Renamed".to_string()),
+                summary: Some("Updated summary".to_string()),
+            }
+        );
+
+        let build = parse_invocation(
+            &args(&[
+                "plan",
+                "build",
+                "PRJ-1",
+                "--agent",
+                "bld-prof",
+                "--issue",
+                "WORK-9",
+                "--prompt",
+                "Implement slice",
+            ]),
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            build.command,
+            Command::PlanBuild {
+                id: "PRJ-1".to_string(),
+                agent_name: Some("bld-prof".to_string()),
+                issue_id: Some("WORK-9".to_string()),
+                prompt: Some("Implement slice".to_string()),
+            }
+        );
+
+        let profiles = parse_invocation(&args(&["profile", "list"]), None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(profiles.command, Command::ProfileList);
+
+        let agent_types = parse_invocation(&args(&["agent-type", "list"]), None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(agent_types.command, Command::AgentTypeList);
+
+        let shown = format_human(
+            &Command::PlanShow {
+                id: "PRJ-1".to_string(),
+            },
+            &json!({
+                "project": {
+                    "id": "PRJ-1",
+                    "name": "Demo",
+                    "approval_status": "approved",
+                    "status": "started",
+                    "summary": "A demo plan",
+                    "repo": "phin-tech/infinite-monkeys",
+                    "default_branch": "main",
+                    "review_agent": "rev-prof",
+                    "build_agent": "bld-prof",
+                },
+                "issues": [],
+            }),
+        );
+        assert!(shown.contains("repo: phin-tech/infinite-monkeys\n"));
+        assert!(shown.contains("default_branch: main\n"));
+        assert!(shown.contains("review_agent: rev-prof\n"));
+        assert!(shown.contains("build_agent: bld-prof\n"));
     }
 }

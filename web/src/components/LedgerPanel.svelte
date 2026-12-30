@@ -14,7 +14,7 @@
     SpecRevision,
   } from "../lib/types";
 
-  type LedgerFilter = "all" | "reviews" | "revisions" | "comments";
+  type LedgerFilter = "all" | "reviews" | "revisions" | "comments" | "activity";
 
   interface ReviewEntry {
     kind: "review";
@@ -51,7 +51,19 @@
     createdAt: number;
   }
 
-  type LedgerItem = ReviewEntry | RevisionEntry | CommentEntry;
+  interface ActivityEntry {
+    kind: "activity";
+    key: string;
+    eventId: number;
+    eventKind: string;
+    actor: string;
+    issueId: string | null;
+    summary: string;
+    createdAt: number;
+    tone: "ok" | "info" | "warn" | "muted";
+  }
+
+  type LedgerItem = ReviewEntry | RevisionEntry | CommentEntry | ActivityEntry;
 
   let {
     project,
@@ -311,9 +323,71 @@
     commentItems.filter((c) => c.comment.status === "open").length,
   );
 
+  let activityItems = $derived.by((): ActivityEntry[] => {
+    const out: ActivityEntry[] = [];
+    for (const ev of events) {
+      if (
+        ev.kind !== "claimed" &&
+        ev.kind !== "build_started" &&
+        ev.kind !== "run_completed" &&
+        ev.kind !== "run_canceled" &&
+        ev.kind !== "completed" &&
+        ev.kind !== "step_completed"
+      ) {
+        continue;
+      }
+      const d =
+        ev.detail && typeof ev.detail === "object"
+          ? (ev.detail as Record<string, unknown>)
+          : {};
+      const runId = typeof d.run_id === "string" ? d.run_id : null;
+      const agentName = typeof d.agent_name === "string" ? d.agent_name : null;
+      const reason = typeof d.reason === "string" ? d.reason : null;
+      let summary = ev.kind.replaceAll("_", " ");
+      let tone: ActivityEntry["tone"] = "muted";
+      if (ev.kind === "claimed") {
+        summary = ev.issue ? `Claimed ${ev.issue}` : "Claimed issue";
+        tone = "info";
+      } else if (ev.kind === "build_started") {
+        const parts = ["Started build"];
+        if (runId) parts.push(runId);
+        if (agentName) parts.push(`→ ${agentName}`);
+        summary = parts.join(" ");
+        tone = "info";
+      } else if (ev.kind === "run_completed") {
+        summary = [runId ? `Run ${runId} completed` : "Run completed", reason]
+          .filter(Boolean)
+          .join(" · ");
+        tone = "ok";
+      } else if (ev.kind === "run_canceled") {
+        summary = [runId ? `Run ${runId} canceled` : "Run canceled", reason]
+          .filter(Boolean)
+          .join(" · ");
+        tone = "warn";
+      } else if (ev.kind === "completed" || ev.kind === "step_completed") {
+        summary = ev.issue ? `Completed ${ev.issue}` : "Completed step";
+        tone = "ok";
+      }
+      out.push({
+        kind: "activity",
+        key: `activity-${ev.id}`,
+        eventId: ev.id,
+        eventKind: ev.kind,
+        actor: ev.actor,
+        issueId: ev.issue ?? null,
+        summary,
+        createdAt: ev.created_at,
+        tone,
+      });
+    }
+    return out;
+  });
+
   function kindRank(kind: LedgerItem["kind"]): number {
     switch (kind) {
       case "review":
+        return 4;
+      case "activity":
         return 3;
       case "comment":
         return 2;
@@ -325,6 +399,7 @@
   let allItems = $derived.by((): LedgerItem[] => {
     const merged: LedgerItem[] = [
       ...reviewItems,
+      ...activityItems,
       ...revisionItems,
       ...commentItems,
     ];
@@ -361,6 +436,8 @@
         return allItems.filter((i) => i.kind === "revision");
       case "comments":
         return allItems.filter((i) => i.kind === "comment");
+      case "activity":
+        return allItems.filter((i) => i.kind === "activity");
     }
   });
 
@@ -498,6 +575,14 @@
         <span>Comments</span>
         <span class="ledger-pill-count mono">{commentItems.length}</span>
       </button>
+      <button
+        type="button"
+        class={["ledger-pill", filter === "activity" && "active"]}
+        onclick={() => (filter = "activity")}
+      >
+        <span>Claims &amp; Runs</span>
+        <span class="ledger-pill-count mono">{activityItems.length}</span>
+      </button>
     </div>
 
     <div class="ledger-toolbar-meta row">
@@ -561,7 +646,28 @@
   {:else}
     <div class="ledger-timeline" role="feed" aria-label="Review and activity ledger">
       {#each visibleItems as item (item.key)}
-        {#if item.kind === "review"}
+        {#if item.kind === "activity"}
+          <article class="ledger-row">
+            <div class="ledger-marker" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="4" />
+              </svg>
+            </div>
+            <div class="ledger-card panel" style="padding: 10px 14px;">
+              <div class="ledger-head">
+                <div class="ledger-head-left">
+                  <span class="pill {item.tone}">{item.eventKind.replaceAll("_", " ")}</span>
+                  <span class="ledger-actor">{item.actor}</span>
+                  {#if item.issueId}
+                    <span class="pill mono">{item.issueId}</span>
+                  {/if}
+                </div>
+                <span class="meta mono">{formatTime(item.createdAt)}</span>
+              </div>
+              <p class="meta" style="margin: 6px 0 0; color: var(--fg);">{item.summary}</p>
+            </div>
+          </article>
+        {:else if item.kind === "review"}
           <article class="ledger-row">
             <div
               class={["ledger-marker", `review-${item.status}`]}

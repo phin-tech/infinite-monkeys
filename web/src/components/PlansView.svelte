@@ -180,6 +180,7 @@
 
   // Agent profiles & Edit Builder inline form
   let agentProfiles = $state<AgentProfile[]>([]);
+  let queueRuns = $state<Run[]>([]);
   let showEditBuilder = $state(false);
   let editBuildAgent = $state("");
   let savingBuilder = $state(false);
@@ -235,6 +236,26 @@
     }
   }
 
+  async function loadQueueRuns() {
+    try {
+      const list = await api<Run[]>("GET", "/runs?limit=100");
+      queueRuns = Array.isArray(list) ? list : [];
+    } catch {
+      // Non-fatal: keep existing list if runs endpoint is unavailable.
+    }
+  }
+
+  let activeBuildRun = $derived(
+    selectedProjectId
+      ? (queueRuns.find(
+          (r) =>
+            r.project_id === selectedProjectId &&
+            r.trigger_kind === "plan_build" &&
+            (r.status === "queued" || r.status === "running"),
+        ) ?? null)
+      : null,
+  );
+
   // Quick Add Issue form
   let newIssueTitle = $state("");
   let newIssueBody = $state("");
@@ -287,10 +308,15 @@
     return () => clearInterval(interval);
   });
 
-  // Clear pending notice timeout on teardown.
+  // Clear pending notice timeout on teardown and keep queue runs fresh.
   $effect(() => {
     void loadAgentProfiles();
+    void loadQueueRuns();
+    const runsTimer = setInterval(() => {
+      void loadQueueRuns();
+    }, 10_000);
     return () => {
+      clearInterval(runsTimer);
       if (noticeTimer) clearTimeout(noticeTimer);
     };
   });
@@ -484,7 +510,7 @@
   });
 
   async function refreshAll() {
-    await Promise.all([onRefresh(), loadAgentProfiles()]);
+    await Promise.all([onRefresh(), loadAgentProfiles(), loadQueueRuns()]);
     if (selectedProjectId) {
       await loadProject(selectedProjectId, showArchived);
     }
@@ -1591,15 +1617,25 @@
               <button
                 type="button"
                 class="primary small"
-                disabled={startingBuild || !builderInfo.isConfigured}
-                title={!builderInfo.isConfigured
-                  ? "Assign a builder profile on this plan or mark a default build profile in Settings."
-                  : builderInfo.label
-                    ? `Start build with ${builderInfo.label}`
-                    : "Start build"}
+                disabled={startingBuild ||
+                  Boolean(activeBuildRun) ||
+                  !builderInfo.isConfigured}
+                title={activeBuildRun
+                  ? `Build run ${activeBuildRun.id} is already ${activeBuildRun.status}`
+                  : !builderInfo.isConfigured
+                    ? "Assign a builder profile on this plan or mark a default build profile in Settings."
+                    : builderInfo.label
+                      ? `Start build with ${builderInfo.label}`
+                      : "Start build"}
                 onclick={() => void startBuild(proj.id)}
               >
-                {startingBuild ? "Starting…" : "Start Build"}
+                {startingBuild
+                  ? "Starting…"
+                  : activeBuildRun
+                    ? activeBuildRun.status === "running"
+                      ? "Building…"
+                      : "Build queued"
+                    : "Start Build"}
               </button>
               {#if projectTab !== "spec"}
                 <button
