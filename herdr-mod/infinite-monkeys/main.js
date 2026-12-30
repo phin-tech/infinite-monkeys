@@ -102,6 +102,8 @@ export default class InfiniteMonkeysMod extends View {
     this.launchedByRunId = {};
     this.lastLaunchedTerminal = null;
     this.showHistory = false;
+    this.autoGrab = false;
+    this.autoLaunching = {};
   }
 
   init(_props, cx) {
@@ -151,6 +153,7 @@ export default class InfiniteMonkeysMod extends View {
           { projects, runs, profiles, plugins: [], agentTypes },
           { seq, startedAtMutation },
         );
+        this.maybeAutoGrab(spawnCx);
       } catch (err) {
         if (seq === this.state.pollSeq) {
           this.state = { ...this.state, error: String(err?.message || err) };
@@ -160,6 +163,30 @@ export default class InfiniteMonkeysMod extends View {
         spawnCx.notify();
       }
     });
+  }
+
+  maybeAutoGrab(cx) {
+    if (!this.autoGrab || this.demo) return;
+    if (herdrWindow() && !herdrWindow().visible) return;
+    const liveTerminals = checking() ? [] : terminals();
+    const activeSpaceId = focused()?.space ?? null;
+    const activeSpace = spaces().find((s) => s.id === activeSpaceId) ?? null;
+    const folderBase = (activeSpace?.folder || "").split("/").filter(Boolean).pop() || "";
+
+    const candidate = this.state.runs.find((r) => {
+      if (r.status !== "queued") return false;
+      if (this.launchedByRunId[r.id] || this.autoLaunching[r.id]) return false;
+      if (findTerminalForRun(r, liveTerminals)) return false;
+      const proj = this.state.projects.find((p) => p.id === r.project_id);
+      if (proj?.repo && folderBase) {
+        const repoBase = proj.repo.replace(/\.git$/, "").split("/").filter(Boolean).pop() || "";
+        return repoBase.toLowerCase() === folderBase.toLowerCase();
+      }
+      return true;
+    });
+    if (!candidate) return;
+    this.autoLaunching[candidate.id] = true;
+    this.launchRun(cx, candidate);
   }
 
   launchRun(cx, targetRun) {
@@ -212,12 +239,14 @@ export default class InfiniteMonkeysMod extends View {
           this.launchedByRunId[targetRun.id] = addr;
           this.lastLaunchedTerminal = addr;
         }
+        delete this.autoLaunching[targetRun.id];
         this.state = {
           ...this.state,
           error: null,
           notice: `Launched ${labelText}${where}.`,
         };
       } catch (err) {
+        delete this.autoLaunching[targetRun.id];
         this.state = { ...this.state, error: String(err?.message || err), notice: null };
       } finally {
         spawnCx.notify();
@@ -308,6 +337,31 @@ export default class InfiniteMonkeysMod extends View {
       .child(
         h_flex()
           .gap(6)
+          .child(
+            actionBtn()
+              .child(
+                label(this.autoGrab ? "Auto: on" : "Auto: off")
+                  .text_xs()
+                  .text_color(this.autoGrab ? t.accent_foreground : t.muted),
+              )
+              .px(8)
+              .py(3)
+              .rounded(5)
+              .bg(this.autoGrab ? t.done : t.surface)
+              .border(1)
+              .border_color(this.autoGrab ? t.done : t.border)
+              .on_click((_, clickCx) => {
+                this.autoGrab = !this.autoGrab;
+                this.state = {
+                  ...this.state,
+                  notice: this.autoGrab
+                    ? "Auto-grab on — launching queued runs matching this Space."
+                    : "Auto-grab off.",
+                };
+                if (this.autoGrab) this.maybeAutoGrab(clickCx);
+                clickCx.notify();
+              }),
+          )
           .child(
             actionBtn()
               .child(label("Refresh").text_xs().text_color(t.foreground))
