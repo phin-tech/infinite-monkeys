@@ -105,6 +105,7 @@ export default class InfiniteMonkeysMod extends View {
     this.timerStarted = false;
     this.launchedByRunId = {};
     this.lastLaunchedTerminal = null;
+    this.showCanceled = false;
   }
 
   init(_props, cx) {
@@ -309,6 +310,51 @@ export default class InfiniteMonkeysMod extends View {
         spawnCx.notify();
       }
     });
+  }
+
+  cancelRun(cx, targetRun) {
+    if (this.demo) {
+      const updated = this.state.runs.map((r) =>
+        r.id === targetRun.id ? { ...r, status: "canceled" } : r,
+      );
+      this.state = { ...this.state, runs: updated, notice: `Demo: canceled ${targetRun.id}.` };
+      cx.notify();
+      return;
+    }
+    const base = this.state.serverUrl;
+    this.state = { ...this.state, mutationSeq: this.state.mutationSeq + 1, error: null };
+    cx.spawn(async (spawnCx) => {
+      try {
+        await fetchJson(`${base}/runs/${encodeURIComponent(targetRun.id)}/cancel`, {
+          method: "POST",
+          token: this.token,
+        });
+        const updated = this.state.runs.map((r) =>
+          r.id === targetRun.id ? { ...r, status: "canceled" } : r,
+        );
+        this.state = {
+          ...this.state,
+          runs: updated,
+          mutationSeq: this.state.mutationSeq + 1,
+          notice: `Canceled ${targetRun.id}.`,
+        };
+        this.poll(spawnCx, true);
+      } catch (err) {
+        this.state = { ...this.state, error: String(err?.message || err) };
+      } finally {
+        spawnCx.notify();
+      }
+    });
+  }
+
+  killTerminal(cx, addr) {
+    if (!addr) return;
+    run("terminal.kill", { terminal: addr });
+    if (this.lastLaunchedTerminal === addr) {
+      this.lastLaunchedTerminal = null;
+    }
+    this.state = { ...this.state, notice: `Killed terminal ${addr}.` };
+    cx.notify();
   }
 
   async close() {
@@ -571,14 +617,41 @@ export default class InfiniteMonkeysMod extends View {
     }
 
     const liveTerminals = checking() ? [] : terminals();
+    const visibleRuns = this.showCanceled
+      ? this.state.runs
+      : this.state.runs.filter((r) => r.status !== "canceled");
+    const canceledCount = this.state.runs.length - this.state.runs.filter((r) => r.status !== "canceled").length;
     const runRows = v_flex().gap(6);
-    runRows.child(label("Recent Runs").text_xs().text_color(t.muted).font_semibold());
-    for (const r of this.state.runs.slice(0, 8)) {
+    const runsHeader = h_flex().justify_between().items_center();
+    runsHeader.child(label("Recent Runs").text_xs().text_color(t.muted).font_semibold());
+    if (canceledCount > 0) {
+      runsHeader.child(
+        actionBtn()
+          .px(6)
+          .py(2)
+          .rounded(4)
+          .bg(t.surface)
+          .border(1)
+          .border_color(t.border)
+          .on_click((_, clickCx) => {
+            this.showCanceled = !this.showCanceled;
+            clickCx.notify();
+          })
+          .child(
+            label(this.showCanceled ? "Hide canceled" : `Show canceled (${canceledCount})`)
+              .text_xs()
+              .text_color(t.dim),
+          ),
+      );
+    }
+    runRows.child(runsHeader);
+    for (const r of visibleRuns.slice(0, 8)) {
       if (Date.now() - t0 > RENDER_BUDGET_MS) break;
       const info = describeRun(r, this.state.projects, this.state.profiles);
       const matchedTerm = findTerminalForRun(r, liveTerminals);
       const termAddr = matchedTerm?.address || this.launchedByRunId[r.id] || null;
       const termStatus = matchedTerm?.status || matchedTerm?.state || null;
+      const termIsLive = matchedTerm ? matchedTerm.state === "live" : Boolean(termAddr);
       const statusColor =
         r.status === "running"
           ? t.working
@@ -588,6 +661,7 @@ export default class InfiniteMonkeysMod extends View {
               ? t.done
               : t.muted;
       const canLaunch = r.status === "queued" || r.status === "failed";
+      const canCancel = r.status === "queued" || r.status === "running";
       const rightControls = h_flex().gap(5).items_center();
       if (termAddr) {
         rightControls.child(
@@ -615,6 +689,32 @@ export default class InfiniteMonkeysMod extends View {
             .border_color(t.border)
             .on_click(() => run("terminal.keep", { terminal: termAddr, place: "tab" }))
             .child(label("Tab").text_xs().text_color(t.foreground)),
+        );
+        if (termIsLive) {
+          rightControls.child(
+            actionBtn()
+              .px(6)
+              .py(2)
+              .rounded(4)
+              .bg(t.surface)
+              .border(1)
+              .border_color(t.blocked)
+              .on_click((_, clickCx) => this.killTerminal(clickCx, termAddr))
+              .child(label("Kill").text_xs().text_color(t.blocked)),
+          );
+        }
+      }
+      if (canCancel) {
+        rightControls.child(
+          actionBtn()
+            .px(6)
+            .py(2)
+            .rounded(4)
+            .bg(t.surface)
+            .border(1)
+            .border_color(t.border)
+            .on_click((_, clickCx) => this.cancelRun(clickCx, r))
+            .child(label("Cancel").text_xs().text_color(t.muted)),
         );
       }
       if (canLaunch) {
