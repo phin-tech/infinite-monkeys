@@ -31,8 +31,8 @@ const MILESTONE_COLUMNS: &str =
     "id, project, name, description, position, target_date, created_at, updated_at";
 
 const AGENT_TYPE_COLUMNS: &str = "id, label, bin, subcommand_json, model_flag, prompt_flag, \
-    ask_args_json, auto_edit_args_json, yolo_args_json, sandbox_off_args_json, effort_flag, \
-    mcp_approve_args_json, extra_args_json, created_at, updated_at";
+    print_prompt_flag, ask_args_json, auto_edit_args_json, yolo_args_json, sandbox_off_args_json, \
+    effort_flag, mcp_approve_args_json, extra_args_json, created_at, updated_at";
 
 pub(crate) const AGENT_TYPES_TABLE_AND_SEED_SQL: &str = r#"
     CREATE TABLE IF NOT EXISTS agent_types (
@@ -42,6 +42,7 @@ pub(crate) const AGENT_TYPES_TABLE_AND_SEED_SQL: &str = r#"
         subcommand_json TEXT NOT NULL DEFAULT '[]',
         model_flag TEXT,
         prompt_flag TEXT,
+        print_prompt_flag TEXT,
         ask_args_json TEXT NOT NULL DEFAULT '[]',
         auto_edit_args_json TEXT NOT NULL DEFAULT '[]',
         yolo_args_json TEXT NOT NULL DEFAULT '[]',
@@ -53,18 +54,18 @@ pub(crate) const AGENT_TYPES_TABLE_AND_SEED_SQL: &str = r#"
         updated_at BIGINT NOT NULL
     );
     INSERT INTO agent_types (
-        id, label, bin, subcommand_json, model_flag, prompt_flag,
+        id, label, bin, subcommand_json, model_flag, prompt_flag, print_prompt_flag,
         ask_args_json, auto_edit_args_json, yolo_args_json, sandbox_off_args_json,
         effort_flag, mcp_approve_args_json, extra_args_json, created_at, updated_at
     ) VALUES
-        ('claude', 'Claude Code', 'claude', '[]', '--model', NULL, '[]', '["--permission-mode","acceptEdits"]', '["--dangerously-skip-permissions"]', '[]', '--effort', '[]', '[]', 0, 0),
-        ('codex', 'Codex', 'codex', '[]', '--model', NULL, '[]', '["--full-auto"]', '["--dangerously-bypass-approvals-and-sandbox"]', '["--sandbox","danger-full-access"]', NULL, '[]', '[]', 0, 0),
-        ('gemini', 'Gemini CLI', 'gemini', '[]', '--model', NULL, '[]', '["--approval-mode","auto_edit"]', '["--yolo"]', '[]', NULL, '[]', '[]', 0, 0),
-        ('opencode', 'OpenCode', 'opencode', '["run"]', '--model', NULL, '[]', '["--auto"]', '["--auto"]', '[]', '--variant', '[]', '[]', 0, 0),
-        ('agy', 'Antigravity (agy)', 'agy', '[]', '--model', '-i', '[]', '["--mode","accept-edits"]', '["--dangerously-skip-permissions"]', '[]', '--effort', '[]', '[]', 0, 0),
-        ('pi', 'Pi', 'pi', '[]', '--model', NULL, '["--no-approve"]', '[]', '[]', '[]', '--thinking', '[]', '[]', 0, 0),
-        ('omp', 'Oh My Pi (omp)', 'omp', '[]', '--model', NULL, '["--approval-mode","always-ask"]', '["--approval-mode","write"]', '["--approval-mode","yolo"]', '[]', '--thinking', '[]', '[]', 0, 0),
-        ('cursor-agent', 'Cursor Agent', 'cursor-agent', '[]', '--model', NULL, '[]', '["--trust"]', '["--yolo"]', '["--sandbox","disabled"]', NULL, '["--approve-mcps"]', '[]', 0, 0)
+        ('claude', 'Claude Code', 'claude', '[]', '--model', NULL, '-p', '[]', '["--permission-mode","acceptEdits"]', '["--dangerously-skip-permissions"]', '[]', '--effort', '[]', '[]', 0, 0),
+        ('codex', 'Codex', 'codex', '[]', '--model', NULL, NULL, '[]', '["--full-auto"]', '["--dangerously-bypass-approvals-and-sandbox"]', '["--sandbox","danger-full-access"]', NULL, '[]', '[]', 0, 0),
+        ('gemini', 'Gemini CLI', 'gemini', '[]', '--model', NULL, NULL, '[]', '["--approval-mode","auto_edit"]', '["--yolo"]', '[]', NULL, '[]', '[]', 0, 0),
+        ('opencode', 'OpenCode', 'opencode', '["run"]', '--model', NULL, NULL, '[]', '["--auto"]', '["--auto"]', '[]', '--variant', '[]', '[]', 0, 0),
+        ('agy', 'Antigravity (agy)', 'agy', '[]', '--model', '-i', '-p', '[]', '["--mode","accept-edits"]', '["--dangerously-skip-permissions"]', '[]', '--effort', '[]', '[]', 0, 0),
+        ('pi', 'Pi', 'pi', '[]', '--model', NULL, '-p', '["--no-approve"]', '[]', '[]', '[]', '--thinking', '[]', '[]', 0, 0),
+        ('omp', 'Oh My Pi (omp)', 'omp', '[]', '--model', NULL, '-p', '["--approval-mode","always-ask"]', '["--approval-mode","write"]', '["--approval-mode","yolo"]', '[]', '--thinking', '[]', '[]', 0, 0),
+        ('cursor-agent', 'Cursor Agent', 'cursor-agent', '[]', '--model', NULL, '-p', '[]', '["--trust"]', '["--yolo"]', '["--sandbox","disabled"]', NULL, '["--approve-mcps"]', '[]', 0, 0)
     ON CONFLICT (id) DO NOTHING;
 "#;
 
@@ -171,6 +172,7 @@ const V2_TABLES: &str = "
         subcommand_json TEXT NOT NULL DEFAULT '[]',
         model_flag TEXT,
         prompt_flag TEXT,
+        print_prompt_flag TEXT,
         ask_args_json TEXT NOT NULL DEFAULT '[]',
         auto_edit_args_json TEXT NOT NULL DEFAULT '[]',
         yolo_args_json TEXT NOT NULL DEFAULT '[]',
@@ -182,18 +184,18 @@ const V2_TABLES: &str = "
         updated_at BIGINT NOT NULL
     );
     INSERT INTO agent_types (
-        id, label, bin, subcommand_json, model_flag, prompt_flag,
+        id, label, bin, subcommand_json, model_flag, prompt_flag, print_prompt_flag,
         ask_args_json, auto_edit_args_json, yolo_args_json, sandbox_off_args_json,
         effort_flag, mcp_approve_args_json, extra_args_json, created_at, updated_at
     ) VALUES
-        ('claude', 'Claude Code', 'claude', '[]', '--model', NULL, '[]', '[\"--permission-mode\",\"acceptEdits\"]', '[\"--dangerously-skip-permissions\"]', '[]', '--effort', '[]', '[]', 0, 0),
-        ('codex', 'Codex', 'codex', '[]', '--model', NULL, '[]', '[\"--full-auto\"]', '[\"--dangerously-bypass-approvals-and-sandbox\"]', '[\"--sandbox\",\"danger-full-access\"]', NULL, '[]', '[]', 0, 0),
-        ('gemini', 'Gemini CLI', 'gemini', '[]', '--model', NULL, '[]', '[\"--approval-mode\",\"auto_edit\"]', '[\"--yolo\"]', '[]', NULL, '[]', '[]', 0, 0),
-        ('opencode', 'OpenCode', 'opencode', '[\"run\"]', '--model', NULL, '[]', '[\"--auto\"]', '[\"--auto\"]', '[]', '--variant', '[]', '[]', 0, 0),
-        ('agy', 'Antigravity (agy)', 'agy', '[]', '--model', '-i', '[]', '[\"--mode\",\"accept-edits\"]', '[\"--dangerously-skip-permissions\"]', '[]', '--effort', '[]', '[]', 0, 0),
-        ('pi', 'Pi', 'pi', '[]', '--model', NULL, '[\"--no-approve\"]', '[]', '[]', '[]', '--thinking', '[]', '[]', 0, 0),
-        ('omp', 'Oh My Pi (omp)', 'omp', '[]', '--model', NULL, '[\"--approval-mode\",\"always-ask\"]', '[\"--approval-mode\",\"write\"]', '[\"--approval-mode\",\"yolo\"]', '[]', '--thinking', '[]', '[]', 0, 0),
-        ('cursor-agent', 'Cursor Agent', 'cursor-agent', '[]', '--model', NULL, '[]', '[\"--trust\"]', '[\"--yolo\"]', '[\"--sandbox\",\"disabled\"]', NULL, '[\"--approve-mcps\"]', '[]', 0, 0)
+        ('claude', 'Claude Code', 'claude', '[]', '--model', NULL, '-p', '[]', '[\"--permission-mode\",\"acceptEdits\"]', '[\"--dangerously-skip-permissions\"]', '[]', '--effort', '[]', '[]', 0, 0),
+        ('codex', 'Codex', 'codex', '[]', '--model', NULL, NULL, '[]', '[\"--full-auto\"]', '[\"--dangerously-bypass-approvals-and-sandbox\"]', '[\"--sandbox\",\"danger-full-access\"]', NULL, '[]', '[]', 0, 0),
+        ('gemini', 'Gemini CLI', 'gemini', '[]', '--model', NULL, NULL, '[]', '[\"--approval-mode\",\"auto_edit\"]', '[\"--yolo\"]', '[]', NULL, '[]', '[]', 0, 0),
+        ('opencode', 'OpenCode', 'opencode', '[\"run\"]', '--model', NULL, NULL, '[]', '[\"--auto\"]', '[\"--auto\"]', '[]', '--variant', '[]', '[]', 0, 0),
+        ('agy', 'Antigravity (agy)', 'agy', '[]', '--model', '-i', '-p', '[]', '[\"--mode\",\"accept-edits\"]', '[\"--dangerously-skip-permissions\"]', '[]', '--effort', '[]', '[]', 0, 0),
+        ('pi', 'Pi', 'pi', '[]', '--model', NULL, '-p', '[\"--no-approve\"]', '[]', '[]', '[]', '--thinking', '[]', '[]', 0, 0),
+        ('omp', 'Oh My Pi (omp)', 'omp', '[]', '--model', NULL, '-p', '[\"--approval-mode\",\"always-ask\"]', '[\"--approval-mode\",\"write\"]', '[\"--approval-mode\",\"yolo\"]', '[]', '--thinking', '[]', '[]', 0, 0),
+        ('cursor-agent', 'Cursor Agent', 'cursor-agent', '[]', '--model', NULL, '-p', '[]', '[\"--trust\"]', '[\"--yolo\"]', '[\"--sandbox\",\"disabled\"]', NULL, '[\"--approve-mcps\"]', '[]', 0, 0)
     ON CONFLICT (id) DO NOTHING;
     CREATE TABLE IF NOT EXISTS milestones (
         id TEXT PRIMARY KEY,
@@ -516,6 +518,7 @@ pub struct AgentType {
     pub subcommand: Vec<String>,
     pub model_flag: Option<String>,
     pub prompt_flag: Option<String>,
+    pub print_prompt_flag: Option<String>,
     pub ask_args: Vec<String>,
     pub auto_edit_args: Vec<String>,
     pub yolo_args: Vec<String>,
@@ -538,6 +541,8 @@ pub struct NewAgentType {
     pub model_flag: Option<String>,
     #[serde(default)]
     pub prompt_flag: Option<String>,
+    #[serde(default)]
+    pub print_prompt_flag: Option<String>,
     #[serde(default)]
     pub ask_args: Vec<String>,
     #[serde(default)]
@@ -563,6 +568,8 @@ pub struct AgentTypePatch {
     pub model_flag: Option<Option<String>>,
     #[serde(default, deserialize_with = "double_option")]
     pub prompt_flag: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub print_prompt_flag: Option<Option<String>>,
     pub ask_args: Option<Vec<String>>,
     pub auto_edit_args: Option<Vec<String>>,
     pub yolo_args: Option<Vec<String>>,
@@ -743,6 +750,9 @@ impl Store {
         }
         if version < 15 {
             migrate_v15(&mut connection)?;
+        }
+        if version < 16 {
+            migrate_v16(&mut connection)?;
         }
         Ok(Store {
             db: Db::Sqlite(connection),
@@ -1983,6 +1993,7 @@ impl Store {
         let subcommand_json = encode_string_vec(&input.subcommand, "subcommand")?;
         let model_flag = normalize_opt_string(input.model_flag.as_deref());
         let prompt_flag = normalize_opt_string(input.prompt_flag.as_deref());
+        let print_prompt_flag = normalize_opt_string(input.print_prompt_flag.as_deref());
         let ask_args_json = encode_string_vec(&input.ask_args, "ask_args")?;
         let auto_edit_args_json = encode_string_vec(&input.auto_edit_args, "auto_edit_args")?;
         let yolo_args_json = encode_string_vec(&input.yolo_args, "yolo_args")?;
@@ -1993,10 +2004,10 @@ impl Store {
 
         match self.db.execute(
             "INSERT INTO agent_types (
-                id, label, bin, subcommand_json, model_flag, prompt_flag,
+                id, label, bin, subcommand_json, model_flag, prompt_flag, print_prompt_flag,
                 ask_args_json, auto_edit_args_json, yolo_args_json, sandbox_off_args_json,
                 effort_flag, mcp_approve_args_json, extra_args_json, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15)",
             &[
                 id.as_str().into(),
                 label.as_str().into(),
@@ -2004,6 +2015,7 @@ impl Store {
                 subcommand_json.as_str().into(),
                 model_flag.as_deref().into(),
                 prompt_flag.as_deref().into(),
+                print_prompt_flag.as_deref().into(),
                 ask_args_json.as_str().into(),
                 auto_edit_args_json.as_str().into(),
                 yolo_args_json.as_str().into(),
@@ -2045,6 +2057,9 @@ impl Store {
         if let Some(raw) = &patch.prompt_flag {
             agent_type.prompt_flag = normalize_opt_string(raw.as_deref());
         }
+        if let Some(raw) = &patch.print_prompt_flag {
+            agent_type.print_prompt_flag = normalize_opt_string(raw.as_deref());
+        }
         if let Some(values) = &patch.ask_args {
             agent_type.ask_args = values.clone();
         }
@@ -2080,16 +2095,17 @@ impl Store {
         self.db.execute(
             "UPDATE agent_types SET
                 label = ?1, bin = ?2, subcommand_json = ?3, model_flag = ?4, prompt_flag = ?5,
-                ask_args_json = ?6, auto_edit_args_json = ?7, yolo_args_json = ?8,
-                sandbox_off_args_json = ?9, effort_flag = ?10, mcp_approve_args_json = ?11,
-                extra_args_json = ?12, updated_at = ?13
-             WHERE id = ?14",
+                print_prompt_flag = ?6, ask_args_json = ?7, auto_edit_args_json = ?8,
+                yolo_args_json = ?9, sandbox_off_args_json = ?10, effort_flag = ?11,
+                mcp_approve_args_json = ?12, extra_args_json = ?13, updated_at = ?14
+             WHERE id = ?15",
             &[
                 agent_type.label.as_str().into(),
                 agent_type.bin.as_str().into(),
                 subcommand_json.as_str().into(),
                 agent_type.model_flag.as_deref().into(),
                 agent_type.prompt_flag.as_deref().into(),
+                agent_type.print_prompt_flag.as_deref().into(),
                 ask_args_json.as_str().into(),
                 auto_edit_args_json.as_str().into(),
                 yolo_args_json.as_str().into(),
@@ -2444,6 +2460,27 @@ fn migrate_v15(connection: &mut Connection) -> Result<(), WorkError> {
     Ok(())
 }
 
+fn migrate_v16(connection: &mut Connection) -> Result<(), WorkError> {
+    let tx = connection.transaction()?;
+    let cols: HashSet<String> = {
+        let mut statement = tx.prepare("PRAGMA table_info(agent_types)")?;
+        let mapped = statement.query_map([], |row| row.get::<_, String>(1))?;
+        mapped.collect::<Result<HashSet<_>, _>>()?
+    };
+    if !cols.contains("print_prompt_flag") {
+        tx.execute_batch("ALTER TABLE agent_types ADD COLUMN print_prompt_flag TEXT;")?;
+    }
+    tx.execute_batch(
+        "UPDATE agent_types
+         SET print_prompt_flag = '-p'
+         WHERE print_prompt_flag IS NULL
+           AND id IN ('claude', 'agy', 'pi', 'omp', 'cursor-agent');",
+    )?;
+    tx.pragma_update(None, "user_version", 16)?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn validate_default_role(raw: &str) -> Result<String, WorkError> {
     let role = raw.trim().to_ascii_lowercase();
     if role.is_empty()
@@ -2633,15 +2670,16 @@ fn agent_type_from_row(row: &DbRow) -> Result<AgentType, DbError> {
         subcommand: decode_string_vec(row.get_string(3)?, "subcommand_json")?,
         model_flag: row.get_opt_string(4)?,
         prompt_flag: row.get_opt_string(5)?,
-        ask_args: decode_string_vec(row.get_string(6)?, "ask_args_json")?,
-        auto_edit_args: decode_string_vec(row.get_string(7)?, "auto_edit_args_json")?,
-        yolo_args: decode_string_vec(row.get_string(8)?, "yolo_args_json")?,
-        sandbox_off_args: decode_string_vec(row.get_string(9)?, "sandbox_off_args_json")?,
-        effort_flag: row.get_opt_string(10)?,
-        mcp_approve_args: decode_string_vec(row.get_string(11)?, "mcp_approve_args_json")?,
-        extra_args: decode_string_vec(row.get_string(12)?, "extra_args_json")?,
-        created_at: row.get_i64(13)?,
-        updated_at: row.get_i64(14)?,
+        print_prompt_flag: row.get_opt_string(6)?,
+        ask_args: decode_string_vec(row.get_string(7)?, "ask_args_json")?,
+        auto_edit_args: decode_string_vec(row.get_string(8)?, "auto_edit_args_json")?,
+        yolo_args: decode_string_vec(row.get_string(9)?, "yolo_args_json")?,
+        sandbox_off_args: decode_string_vec(row.get_string(10)?, "sandbox_off_args_json")?,
+        effort_flag: row.get_opt_string(11)?,
+        mcp_approve_args: decode_string_vec(row.get_string(12)?, "mcp_approve_args_json")?,
+        extra_args: decode_string_vec(row.get_string(13)?, "extra_args_json")?,
+        created_at: row.get_i64(14)?,
+        updated_at: row.get_i64(15)?,
     })
 }
 
@@ -2984,8 +3022,9 @@ mod tests {
         // and v12 adds agent_profiles,
         // and v13 adds agent_types with seeded built-in defaults,
         // v14 adds projects.build_agent and agent_profiles.default_roles_json,
-        // and v15 adds projects.auto_advance.
-        assert_eq!(v, 15);
+        // v15 adds projects.auto_advance,
+        // and v16 adds agent_types.print_prompt_flag.
+        assert_eq!(v, 16);
         store.health_check().unwrap();
 
         let issue = store.issue("WORK-old1").unwrap();
@@ -3816,7 +3855,23 @@ mod tests {
 
         let agy = store.agent_type("agy").unwrap();
         assert_eq!(agy.prompt_flag.as_deref(), Some("-i"));
+        assert_eq!(agy.print_prompt_flag.as_deref(), Some("-p"));
         assert_eq!(agy.auto_edit_args, vec!["--mode", "accept-edits"]);
+
+        for id in ["claude", "agy", "pi", "omp", "cursor-agent"] {
+            assert_eq!(
+                store.agent_type(id).unwrap().print_prompt_flag.as_deref(),
+                Some("-p"),
+                "expected {id} print_prompt_flag to be -p"
+            );
+        }
+        for id in ["codex", "gemini", "opencode"] {
+            assert_eq!(
+                store.agent_type(id).unwrap().print_prompt_flag,
+                None,
+                "expected {id} print_prompt_flag to be None"
+            );
+        }
 
         // Create.
         let created = store
@@ -3827,7 +3882,8 @@ mod tests {
                     bin: "custom-cli".to_string(),
                     subcommand: vec!["chat".to_string()],
                     model_flag: Some("-m".to_string()),
-                    prompt_flag: Some("-p".to_string()),
+                    prompt_flag: Some("-i".to_string()),
+                    print_prompt_flag: Some("-p".to_string()),
                     ask_args: vec!["--ask".to_string()],
                     auto_edit_args: vec!["--auto".to_string()],
                     yolo_args: vec!["--yolo".to_string()],
@@ -3840,6 +3896,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(created.id, "custom_agent-1");
+        assert_eq!(created.print_prompt_flag.as_deref(), Some("-p"));
         assert_eq!(created.created_at, 100);
         assert_eq!(created.updated_at, 100);
 
@@ -3865,6 +3922,7 @@ mod tests {
                     label: Some("Updated Agent".to_string()),
                     model_flag: Some(None),
                     prompt_flag: Some(Some("--prompt".to_string())),
+                    print_prompt_flag: Some(None),
                     extra_args: Some(vec![]),
                     ..AgentTypePatch::default()
                 },
@@ -3874,6 +3932,7 @@ mod tests {
         assert_eq!(updated.label, "Updated Agent");
         assert_eq!(updated.model_flag, None);
         assert_eq!(updated.prompt_flag.as_deref(), Some("--prompt"));
+        assert_eq!(updated.print_prompt_flag, None);
         assert_eq!(updated.extra_args, Vec::<String>::new());
         assert_eq!(updated.updated_at, 200);
 
@@ -3963,7 +4022,7 @@ mod tests {
             .db()
             .query_row("PRAGMA user_version", &[], |row| row.get_i64(0))
             .unwrap();
-        assert_eq!(v, 15);
+        assert_eq!(v, 16);
 
         let proj = store.project("PRJ-1").unwrap();
         assert_eq!(proj.build_agent, None);

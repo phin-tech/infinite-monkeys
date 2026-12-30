@@ -100,6 +100,7 @@ const POSTGRES_V2_SCHEMA: &str = "
         subcommand_json TEXT NOT NULL DEFAULT '[]',
         model_flag TEXT,
         prompt_flag TEXT,
+        print_prompt_flag TEXT,
         ask_args_json TEXT NOT NULL DEFAULT '[]',
         auto_edit_args_json TEXT NOT NULL DEFAULT '[]',
         yolo_args_json TEXT NOT NULL DEFAULT '[]',
@@ -1125,6 +1126,24 @@ impl Db {
                 tx.execute(
                     "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
                     &[DbVal::Int(15)],
+                )?;
+            }
+            let v16_applied = tx.query_opt(
+                "SELECT version FROM schema_migrations WHERE version = ?1",
+                &[DbVal::Int(16)],
+                |row| row.get_i64(0),
+            )?;
+            if v16_applied.is_none() {
+                tx.execute_batch(
+                    "ALTER TABLE agent_types ADD COLUMN IF NOT EXISTS print_prompt_flag TEXT;
+                     UPDATE agent_types
+                     SET print_prompt_flag = '-p'
+                     WHERE print_prompt_flag IS NULL
+                       AND id IN ('claude', 'agy', 'pi', 'omp', 'cursor-agent');",
+                )?;
+                tx.execute(
+                    "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
+                    &[DbVal::Int(16)],
                 )?;
             }
             Ok::<(), DbError>(())

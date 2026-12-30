@@ -18,6 +18,44 @@ export function normalizeServerUrl(raw) {
   return (value || DEFAULT_SERVER_URL).replace(/\/+$/, "");
 }
 
+export function parseCurlResponse(stdout) {
+  const text = typeof stdout === "string" ? stdout : "";
+  const idx = text.lastIndexOf("\n");
+  const bodyText = idx >= 0 ? text.slice(0, idx) : "";
+  const codeText = (idx >= 0 ? text.slice(idx + 1) : text).trim();
+  const status = /^\d{3}$/.test(codeText) ? Number(codeText) : 0;
+  let data = null;
+  if (bodyText.trim()) {
+    try {
+      data = JSON.parse(bodyText);
+    } catch {
+      data = null;
+    }
+  }
+  return { status, bodyText, data };
+}
+
+export function formatHttpError(status, data, bodyText = "", fallback = "Request failed") {
+  const detail =
+    (data && typeof data === "object" && (data.error || data.message)) ||
+    (typeof bodyText === "string" && bodyText.trim()) ||
+    fallback;
+  return status ? `HTTP ${status}: ${detail}` : String(detail);
+}
+
+export function formatClaimConflict(runId, err) {
+  const source = typeof err === "string" ? err : err?.message || "";
+  const raw = String(source).replace(/^HTTP 409:\s*/i, "").trim();
+  return raw
+    ? `Already claimed (409 Conflict): ${raw}`
+    : `Already claimed (409 Conflict): ${runId} is held by another machine.`;
+}
+
+export function isLiveTerminalForRun(run, liveTerminals) {
+  const term = findTerminalForRun(run, liveTerminals);
+  return term && term.state === "live" ? term : null;
+}
+
 export function approvalLabel(status) {
   switch (status) {
     case "approved":
@@ -155,10 +193,51 @@ export function buildAgentPrompt(run, review) {
         "Call `plan_status` and `next_step` to claim and execute the next ready work, then call `finish_run`.",
       );
     }
+    parts.push(
+      'Do not stop to ask for confirmation unless blocked on missing credentials or destructive ambiguity. Finish the task, tick acceptance-criteria checkboxes, call `complete_step`, and call `finish_run` with `outcome: "done"` or `"failed"`.',
+    );
   } else {
     parts.push(run?.prompt || `Execute Infinite Monkeys run ${runId}.`);
   }
   return parts.join(" ");
+}
+
+export function resolveSpaceForProject(project, allSpaces = [], focusedSpaceId = null) {
+  const spaceList = Array.isArray(allSpaces) ? allSpaces : [];
+  const fallback =
+    focusedSpaceId != null ? spaceList.find((s) => s && s.id === focusedSpaceId) ?? null : null;
+  const rawRepo = typeof project?.repo === "string" ? project.repo.trim() : "";
+  if (!rawRepo) return fallback;
+
+  const cleaned = rawRepo.replace(/\.git$/i, "").replace(/\/+$/, "");
+  if (!cleaned) return fallback;
+  const segments = cleaned.split(/[/:]/).filter(Boolean);
+  const repoName = segments.length >= 1 ? segments[segments.length - 1].toLowerCase() : "";
+  const ownerRepo =
+    segments.length >= 2
+      ? `${segments[segments.length - 2]}/${segments[segments.length - 1]}`.toLowerCase()
+      : null;
+
+  const normalizeFolder = (space) =>
+    typeof space?.folder === "string"
+      ? space.folder.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase()
+      : "";
+
+  if (ownerRepo) {
+    const exactMatch = spaceList.find((s) => {
+      const folder = normalizeFolder(s);
+      return folder === ownerRepo || folder.endsWith(`/${ownerRepo}`);
+    });
+    if (exactMatch) return exactMatch;
+  }
+  if (repoName) {
+    const nameMatch = spaceList.find((s) => {
+      const folder = normalizeFolder(s);
+      return folder === repoName || folder.endsWith(`/${repoName}`);
+    });
+    if (nameMatch) return nameMatch;
+  }
+  return fallback;
 }
 
 export function buildHcLaunchArgs(run, profile, review = null, options = {}) {
@@ -199,8 +278,12 @@ export function buildHcLaunchArgs(run, profile, review = null, options = {}) {
     args.push("--on", options.machine);
   }
   args.push("--", def.bin || agent, ...subcommand, ...flags);
-  if (def.prompt_flag) {
-    args.push(def.prompt_flag, prompt);
+  const promptFlag =
+    run?.trigger_kind === "plan_build"
+      ? def.print_prompt_flag || def.prompt_flag
+      : def.prompt_flag;
+  if (promptFlag) {
+    args.push(promptFlag, prompt);
   } else {
     args.push(prompt);
   }

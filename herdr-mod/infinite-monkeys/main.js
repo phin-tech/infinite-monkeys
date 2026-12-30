@@ -30,6 +30,7 @@ import {
   isLiveTerminalForRun,
   normalizeServerUrl,
   parseCurlResponse,
+  resolveSpaceForProject,
   summarizeCounts,
 } from "./model.js";
 
@@ -116,6 +117,7 @@ export default class InfiniteMonkeysMod extends View {
     this.autoGrab = false;
     this.autoPlanId = null;
     this.autoLaunching = {};
+    this.autoFinishedRunIds = {};
   }
 
   init(_props, cx) {
@@ -165,6 +167,7 @@ export default class InfiniteMonkeysMod extends View {
           { projects, runs, profiles, plugins: [], agentTypes },
           { seq, startedAtMutation },
         );
+        await this.reconcileFinishedRuns(base, opts);
         this.maybeAutoGrab(spawnCx);
       } catch (err) {
         if (seq === this.state.pollSeq) {
@@ -175,6 +178,48 @@ export default class InfiniteMonkeysMod extends View {
         spawnCx.notify();
       }
     });
+  }
+
+  async reconcileFinishedRuns(base, opts) {
+    if (this.demo || checking()) return;
+    const allTerminals = terminals();
+    for (const r of this.state.runs) {
+      if (r.status !== "running") continue;
+      if (this.autoFinishedRunIds[r.id]) continue;
+      const term = findTerminalForRun(r, allTerminals);
+      if (!term || term.state !== "finished" || term.exit_code !== 0) continue;
+      this.autoFinishedRunIds[r.id] = true;
+      const addr = term.address || this.launchedByRunId[r.id] || "unknown";
+      try {
+        const finished = await fetchJson(
+          `${base}/runs/${encodeURIComponent(r.id)}/finish`,
+          {
+            method: "POST",
+            token: opts.token,
+            body: {
+              outcome: "done",
+              comment: `Terminal ${addr} exited cleanly (0).`,
+            },
+          },
+        );
+        this.state = {
+          ...this.state,
+          mutationSeq: this.state.mutationSeq + 1,
+          runs: this.state.runs.map((item) =>
+            item.id === r.id
+              ? finished && finished.id
+                ? finished
+                : { ...item, status: "completed" }
+              : item,
+          ),
+          notice: `Auto-finished ${r.id} (terminal ${addr} exited cleanly).`,
+        };
+      } catch (err) {
+        if (!err?.status || err.status >= 500) {
+          delete this.autoFinishedRunIds[r.id];
+        }
+      }
+    }
   }
 
   maybeAutoGrab(cx) {
@@ -206,11 +251,16 @@ export default class InfiniteMonkeysMod extends View {
 
   launchRun(cx, targetRun) {
     const profile = findProfileForRun(targetRun, this.state.profiles, this.state.projects);
-    const activeSpaceId = focused()?.space ?? null;
-    const activeSpace = spaces().find((s) => s.id === activeSpaceId) ?? null;
+    const targetProject =
+      this.state.projects.find((p) => p.id === targetRun.project_id) ?? null;
+    const targetSpace = resolveSpaceForProject(
+      targetProject,
+      spaces(),
+      focused()?.space ?? null,
+    );
     const options = {
-      cwd: activeSpace?.folder || undefined,
-      machine: activeSpace?.machine || undefined,
+      cwd: targetSpace?.folder || undefined,
+      machine: targetSpace?.machine || undefined,
       agentTypes: this.state.agentTypes,
     };
 

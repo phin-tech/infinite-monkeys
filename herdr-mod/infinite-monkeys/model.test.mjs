@@ -13,12 +13,17 @@ import {
   findModBlockId,
   findProfileForRun,
   findTerminalForRun,
+  formatClaimConflict,
+  formatHttpError,
   formatProfileBadge,
   groupRuns,
   isDefaultForRole,
+  isLiveTerminalForRun,
   isRiskyProfile,
   normalizeServerUrl,
+  parseCurlResponse,
   profileLabel,
+  resolveSpaceForProject,
   summarizeCounts,
 } from "./model.js";
 
@@ -311,7 +316,99 @@ test("buildAgentPrompt handles plan_build with and without issue_id", () => {
     { id: "RUN-B3", project_id: "PRJ-1", issue_id: "ISS-10", trigger_kind: "plan_build", prompt: "Custom build instructions" },
     null,
   );
-  assert.equal(customPrompt, "Custom build instructions");
+  assert.match(customPrompt, /Custom build instructions/);
+  assert.match(customPrompt, /Do not stop to ask for confirmation/);
+  assert.match(customPrompt, /finish_run/);
+  assert.match(customPrompt, /outcome: "done"/);
+});
+
+test("buildHcLaunchArgs uses print_prompt_flag for plan_build and prompt_flag for plan_review", () => {
+  const agentTypes = [
+    {
+      id: "claude",
+      label: "Claude Code",
+      bin: "claude",
+      subcommand: [],
+      model_flag: "--model",
+      prompt_flag: "--prompt",
+      print_prompt_flag: "-p",
+      ask_args: [],
+      auto_edit_args: [],
+      yolo_args: [],
+      sandbox_off_args: [],
+      effort_flag: null,
+      mcp_approve_args: [],
+      extra_args: [],
+    },
+  ];
+  const profile = { id: "PRF-CLAUDE", agent: "claude" };
+
+  const buildArgs = buildHcLaunchArgs(
+    { id: "RUN-B1", project_id: "PRJ-1", trigger_kind: "plan_build" },
+    profile,
+    null,
+    { agentTypes },
+  );
+  assert.equal(buildArgs[buildArgs.length - 2], "-p");
+
+  const reviewArgs = buildHcLaunchArgs(
+    { id: "RUN-R1", project_id: "PRJ-1", trigger_kind: "plan_review" },
+    profile,
+    null,
+    { agentTypes },
+  );
+  assert.equal(reviewArgs[reviewArgs.length - 2], "--prompt");
+
+  const fallbackTypes = [{ ...agentTypes[0], print_prompt_flag: null }];
+  const fallbackArgs = buildHcLaunchArgs(
+    { id: "RUN-B2", project_id: "PRJ-1", trigger_kind: "plan_build" },
+    profile,
+    null,
+    { agentTypes: fallbackTypes },
+  );
+  assert.equal(fallbackArgs[fallbackArgs.length - 2], "--prompt");
+
+  const positionalTypes = [{ ...agentTypes[0], print_prompt_flag: null, prompt_flag: null }];
+  const positionalArgs = buildHcLaunchArgs(
+    { id: "RUN-B3", project_id: "PRJ-1", trigger_kind: "plan_build" },
+    profile,
+    null,
+    { agentTypes: positionalTypes },
+  );
+  assert.equal(positionalArgs[positionalArgs.length - 2], "claude");
+});
+
+test("resolveSpaceForProject matches project.repo even when another Space is focused", () => {
+  const allSpaces = [
+    { id: "s-ash", folder: "/Users/x/src/github.com/phin-tech/ashgate", machine: "mac" },
+    { id: "s-im", folder: "/Users/x/src/github.com/phin-tech/infinite-monkeys", machine: "mac" },
+    { id: "s-other", folder: "/Users/x/src/github.com/other/infinite-monkeys", machine: "linux" },
+  ];
+
+  assert.equal(
+    resolveSpaceForProject({ repo: "phin-tech/infinite-monkeys" }, allSpaces, "s-ash")?.id,
+    "s-im",
+  );
+  assert.equal(
+    resolveSpaceForProject({ repo: "https://github.com/phin-tech/infinite-monkeys.git" }, allSpaces, "s-ash")?.id,
+    "s-im",
+  );
+  assert.equal(
+    resolveSpaceForProject({ repo: "other/infinite-monkeys" }, allSpaces, "s-ash")?.id,
+    "s-other",
+  );
+  assert.equal(
+    resolveSpaceForProject({ repo: "phin-tech/nonexistent" }, allSpaces, "s-ash")?.id,
+    "s-ash",
+  );
+  assert.equal(
+    resolveSpaceForProject({}, allSpaces, "s-ash")?.id,
+    "s-ash",
+  );
+  assert.equal(
+    resolveSpaceForProject({ repo: "phin-tech/nonexistent" }, allSpaces, null),
+    null,
+  );
 });
 
 test("buildHcLaunchArgs includes trigger_kind and optional issue_id labels", () => {
@@ -358,4 +455,55 @@ test("describeRun formats plan_build subtitle with issue_id", () => {
   const info = describeRun(buildRun, snap.projects, snap.profiles);
   assert.equal(info.title, "Remote plugin-worker TLS");
   assert.equal(info.subtitle, "Build · ISS-DEMO1 · Codex YOLO (Herdr)");
+});
+
+test("parseCurlResponse separates HTTP status code and JSON body", () => {
+  const ok = parseCurlResponse('{"id":"RUN-1","status":"running"}\n200');
+  assert.equal(ok.status, 200);
+  assert.deepEqual(ok.data, { id: "RUN-1", status: "running" });
+
+  const conflict = parseCurlResponse('{"error":"run RUN-1 is already running (claimed by other until 999)"}\n409');
+  assert.equal(conflict.status, 409);
+  assert.match(conflict.data.error, /already running/);
+
+  const empty = parseCurlResponse("204");
+  assert.equal(empty.status, 204);
+  assert.equal(empty.data, null);
+
+  const plain = parseCurlResponse("bad gateway\n502");
+  assert.equal(plain.status, 502);
+  assert.equal(plain.data, null);
+  assert.equal(plain.bodyText, "bad gateway");
+});
+
+test("formatHttpError and formatClaimConflict produce clear conflict messages", () => {
+  assert.equal(
+    formatHttpError(409, { error: "run RUN-1 is already running" }),
+    "HTTP 409: run RUN-1 is already running",
+  );
+  assert.equal(
+    formatClaimConflict("RUN-1", { status: 409, message: "HTTP 409: run RUN-1 is already running" }),
+    "Already claimed (409 Conflict): run RUN-1 is already running",
+  );
+  assert.equal(
+    formatClaimConflict("RUN-1", { status: 409, message: "" }),
+    "Already claimed (409 Conflict): RUN-1 is held by another machine.",
+  );
+});
+
+test("isLiveTerminalForRun ignores finished terminals", () => {
+  const run = { id: "RUN-42" };
+  assert.equal(
+    isLiveTerminalForRun(run, [
+      { address: "t1", state: "finished", labels: { "monkeys.run_id": "RUN-42" } },
+    ]),
+    null,
+  );
+  assert.equal(
+    isLiveTerminalForRun(run, [
+      { address: "t1", state: "finished", labels: { "monkeys.run_id": "RUN-42" } },
+      { address: "t2", state: "live", labels: { "monkeys.run_id": "RUN-42" } },
+    ])?.address,
+    "t2",
+  );
 });

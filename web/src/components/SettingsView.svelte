@@ -24,6 +24,7 @@
       subcommand: [],
       model_flag: null,
       prompt_flag: null,
+      print_prompt_flag: null,
       ask_args: [],
       auto_edit_args: [],
       yolo_args: [],
@@ -41,6 +42,7 @@
       subcommand: [],
       model_flag: null,
       prompt_flag: null,
+      print_prompt_flag: null,
       ask_args: [],
       auto_edit_args: [],
       yolo_args: [],
@@ -58,6 +60,7 @@
       subcommand: [],
       model_flag: null,
       prompt_flag: null,
+      print_prompt_flag: null,
       ask_args: [],
       auto_edit_args: [],
       yolo_args: [],
@@ -75,6 +78,7 @@
       subcommand: [],
       model_flag: null,
       prompt_flag: null,
+      print_prompt_flag: null,
       ask_args: [],
       auto_edit_args: [],
       yolo_args: [],
@@ -92,6 +96,7 @@
       subcommand: [],
       model_flag: null,
       prompt_flag: null,
+      print_prompt_flag: null,
       ask_args: [],
       auto_edit_args: [],
       yolo_args: [],
@@ -109,6 +114,7 @@
       subcommand: [],
       model_flag: null,
       prompt_flag: null,
+      print_prompt_flag: null,
       ask_args: [],
       auto_edit_args: [],
       yolo_args: [],
@@ -126,6 +132,7 @@
       subcommand: [],
       model_flag: null,
       prompt_flag: null,
+      print_prompt_flag: null,
       ask_args: [],
       auto_edit_args: [],
       yolo_args: [],
@@ -143,6 +150,7 @@
       subcommand: [],
       model_flag: null,
       prompt_flag: null,
+      print_prompt_flag: null,
       ask_args: [],
       auto_edit_args: [],
       yolo_args: [],
@@ -175,6 +183,7 @@
   let atSubcommand = $state("");
   let atModelFlag = $state("");
   let atPromptFlag = $state("");
+  let atPrintPromptFlag = $state("");
   let atEffortFlag = $state("");
   let atMcpApproveArgs = $state("");
   let atAskArgs = $state("");
@@ -348,6 +357,7 @@
     atSubcommand = "";
     atModelFlag = "";
     atPromptFlag = "";
+    atPrintPromptFlag = "";
     atEffortFlag = "";
     atMcpApproveArgs = "";
     atAskArgs = "";
@@ -365,6 +375,7 @@
     atSubcommand = formatArgs(at.subcommand);
     atModelFlag = at.model_flag ?? "";
     atPromptFlag = at.prompt_flag ?? "";
+    atPrintPromptFlag = at.print_prompt_flag ?? "";
     atEffortFlag = at.effort_flag ?? "";
     atMcpApproveArgs = formatArgs(at.mcp_approve_args);
     atAskArgs = formatArgs(at.ask_args);
@@ -428,6 +439,7 @@
         subcommand: parseArgs(atSubcommand),
         model_flag: atModelFlag.trim() || null,
         prompt_flag: atPromptFlag.trim() || null,
+        print_prompt_flag: atPrintPromptFlag.trim() || null,
         effort_flag: atEffortFlag.trim() || null,
         mcp_approve_args: parseArgs(atMcpApproveArgs),
         ask_args: parseArgs(atAskArgs),
@@ -1115,6 +1127,9 @@
                 {#if at.prompt_flag}
                   <span class="pill mono">prompt: {at.prompt_flag}</span>
                 {/if}
+                {#if at.print_prompt_flag}
+                  <span class="pill mono">print: {at.print_prompt_flag}</span>
+                {/if}
                 {#if at.effort_flag}
                   <span class="pill mono">effort: {at.effort_flag}</span>
                 {/if}
@@ -1144,7 +1159,7 @@
                 {#if at.extra_args.length > 0}
                   <span class="pill mono">extra: {at.extra_args.join(" ")}</span>
                 {/if}
-                {#if !at.model_flag && !at.prompt_flag && !at.effort_flag && at.mcp_approve_args.length === 0 && at.ask_args.length === 0 && at.auto_edit_args.length === 0 && at.yolo_args.length === 0 && at.sandbox_off_args.length === 0 && at.extra_args.length === 0}
+                {#if !at.model_flag && !at.prompt_flag && !at.print_prompt_flag && !at.effort_flag && at.mcp_approve_args.length === 0 && at.ask_args.length === 0 && at.auto_edit_args.length === 0 && at.yolo_args.length === 0 && at.sandbox_off_args.length === 0 && at.extra_args.length === 0}
                   <span class="meta" style="font-size: 12px;">
                     No custom CLI flags configured.
                   </span>
@@ -1252,6 +1267,15 @@
                 />
               </label>
             </div>
+
+            <label class="field">
+              Print prompt flag (build)
+              <input
+                type="text"
+                placeholder="-p"
+                bind:value={atPrintPromptFlag}
+              />
+            </label>
 
             <div class="grid-2">
               <label class="field">

@@ -469,6 +469,7 @@ export interface AgentType {
   subcommand: string[];
   model_flag: string | null;
   prompt_flag: string | null;
+  print_prompt_flag: string | null;
   ask_args: string[];
   auto_edit_args: string[];
   yolo_args: string[];
@@ -487,6 +488,7 @@ export interface NewAgentType {
   subcommand?: string[];
   model_flag?: string | null;
   prompt_flag?: string | null;
+  print_prompt_flag?: string | null;
   ask_args?: string[];
   auto_edit_args?: string[];
   yolo_args?: string[];
@@ -502,6 +504,7 @@ export interface AgentTypePatch {
   subcommand?: string[];
   model_flag?: string | null;
   prompt_flag?: string | null;
+  print_prompt_flag?: string | null;
   ask_args?: string[];
   auto_edit_args?: string[];
   yolo_args?: string[];
