@@ -106,7 +106,7 @@ fn start_local_worker(
 
     let url = server_url
         .map(|s| s.trim().to_string())
-        .filter(|s| s.startsWith("http://") || s.startsWith("https://"))
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
         .unwrap_or_else(|| format!("http://{LOCAL_LISTEN}"));
     let max_w = max_workers.unwrap_or(2).max(1);
     let bin = resolve_monkeys_binary();
