@@ -3,7 +3,7 @@
 ## Core Architectural Principle: Server Authoritative, Clients Thin
 
 - **The server (`monkeys serve`, also embedded in the Tauri desktop app) is the single source of truth** for plans, specs, revisions, comments, tasks (`issues`), dependencies (`links`), workflows, schedules, `agent_types`, `agent_profiles`, and the durable `runs` queue.
-- **Keep clients thin.** The web UI (`web/`) and the Herdr desktop mod (`herdr-mod/infinite-monkeys/`) must NOT hardcode agent CLI flags, permission mappings, fallback agent definitions, or duplicate server business logic.
+- **Keep clients thin.** The web UI (`web/`) and the Herdr desktop mod (`workers/herdr/infinite-monkeys/`) must NOT hardcode agent CLI flags, permission mappings, fallback agent definitions, or duplicate server business logic.
   - Define agent CLI flags (e.g., `model_flag`, `prompt_flag`, `print_prompt_flag`, `ask_args`, `auto_edit_args`, `yolo_args`, `sandbox_off_args`, `effort_flag`, `mcp_approve_args`, `extra_args`) in `agent_types` on the server.
   - Define role defaults (`plan_review`, `build`, `code_review`, or custom roles) in `agent_profiles` on the server.
   - If a client encounters an unknown agent type or missing profile, fail loudly with a clear message pointing to **Settings** rather than guessing defaults.
@@ -15,12 +15,12 @@
 - `Db` supports both SQLite and Postgres (`src/db.rs`, `src/store.rs`). Keep new migrations in sync across both (`V2_TABLES` + `migrate_vN` in `src/store.rs`, `POSTGRES_V2_SCHEMA` + versioned migration in `src/db.rs`).
 - Use only `TEXT`, `BIGINT`/`INTEGER`, and `REAL`/`DOUBLE PRECISION` columns — `DbRow::from_postgres` rejects `JSONB`, `TIMESTAMPTZ`, `UUID`, `BYTEA`, and `TEXT[]`.
 - Render user/agent Markdown with native Svelte AST components (no `{@html}`).
-- In `herdr-mod/infinite-monkeys/`, keep `model.js` 100% pure (zero `herdr` or `gpui-kit` imports) so `node --test model.test.mjs` runs standalone. Always copy (never symlink) into `~/.config/herdr-app/mods/infinite-monkeys/`.
+- In `workers/herdr/infinite-monkeys/`, keep `model.js` 100% pure (zero `herdr` or `gpui-kit` imports) so `node --test model.test.mjs` runs standalone. Always copy (never symlink) into `~/.config/herdr-app/mods/infinite-monkeys/`.
 
 ## Verification
 
 - Backend: `cargo test --lib && cargo clippy --all-targets -- -D warnings`
 - Web UI: `npm --prefix web run check && npm --prefix web run build`
-- Herdr mod: `node --test herdr-mod/infinite-monkeys/model.test.mjs && herdr-app check ~/.config/herdr-app/mods/infinite-monkeys`
+- Herdr mod: `node --test workers/herdr/infinite-monkeys/model.test.mjs && herdr-app check ~/.config/herdr-app/mods/infinite-monkeys`
 - Desktop app rebuild (only when backend or embedded bundle changes): `just build-desktop`
 - Fast UI iteration: `just dev-web` (Vite HMR on `http://localhost:5173` proxying to `http://127.0.0.1:8088`)

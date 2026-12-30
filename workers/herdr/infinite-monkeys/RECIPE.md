@@ -8,13 +8,13 @@ Copy (do not symlink — Herdr does not hot-reload files edited through symlinks
 
 ```sh
 rm -rf ~/.config/herdr-app/mods/infinite-monkeys
-cp -R herdr-mod/infinite-monkeys ~/.config/herdr-app/mods/infinite-monkeys
+cp -R workers/herdr/infinite-monkeys ~/.config/herdr-app/mods/infinite-monkeys
 ```
 
 ## Verify
 
 ```sh
-cd herdr-mod/infinite-monkeys && node --test model.test.mjs
+cd workers/herdr/infinite-monkeys && node --test model.test.mjs
 herdr-app check ~/.config/herdr-app/mods/infinite-monkeys
 herdr-app status
 ```
