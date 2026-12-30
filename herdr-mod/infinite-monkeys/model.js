@@ -96,6 +96,29 @@ export function agentCliFlags(profile, agentTypes = []) {
   return flags;
 }
 
+export function isDefaultForRole(profile, role) {
+  if (!profile || typeof profile !== "object") return false;
+  if (Array.isArray(profile.default_roles) && profile.default_roles.includes(role)) {
+    return true;
+  }
+  if (role === "plan_review" && profile.is_default_review) return true;
+  if (role === "build" && profile.is_default_build) return true;
+  return false;
+}
+
+export function groupRuns(runs) {
+  const planReviews = [];
+  const buildRuns = [];
+  for (const run of Array.isArray(runs) ? runs : []) {
+    if (run?.trigger_kind === "plan_review") {
+      planReviews.push(run);
+    } else {
+      buildRuns.push(run);
+    }
+  }
+  return { planReviews, buildRuns };
+}
+
 export function buildAgentPrompt(run, review) {
   const projectId = run?.project_id || review?.project_id || "";
   const runId = run?.id || "";
@@ -116,6 +139,22 @@ export function buildAgentPrompt(run, review) {
     parts.push(
       "When finished, update the spec with `submit_plan_spec` and resolve addressed comments with `resolve_spec_comment`.",
     );
+  } else if (run?.trigger_kind === "plan_build" && projectId) {
+    if (run?.prompt) {
+      parts.push(run.prompt);
+    } else if (run?.issue_id) {
+      parts.push(
+        `Execute Infinite Monkeys build issue ${run.issue_id} for plan ${projectId} (run ${runId}).`,
+      );
+      parts.push(
+        `Call \`show_issue\` and \`claim_issue\` for ${run.issue_id}, complete each step with \`complete_step\`, and finish with \`finish_run\`.`,
+      );
+    } else {
+      parts.push(`Execute Infinite Monkeys build for plan ${projectId} (run ${runId}).`);
+      parts.push(
+        "Call `plan_status` and `next_step` to claim and execute the next ready work, then call `finish_run`.",
+      );
+    }
   } else {
     parts.push(run?.prompt || `Execute Infinite Monkeys run ${runId}.`);
   }
@@ -147,6 +186,12 @@ export function buildHcLaunchArgs(run, profile, review = null, options = {}) {
   if (run?.project_id) {
     args.push("--label", `monkeys.project_id=${run.project_id}`);
   }
+  if (run?.trigger_kind) {
+    args.push("--label", `monkeys.trigger_kind=${run.trigger_kind}`);
+  }
+  if (run?.issue_id) {
+    args.push("--label", `monkeys.issue_id=${run.issue_id}`);
+  }
   if (options.cwd) {
     args.push("--cwd", options.cwd);
   }
@@ -162,15 +207,47 @@ export function buildHcLaunchArgs(run, profile, review = null, options = {}) {
   return args;
 }
 
-export function findProfileForRun(run, profiles) {
+export function findProfileForRun(run, profiles, projects = []) {
   if (!run || !Array.isArray(profiles) || profiles.length === 0) return null;
-  return (
-    profiles.find((p) => p.id === run.agent_name) ??
-    profiles.find((p) => p.plugin_id && p.plugin_id === run.agent_name && p.is_default_review) ??
-    profiles.find((p) => p.is_default_review) ??
-    profiles[0] ??
-    null
-  );
+  const exact = profiles.find((p) => p.id === run.agent_name);
+  if (exact) return exact;
+
+  const project = Array.isArray(projects)
+    ? projects.find((proj) => proj && proj.id === run.project_id) ?? null
+    : null;
+
+  if (run.trigger_kind === "plan_build") {
+    if (project?.build_agent) {
+      const assigned = profiles.find((p) => p.id === project.build_agent);
+      if (assigned) return assigned;
+    }
+    return (
+      profiles.find(
+        (p) => p.plugin_id && p.plugin_id === run.agent_name && isDefaultForRole(p, "build"),
+      ) ??
+      profiles.find((p) => isDefaultForRole(p, "build")) ??
+      profiles.find((p) => isDefaultForRole(p, "plan_review")) ??
+      profiles[0] ??
+      null
+    );
+  }
+
+  if (run.trigger_kind === "plan_review") {
+    if (project?.review_agent) {
+      const assigned = profiles.find((p) => p.id === project.review_agent);
+      if (assigned) return assigned;
+    }
+    return (
+      profiles.find(
+        (p) => p.plugin_id && p.plugin_id === run.agent_name && isDefaultForRole(p, "plan_review"),
+      ) ??
+      profiles.find((p) => isDefaultForRole(p, "plan_review")) ??
+      profiles[0] ??
+      null
+    );
+  }
+
+  return profiles.find((p) => isDefaultForRole(p, "plan_review")) ?? profiles[0] ?? null;
 }
 
 export function findTerminalForRun(run, liveTerminals) {
@@ -191,6 +268,8 @@ export function triggerLabel(kind) {
   switch (kind) {
     case "plan_review":
       return "Plan review";
+    case "plan_build":
+      return "Build";
     case "cron":
       return "Scheduled";
     case "state_transition":
@@ -215,10 +294,13 @@ export function truncateLine(text, max = 96) {
 
 export function describeRun(run, projects, profiles) {
   const project = (projects ?? []).find((p) => p.id === run?.project_id) ?? null;
-  const profile = findProfileForRun(run, profiles);
+  const profile = findProfileForRun(run, profiles, projects);
   const title = project ? project.name : run?.project_id || run?.id || "Run";
   const who = profile ? profile.label : run?.agent_name || "agent";
-  const subtitle = `${triggerLabel(run?.trigger_kind)} · ${who}`;
+  const subtitle =
+    run?.trigger_kind === "plan_build" && run?.issue_id
+      ? `${triggerLabel(run.trigger_kind)} · ${run.issue_id} · ${who}`
+      : `${triggerLabel(run?.trigger_kind)} · ${who}`;
   const detail =
     run?.status === "failed" && run?.error
       ? truncateLine(run.error, 110)
@@ -260,7 +342,8 @@ export function applySnapshot(state, snapshot, { seq, startedAtMutation, now = D
     : projects[0]?.id ?? null;
 
   const stillHasProfile = profiles.some((p) => p.id === state.selectedProfileId);
-  const defaultProfile = profiles.find((p) => p.is_default_review) ?? profiles[0] ?? null;
+  const defaultProfile =
+    profiles.find((p) => isDefaultForRole(p, "plan_review")) ?? profiles[0] ?? null;
   const selectedProfileId = stillHasProfile
     ? state.selectedProfileId
     : defaultProfile?.id ?? null;
@@ -302,6 +385,7 @@ export function demoSnapshot() {
         approval_status: "changes_requested",
         spec_version: 3,
         review_agent: "PRF-CLAUDE",
+        build_agent: "PRF-CODEX",
         counts: { ready: 2, in_progress: 1, blocked: 0, done: 4 },
       },
       {
@@ -309,7 +393,8 @@ export function demoSnapshot() {
         name: "Remote plugin-worker TLS",
         approval_status: "approved",
         spec_version: 1,
-        review_agent: "PRF-CODEX",
+        review_agent: "PRF-CLAUDE",
+        build_agent: "PRF-CODEX",
         counts: { ready: 1, in_progress: 0, blocked: 1, done: 2 },
       },
     ],
@@ -328,6 +413,14 @@ export function demoSnapshot() {
         trigger_kind: "cron",
         status: "queued",
       },
+      {
+        id: "RUN-DEMO3",
+        project_id: "PRJ-DEMO2",
+        issue_id: "ISS-DEMO1",
+        agent_name: "PRF-CODEX",
+        trigger_kind: "plan_build",
+        status: "queued",
+      },
     ],
     profiles: [
       {
@@ -340,6 +433,8 @@ export function demoSnapshot() {
         sandbox: "default",
         effort: "high",
         is_default_review: true,
+        is_default_build: false,
+        default_roles: ["plan_review"],
       },
       {
         id: "PRF-CODEX",
@@ -351,10 +446,12 @@ export function demoSnapshot() {
         sandbox: "off",
         effort: null,
         is_default_review: false,
+        is_default_build: true,
+        default_roles: ["build"],
       },
     ],
     plugins: [
-      { id: "herdr", name: "Herdr Agent (hc)", hooks: ["plan_review"] },
+      { id: "herdr", name: "Herdr Agent (hc)", hooks: ["plan_review", "plan_build"] },
     ],
   };
 }

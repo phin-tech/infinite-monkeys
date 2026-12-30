@@ -68,6 +68,7 @@ export interface Project {
   spec: string;
   spec_version?: number;
   review_agent?: string | null;
+  build_agent?: string | null;
   status: ProjectStatusValue;
   approval_status: ApprovalStatus;
   approved_by: string | null;
@@ -417,6 +418,8 @@ export interface AgentProfile {
   sandbox: SandboxMode;
   effort: EffortLevel | null;
   is_default_review: boolean;
+  is_default_build: boolean;
+  default_roles: string[];
   created_at: number;
   updated_at: number;
 }
@@ -430,6 +433,8 @@ export interface NewAgentProfile {
   sandbox?: SandboxMode;
   effort?: EffortLevel | null;
   is_default_review?: boolean;
+  is_default_build?: boolean;
+  default_roles?: string[];
 }
 
 export interface AgentProfilePatch {
@@ -441,6 +446,19 @@ export interface AgentProfilePatch {
   sandbox?: SandboxMode;
   effort?: EffortLevel | null;
   is_default_review?: boolean;
+  is_default_build?: boolean;
+  default_roles?: string[];
+}
+
+export interface StartBuildRequest {
+  issue_id?: string | null;
+  agent_name?: string | null;
+}
+
+export interface StartBuildResponse {
+  run: Run;
+  already_queued: boolean;
+  issue: Issue | null;
 }
 
 export interface AgentType {

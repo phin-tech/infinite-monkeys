@@ -25,7 +25,7 @@ const ISSUE_COLUMNS: &str = "id, title, body, project, milestone, parent, state,
 
 const PROJECT_COLUMNS: &str = "id, name, summary, spec, status, approval_status, approved_by, \
     approved_at, approval_note, created_by, created_at, updated_at, archived_at, repo, default_branch, \
-    spec_version, review_agent";
+    spec_version, review_agent, build_agent";
 
 const MILESTONE_COLUMNS: &str =
     "id, project, name, description, position, target_date, created_at, updated_at";
@@ -123,7 +123,8 @@ const V2_TABLES: &str = "
         repo TEXT,
         default_branch TEXT NOT NULL DEFAULT 'main',
         spec_version INTEGER NOT NULL DEFAULT 1,
-        review_agent TEXT
+        review_agent TEXT,
+        build_agent TEXT
     );
     CREATE TABLE IF NOT EXISTS project_spec_revisions (
         project_id TEXT NOT NULL,
@@ -158,6 +159,7 @@ const V2_TABLES: &str = "
         sandbox TEXT NOT NULL DEFAULT 'default',
         effort TEXT,
         is_default_review INTEGER NOT NULL DEFAULT 0,
+        default_roles_json TEXT NOT NULL DEFAULT '[]',
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
     );
@@ -425,6 +427,7 @@ pub struct Project {
     pub default_branch: String,
     pub spec_version: i64,
     pub review_agent: Option<String>,
+    pub build_agent: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -441,6 +444,8 @@ pub struct ProjectPatch {
     pub base_spec_version: Option<i64>,
     #[serde(default, deserialize_with = "double_option")]
     pub review_agent: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub build_agent: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -454,6 +459,8 @@ pub struct AgentProfile {
     pub sandbox: String,
     pub effort: Option<String>,
     pub is_default_review: bool,
+    pub is_default_build: bool,
+    pub default_roles: Vec<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -474,6 +481,10 @@ pub struct NewAgentProfile {
     pub effort: Option<String>,
     #[serde(default)]
     pub is_default_review: bool,
+    #[serde(default)]
+    pub is_default_build: bool,
+    #[serde(default)]
+    pub default_roles: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -489,6 +500,8 @@ pub struct AgentProfilePatch {
     #[serde(default, deserialize_with = "double_option")]
     pub effort: Option<Option<String>>,
     pub is_default_review: Option<bool>,
+    pub is_default_build: Option<bool>,
+    pub default_roles: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -720,6 +733,9 @@ impl Store {
         }
         if version < 13 {
             migrate_v13(&mut connection)?;
+        }
+        if version < 14 {
+            migrate_v14(&mut connection)?;
         }
         Ok(Store {
             db: Db::Sqlite(connection),
@@ -975,11 +991,19 @@ impl Store {
                     .map(str::to_string),
                 None => current.review_agent.clone(),
             };
+            let build_agent = match &patch.build_agent {
+                Some(opt) => opt
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                None => current.build_agent.clone(),
+            };
 
             db.execute(
                 "UPDATE projects
                  SET name = ?2, summary = ?3, spec = ?4, status = ?5, repo = ?6, default_branch = ?7,
-                     spec_version = ?8, review_agent = ?9, updated_at = ?10
+                     spec_version = ?8, review_agent = ?9, build_agent = ?10, updated_at = ?11
                  WHERE id = ?1",
                 &[
                     id.into(),
@@ -991,6 +1015,7 @@ impl Store {
                     default_branch.as_str().into(),
                     next_spec_version.into(),
                     review_agent.as_deref().into(),
+                    build_agent.as_deref().into(),
                     now.into(),
                 ],
             )?;
@@ -1745,7 +1770,7 @@ impl Store {
     pub fn list_agent_profiles(&self) -> Result<Vec<AgentProfile>, WorkError> {
         let rows = self.db.query_all(
             "SELECT id, label, plugin_id, agent, model, permission_mode, sandbox, effort, \
-                    is_default_review, created_at, updated_at \
+                    is_default_review, default_roles_json, created_at, updated_at \
              FROM agent_profiles \
              ORDER BY created_at ASC, id ASC",
             &[],
@@ -1759,7 +1784,7 @@ impl Store {
         self.db
             .query_opt(
                 "SELECT id, label, plugin_id, agent, model, permission_mode, sandbox, effort, \
-                        is_default_review, created_at, updated_at \
+                        is_default_review, default_roles_json, created_at, updated_at \
                  FROM agent_profiles \
                  WHERE id = ?1",
                 &[id.into()],
@@ -1768,7 +1793,19 @@ impl Store {
             .ok_or_else(|| WorkError::NotFound(format!("agent profile {id}")))
     }
 
-    /// Creates a new agent profile. When `is_default_review` is true, clears the flag on all other profiles atomically.
+    /// Returns the agent profile configured as default for `role`, if any.
+    pub fn default_agent_profile_for_role(
+        &self,
+        role: &str,
+    ) -> Result<Option<AgentProfile>, WorkError> {
+        let role = validate_default_role(role)?;
+        let profiles = self.list_agent_profiles()?;
+        Ok(profiles
+            .into_iter()
+            .find(|p| p.default_roles.iter().any(|r| r == &role)))
+    }
+
+    /// Creates a new agent profile. Enforces per-role exclusivity across all roles in `default_roles` atomically.
     pub fn create_agent_profile(
         &self,
         input: &NewAgentProfile,
@@ -1782,21 +1819,24 @@ impl Store {
             validate_permission_mode(input.permission_mode.as_deref().unwrap_or("ask"))?;
         let sandbox = validate_sandbox(input.sandbox.as_deref().unwrap_or("default"))?;
         let effort = validate_effort(input.effort.as_deref())?;
+        let default_roles = normalize_default_roles(
+            &input.default_roles,
+            input.is_default_review,
+            input.is_default_build,
+        )?;
+        let default_roles_json = encode_string_vec(&default_roles, "default_roles_json")?;
+        let is_default_review = i64::from(default_roles.iter().any(|r| r == "plan_review"));
         let id = new_id("PRF");
-        let is_default_review = i64::from(input.is_default_review);
 
         self.db.with_transaction(|db| {
-            if input.is_default_review {
-                db.execute(
-                    "UPDATE agent_profiles SET is_default_review = 0 WHERE is_default_review = 1",
-                    &[],
-                )?;
+            if !default_roles.is_empty() {
+                clear_default_roles_on_others(db, &id, &default_roles, now)?;
             }
             db.execute(
                 "INSERT INTO agent_profiles (
                     id, label, plugin_id, agent, model, permission_mode, sandbox, effort,
-                    is_default_review, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
+                    is_default_review, default_roles_json, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
                 &[
                     id.as_str().into(),
                     label.as_str().into(),
@@ -1807,6 +1847,7 @@ impl Store {
                     sandbox.as_str().into(),
                     effort.as_deref().into(),
                     is_default_review.into(),
+                    default_roles_json.as_str().into(),
                     now.into(),
                 ],
             )?;
@@ -1815,7 +1856,7 @@ impl Store {
         self.agent_profile(&id)
     }
 
-    /// Updates an existing agent profile. When setting `is_default_review` to true, clears the flag on all other profiles atomically.
+    /// Updates an existing agent profile. Enforces per-role exclusivity across all roles in `default_roles` atomically.
     pub fn update_agent_profile(
         &self,
         id: &str,
@@ -1844,24 +1885,32 @@ impl Store {
         if let Some(raw) = &patch.effort {
             profile.effort = validate_effort(raw.as_deref())?;
         }
+        let mut roles = match &patch.default_roles {
+            Some(raw_roles) => normalize_default_roles(raw_roles, false, false)?,
+            None => profile.default_roles.clone(),
+        };
         if let Some(flag) = patch.is_default_review {
-            profile.is_default_review = flag;
+            set_default_role(&mut roles, "plan_review", flag);
         }
+        if let Some(flag) = patch.is_default_build {
+            set_default_role(&mut roles, "build", flag);
+        }
+        profile.default_roles = roles;
+        profile.is_default_review = profile.default_roles.iter().any(|r| r == "plan_review");
+        profile.is_default_build = profile.default_roles.iter().any(|r| r == "build");
+        let default_roles_json = encode_string_vec(&profile.default_roles, "default_roles_json")?;
         profile.updated_at = now;
 
         self.db.with_transaction(|db| {
-            if profile.is_default_review {
-                db.execute(
-                    "UPDATE agent_profiles SET is_default_review = 0 WHERE is_default_review = 1 AND id != ?1",
-                    &[id.into()],
-                )?;
+            if !profile.default_roles.is_empty() {
+                clear_default_roles_on_others(db, id, &profile.default_roles, now)?;
             }
             db.execute(
                 "UPDATE agent_profiles SET
                     label = ?1, plugin_id = ?2, agent = ?3, model = ?4,
                     permission_mode = ?5, sandbox = ?6, effort = ?7,
-                    is_default_review = ?8, updated_at = ?9
-                 WHERE id = ?10",
+                    is_default_review = ?8, default_roles_json = ?9, updated_at = ?10
+                 WHERE id = ?11",
                 &[
                     profile.label.as_str().into(),
                     profile.plugin_id.as_deref().into(),
@@ -1871,6 +1920,7 @@ impl Store {
                     profile.sandbox.as_str().into(),
                     profile.effort.as_deref().into(),
                     i64::from(profile.is_default_review).into(),
+                    default_roles_json.as_str().into(),
                     now.into(),
                     id.into(),
                 ],
@@ -2338,6 +2388,127 @@ fn migrate_v13(connection: &mut Connection) -> Result<(), WorkError> {
     Ok(())
 }
 
+fn migrate_v14(connection: &mut Connection) -> Result<(), WorkError> {
+    let tx = connection.transaction()?;
+    let project_cols: HashSet<String> = {
+        let mut statement = tx.prepare("PRAGMA table_info(projects)")?;
+        let mapped = statement.query_map([], |row| row.get::<_, String>(1))?;
+        mapped.collect::<Result<HashSet<_>, _>>()?
+    };
+    if !project_cols.contains("build_agent") {
+        tx.execute_batch("ALTER TABLE projects ADD COLUMN build_agent TEXT;")?;
+    }
+    let profile_cols: HashSet<String> = {
+        let mut statement = tx.prepare("PRAGMA table_info(agent_profiles)")?;
+        let mapped = statement.query_map([], |row| row.get::<_, String>(1))?;
+        mapped.collect::<Result<HashSet<_>, _>>()?
+    };
+    if !profile_cols.contains("default_roles_json") {
+        tx.execute_batch(
+            "ALTER TABLE agent_profiles ADD COLUMN default_roles_json TEXT NOT NULL DEFAULT '[]';",
+        )?;
+    }
+    tx.execute_batch(
+        "UPDATE agent_profiles
+         SET default_roles_json = '[\"plan_review\"]'
+         WHERE is_default_review = 1 AND default_roles_json = '[]';",
+    )?;
+    tx.pragma_update(None, "user_version", 14)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn validate_default_role(raw: &str) -> Result<String, WorkError> {
+    let role = raw.trim().to_ascii_lowercase();
+    if role.is_empty()
+        || !role
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    {
+        return Err(WorkError::Invalid(format!(
+            "invalid default role '{raw}': must match [a-z0-9_-]+"
+        )));
+    }
+    Ok(role)
+}
+
+fn normalize_default_roles(
+    raw_roles: &[String],
+    include_plan_review: bool,
+    include_build: bool,
+) -> Result<Vec<String>, WorkError> {
+    let mut out = Vec::new();
+    for raw in raw_roles {
+        let role = validate_default_role(raw)?;
+        if !out.contains(&role) {
+            out.push(role);
+        }
+    }
+    if include_plan_review && !out.iter().any(|r| r == "plan_review") {
+        out.push("plan_review".to_string());
+    }
+    if include_build && !out.iter().any(|r| r == "build") {
+        out.push("build".to_string());
+    }
+    Ok(out)
+}
+
+fn set_default_role(roles: &mut Vec<String>, role: &str, enabled: bool) {
+    if enabled {
+        if !roles.iter().any(|r| r == role) {
+            roles.push(role.to_string());
+        }
+    } else {
+        roles.retain(|r| r != role);
+    }
+}
+
+fn clear_default_roles_on_others(
+    db: &Db,
+    exclude_id: &str,
+    roles_to_clear: &[String],
+    now: i64,
+) -> Result<(), WorkError> {
+    let rows = db.query_all(
+        "SELECT id, is_default_review, default_roles_json
+         FROM agent_profiles
+         WHERE id != ?1",
+        &[exclude_id.into()],
+        |row| {
+            Ok((
+                row.get_string(0)?,
+                row.get_i64(1)? != 0,
+                row.get_string(2)?,
+            ))
+        },
+    )?;
+    for (other_id, was_default_review, roles_json) in rows {
+        let mut other_roles =
+            decode_string_vec(roles_json, "default_roles_json").unwrap_or_default();
+        if was_default_review && !other_roles.iter().any(|r| r == "plan_review") {
+            other_roles.push("plan_review".to_string());
+        }
+        let before_len = other_roles.len();
+        other_roles.retain(|r| !roles_to_clear.iter().any(|c| c == r));
+        let now_default_review = other_roles.iter().any(|r| r == "plan_review");
+        if other_roles.len() != before_len || now_default_review != was_default_review {
+            let encoded = encode_string_vec(&other_roles, "default_roles_json")?;
+            db.execute(
+                "UPDATE agent_profiles
+                 SET is_default_review = ?2, default_roles_json = ?3, updated_at = ?4
+                 WHERE id = ?1",
+                &[
+                    other_id.as_str().into(),
+                    i64::from(now_default_review).into(),
+                    encoded.as_str().into(),
+                    now.into(),
+                ],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn validate_agent_type_id(raw: &str) -> Result<String, WorkError> {
     let id = require_non_empty(raw, "id")?;
     if !id
@@ -2404,6 +2575,13 @@ fn validate_effort(raw: Option<&str>) -> Result<Option<String>, WorkError> {
 }
 
 fn agent_profile_from_row(row: &DbRow) -> Result<AgentProfile, DbError> {
+    let legacy_review = row.get_i64(8)? != 0;
+    let mut default_roles = decode_string_vec(row.get_string(9)?, "default_roles_json")?;
+    if legacy_review && !default_roles.iter().any(|r| r == "plan_review") {
+        default_roles.push("plan_review".to_string());
+    }
+    let is_default_review = default_roles.iter().any(|r| r == "plan_review");
+    let is_default_build = default_roles.iter().any(|r| r == "build");
     Ok(AgentProfile {
         id: row.get_string(0)?,
         label: row.get_string(1)?,
@@ -2413,9 +2591,11 @@ fn agent_profile_from_row(row: &DbRow) -> Result<AgentProfile, DbError> {
         permission_mode: row.get_string(5)?,
         sandbox: row.get_string(6)?,
         effort: row.get_opt_string(7)?,
-        is_default_review: row.get_i64(8)? != 0,
-        created_at: row.get_i64(9)?,
-        updated_at: row.get_i64(10)?,
+        is_default_review,
+        is_default_build,
+        default_roles,
+        created_at: row.get_i64(10)?,
+        updated_at: row.get_i64(11)?,
     })
 }
 
@@ -2496,6 +2676,7 @@ fn project_from_row(row: &DbRow) -> Result<Project, DbError> {
         default_branch: row.get_string(14)?,
         spec_version: row.get_i64(15)?,
         review_agent: row.get_opt_string(16)?,
+        build_agent: row.get_opt_string(17)?,
     })
 }
 
@@ -2775,7 +2956,7 @@ mod tests {
         // and v11 adds projects.{spec_version, review_agent}, project_spec_revisions, and spec_comments,
         // and v12 adds agent_profiles,
         // and v13 adds agent_types with seeded built-in defaults.
-        assert_eq!(v, 13);
+        assert_eq!(v, 14);
         store.health_check().unwrap();
 
         let issue = store.issue("WORK-old1").unwrap();
@@ -3447,6 +3628,7 @@ mod tests {
                     sandbox: None,
                     effort: Some("high".to_string()),
                     is_default_review: true,
+                    ..NewAgentProfile::default()
                 },
                 100,
             )
@@ -3469,6 +3651,7 @@ mod tests {
                     sandbox: Some("off".to_string()),
                     effort: Some("low".to_string()),
                     is_default_review: true,
+                    ..NewAgentProfile::default()
                 },
                 200,
             )
@@ -3711,9 +3894,148 @@ mod tests {
             store.agent_type("custom_agent-1"),
             Err(WorkError::NotFound(_))
         ));
+        let missing = store.delete_agent_type("custom_agent-1");
+        assert!(matches!(missing, Err(WorkError::NotFound(_))));
+    }
+
+    #[test]
+    fn migrate_v14_adds_build_agent_and_backfills_default_roles() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        conn.execute_batch(BASELINE_SCHEMA).unwrap();
+        migrate_v2(&mut conn).unwrap();
+        migrate_v3(&mut conn).unwrap();
+        migrate_v4(&mut conn).unwrap();
+        migrate_v5(&mut conn).unwrap();
+        migrate_v6(&mut conn).unwrap();
+        migrate_v7(&mut conn).unwrap();
+        migrate_v8(&mut conn).unwrap();
+        migrate_v9(&mut conn).unwrap();
+        migrate_v10(&mut conn).unwrap();
+        migrate_v11(&mut conn).unwrap();
+        migrate_v12(&mut conn).unwrap();
+        migrate_v13(&mut conn).unwrap();
+
+        // Seed a legacy v13 project and a default-review agent profile.
+        conn.execute(
+            "INSERT INTO projects (id, name, created_at, updated_at) VALUES ('PRJ-1', 'Legacy', 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agent_profiles (id, label, agent, is_default_review, created_at, updated_at)
+             VALUES ('PRF-1', 'Reviewer', 'claude', 1, 1, 1)",
+            [],
+        )
+        .unwrap();
+
+        let store = Store::with_sqlite(conn).unwrap();
+        let v: i64 = store
+            .db()
+            .query_row("PRAGMA user_version", &[], |row| row.get_i64(0))
+            .unwrap();
+        assert_eq!(v, 14);
+
+        let proj = store.project("PRJ-1").unwrap();
+        assert_eq!(proj.build_agent, None);
+
+        let profile = store.agent_profile("PRF-1").unwrap();
+        assert!(profile.is_default_review);
+        assert!(!profile.is_default_build);
+        assert_eq!(profile.default_roles, vec!["plan_review".to_string()]);
+    }
+
+    #[test]
+    fn agent_profile_multi_role_exclusivity_and_lookup() {
+        let store = Store::in_memory().unwrap();
+
+        let p1 = store
+            .create_agent_profile(
+                &NewAgentProfile {
+                    label: "All-in-One".to_string(),
+                    agent: "claude".to_string(),
+                    is_default_review: true,
+                    is_default_build: true,
+                    default_roles: vec!["BUILD".to_string(), "triage".to_string(), "triage".to_string()],
+                    ..NewAgentProfile::default()
+                },
+                100,
+            )
+            .unwrap();
+        assert!(p1.is_default_review);
+        assert!(p1.is_default_build);
+        assert_eq!(
+            p1.default_roles,
+            vec![
+                "build".to_string(),
+                "triage".to_string(),
+                "plan_review".to_string()
+            ]
+        );
+        assert_eq!(
+            store
+                .default_agent_profile_for_role("build")
+                .unwrap()
+                .map(|p| p.id),
+            Some(p1.id.clone())
+        );
+
+        // Creating p2 with `build` clears `build` on p1 without touching `plan_review` or `triage`.
+        let p2 = store
+            .create_agent_profile(
+                &NewAgentProfile {
+                    label: "Builder".to_string(),
+                    agent: "codex".to_string(),
+                    is_default_build: true,
+                    ..NewAgentProfile::default()
+                },
+                200,
+            )
+            .unwrap();
+        let p1_after = store.agent_profile(&p1.id).unwrap();
+        assert!(p1_after.is_default_review);
+        assert!(!p1_after.is_default_build);
+        assert_eq!(
+            p1_after.default_roles,
+            vec!["triage".to_string(), "plan_review".to_string()]
+        );
+        assert!(p2.is_default_build);
+        assert_eq!(
+            store
+                .default_agent_profile_for_role("build")
+                .unwrap()
+                .map(|p| p.id),
+            Some(p2.id.clone())
+        );
+
+        // Invalid role rejected.
         assert!(matches!(
-            store.delete_agent_type("custom_agent-1"),
-            Err(WorkError::NotFound(_))
+            store.create_agent_profile(
+                &NewAgentProfile {
+                    label: "Bad".to_string(),
+                    agent: "claude".to_string(),
+                    default_roles: vec!["bad role!".to_string()],
+                    ..NewAgentProfile::default()
+                },
+                300,
+            ),
+            Err(WorkError::Invalid(_))
         ));
+
+        // Update p1 to take back `build` and clear `plan_review`.
+        let p1_updated = store
+            .update_agent_profile(
+                &p1.id,
+                &AgentProfilePatch {
+                    is_default_review: Some(false),
+                    is_default_build: Some(true),
+                    ..AgentProfilePatch::default()
+                },
+                400,
+            )
+            .unwrap();
+        assert!(!p1_updated.is_default_review);
+        assert!(p1_updated.is_default_build);
+        assert!(!store.agent_profile(&p2.id).unwrap().is_default_build);
     }
 }

@@ -52,7 +52,8 @@ const POSTGRES_V2_SCHEMA: &str = "
         repo TEXT,
         default_branch TEXT NOT NULL DEFAULT 'main',
         spec_version BIGINT NOT NULL DEFAULT 1,
-        review_agent TEXT
+        review_agent TEXT,
+        build_agent TEXT
     );
     CREATE TABLE IF NOT EXISTS project_spec_revisions (
         project_id TEXT NOT NULL,
@@ -87,6 +88,7 @@ const POSTGRES_V2_SCHEMA: &str = "
         sandbox TEXT NOT NULL DEFAULT 'default',
         effort TEXT,
         is_default_review BIGINT NOT NULL DEFAULT 0,
+        default_roles_json TEXT NOT NULL DEFAULT '[]',
         created_at BIGINT NOT NULL,
         updated_at BIGINT NOT NULL
     );
@@ -1090,6 +1092,24 @@ impl Db {
                 tx.execute(
                     "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
                     &[DbVal::Int(13)],
+                )?;
+            }
+            let v14_applied = tx.query_opt(
+                "SELECT version FROM schema_migrations WHERE version = ?1",
+                &[DbVal::Int(14)],
+                |row| row.get_i64(0),
+            )?;
+            if v14_applied.is_none() {
+                tx.execute_batch(
+                    "ALTER TABLE projects ADD COLUMN IF NOT EXISTS build_agent TEXT;
+                     ALTER TABLE agent_profiles ADD COLUMN IF NOT EXISTS default_roles_json TEXT NOT NULL DEFAULT '[]';
+                     UPDATE agent_profiles
+                     SET default_roles_json = '[\"plan_review\"]'
+                     WHERE is_default_review = 1 AND default_roles_json = '[]';",
+                )?;
+                tx.execute(
+                    "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
+                    &[DbVal::Int(14)],
                 )?;
             }
             Ok::<(), DbError>(())

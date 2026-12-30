@@ -3,6 +3,7 @@
   import LedgerPanel from "./LedgerPanel.svelte";
   import SpecPanel from "./SpecPanel.svelte";
   import type {
+    AgentProfile,
     ApprovalStatus,
     Attachment,
     Comment,
@@ -15,6 +16,7 @@
     ProjectEvent,
     ProjectSummary,
     Run,
+    StartBuildResponse,
     WorkflowDetail,
     WorkflowRun,
   } from "../lib/types";
@@ -176,10 +178,62 @@
   let editDefaultBranch = $state("");
   let savingRepo = $state(false);
 
+  // Agent profiles & Edit Builder inline form
+  let agentProfiles = $state<AgentProfile[]>([]);
+  let showEditBuilder = $state(false);
+  let editBuildAgent = $state("");
+  let savingBuilder = $state(false);
+  let startingBuild = $state(false);
+
   // Approval / Request Changes
   let showChangesBox = $state(false);
   let changesNote = $state("");
   let submittingApproval = $state(false);
+
+  let defaultBuildProfile = $derived(
+    agentProfiles.find(
+      (p) =>
+        p.is_default_build ||
+        (Array.isArray(p.default_roles) && p.default_roles.includes("build")),
+    ) ?? null,
+  );
+
+  function resolveBuilderInfo(buildAgent: string | null | undefined): {
+    label: string | null;
+    isExplicit: boolean;
+    isConfigured: boolean;
+  } {
+    const raw = (buildAgent ?? "").trim();
+    if (raw) {
+      const match = agentProfiles.find((p) => p.id === raw || p.label === raw);
+      return {
+        label: match ? match.label : raw,
+        isExplicit: true,
+        isConfigured: true,
+      };
+    }
+    if (defaultBuildProfile) {
+      return {
+        label: defaultBuildProfile.label,
+        isExplicit: false,
+        isConfigured: true,
+      };
+    }
+    return {
+      label: null,
+      isExplicit: false,
+      isConfigured: false,
+    };
+  }
+
+  async function loadAgentProfiles() {
+    try {
+      const list = await api<AgentProfile[]>("GET", "/agent-profiles");
+      agentProfiles = Array.isArray(list) ? list : [];
+    } catch {
+      // Non-fatal: keep existing list if profiles endpoint is unavailable.
+    }
+  }
 
   // Quick Add Issue form
   let newIssueTitle = $state("");
@@ -235,6 +289,7 @@
 
   // Clear pending notice timeout on teardown.
   $effect(() => {
+    void loadAgentProfiles();
     return () => {
       if (noticeTimer) clearTimeout(noticeTimer);
     };
@@ -359,6 +414,8 @@
       showEditRepo = false;
       editRepo = "";
       editDefaultBranch = "";
+      showEditBuilder = false;
+      editBuildAgent = "";
       newIssueMilestone = "";
       specMode = "read";
       openSpecCommentCount = 0;
@@ -427,7 +484,7 @@
   });
 
   async function refreshAll() {
-    await onRefresh();
+    await Promise.all([onRefresh(), loadAgentProfiles()]);
     if (selectedProjectId) {
       await loadProject(selectedProjectId, showArchived);
     }
@@ -517,6 +574,8 @@
     showEditRepo = false;
     editRepo = "";
     editDefaultBranch = "";
+    showEditBuilder = false;
+    editBuildAgent = "";
     newIssueMilestone = "";
     error = "";
   }
@@ -574,7 +633,64 @@
     editRepo = repo ?? "";
     editDefaultBranch = defaultBranch || "main";
     showEditRepo = true;
+    showEditBuilder = false;
     showChangesBox = false;
+  }
+
+  function openEditBuilder(buildAgent: string | null | undefined) {
+    if (showEditBuilder) {
+      showEditBuilder = false;
+      return;
+    }
+    editBuildAgent = buildAgent ?? "";
+    showEditBuilder = true;
+    showEditRepo = false;
+    showChangesBox = false;
+  }
+
+  function toggleChangesBox() {
+    const next = !showChangesBox;
+    showChangesBox = next;
+    if (next) {
+      showEditRepo = false;
+      showEditBuilder = false;
+    }
+  }
+
+  async function saveProjectBuilder(event: SubmitEvent, projectId: string) {
+    event.preventDefault();
+    savingBuilder = true;
+    await runAction(async () => {
+      const value = editBuildAgent.trim() || null;
+      await api("PATCH", `/projects/${encodeURIComponent(projectId)}`, {
+        build_agent: value,
+      });
+      showEditBuilder = false;
+      showNotice(
+        value ? "Updated builder profile." : "Builder set to workspace default.",
+      );
+      await refreshAll();
+    });
+    savingBuilder = false;
+  }
+
+  async function startBuild(projectId: string) {
+    startingBuild = true;
+    await runAction(async () => {
+      const res = await api<StartBuildResponse>(
+        "POST",
+        `/projects/${encodeURIComponent(projectId)}/build`,
+        {},
+      );
+      const issuePart = res.issue ? ` for ${res.issue.id}` : "";
+      if (res.already_queued) {
+        showNotice(`Build already queued (${res.run.id}${issuePart}).`);
+      } else {
+        showNotice(`Started build (${res.run.id}${issuePart}).`);
+      }
+      await refreshAll();
+    });
+    startingBuild = false;
   }
 
   async function saveProjectRepo(event: SubmitEvent, projectId: string) {
@@ -1118,6 +1234,7 @@
       {@const proj = projectDetail?.project ?? selectedProjectSummary!}
       {@const counts = projectStatus?.counts ?? selectedProjectSummary?.counts}
       {@const specVer = loadedSpecVersion ?? proj.spec_version ?? 1}
+      {@const builderInfo = resolveBuilderInfo(proj.build_agent)}
       {@const totalIssues =
         counts?.total ??
         projectDetail?.issues.filter((i) => !i.archived_at).length ??
@@ -1157,6 +1274,19 @@
                 onclick={() => openEditRepo(proj.repo, proj.default_branch)}
               >
                 {proj.repo ? "Edit repo" : "+ Repo"}
+              </button>
+              <button
+                type="button"
+                class="ghost small"
+                aria-expanded={showEditBuilder}
+                title={builderInfo.isConfigured
+                  ? builderInfo.isExplicit
+                    ? `Explicit builder: ${builderInfo.label}`
+                    : `Default build profile: ${builderInfo.label}`
+                  : "No builder assigned and no default build profile configured"}
+                onclick={() => openEditBuilder(proj.build_agent)}
+              >
+                {builderInfo.label ? `Builder: ${builderInfo.label}` : "+ Builder"}
               </button>
               {#if proj.archived_at}
                 <span class="pill archived">archived</span>
@@ -1262,6 +1392,42 @@
                   type="button"
                   class="ghost small"
                   onclick={() => (showEditRepo = false)}
+                >
+                  Cancel
+                </button>
+              </div>
+            </form>
+          {/if}
+
+          {#if showEditBuilder}
+            <form
+              class="plan-drawer stack"
+              onsubmit={(e) => void saveProjectBuilder(e, proj.id)}
+            >
+              <label class="field">
+                Builder profile
+                <select bind:value={editBuildAgent}>
+                  <option value="">
+                    Use default{defaultBuildProfile ? ` (${defaultBuildProfile.label})` : " (none configured)"}
+                  </option>
+                  {#if proj.build_agent && !agentProfiles.some((p) => p.id === proj.build_agent || p.label === proj.build_agent)}
+                    <option value={proj.build_agent}>{proj.build_agent} (custom)</option>
+                  {/if}
+                  {#each agentProfiles as p (p.id)}
+                    <option value={p.id}>
+                      {p.label}{p.model ? ` (${p.model})` : ""}
+                    </option>
+                  {/each}
+                </select>
+              </label>
+              <div class="row">
+                <button type="submit" class="primary small" disabled={savingBuilder}>
+                  {savingBuilder ? "Saving…" : "Save Builder"}
+                </button>
+                <button
+                  type="button"
+                  class="ghost small"
+                  onclick={() => (showEditBuilder = false)}
                 >
                   Cancel
                 </button>
@@ -1385,8 +1551,8 @@
               {approvalLabel(proj.approval_status)}
             </span>
             <span class="subnav-sep" aria-hidden="true"></span>
-            {#if projectTab !== "spec"}
-              {#if proj.approval_status !== "approved"}
+            {#if proj.approval_status !== "approved"}
+              {#if projectTab !== "spec"}
                 <button
                   type="button"
                   class="primary small"
@@ -1403,15 +1569,39 @@
                     View Diff
                   </button>
                 {/if}
+              {:else}
                 <button
                   type="button"
-                  class="ok small"
-                  disabled={submittingApproval}
-                  onclick={() => setProjectApproval(proj.id, "approved")}
+                  class="small"
+                  onclick={() =>
+                    (specMode = specMode === "diff" ? "read" : "diff")}
                 >
-                  Approve
+                  {specMode === "diff" ? "Read & Comment" : "View Diff"}
                 </button>
-              {:else}
+              {/if}
+              <button
+                type="button"
+                class="ok small"
+                disabled={submittingApproval}
+                onclick={() => setProjectApproval(proj.id, "approved")}
+              >
+                Approve
+              </button>
+            {:else}
+              <button
+                type="button"
+                class="primary small"
+                disabled={startingBuild || !builderInfo.isConfigured}
+                title={!builderInfo.isConfigured
+                  ? "Assign a builder profile on this plan or mark a default build profile in Settings."
+                  : builderInfo.label
+                    ? `Start build with ${builderInfo.label}`
+                    : "Start build"}
+                onclick={() => void startBuild(proj.id)}
+              >
+                {startingBuild ? "Starting…" : "Start Build"}
+              </button>
+              {#if projectTab !== "spec"}
                 <button
                   type="button"
                   class="small"
@@ -1424,43 +1614,24 @@
                     ? "View Diff"
                     : "View Spec"}
                 </button>
-                <button
-                  type="button"
-                  class="warn small"
-                  disabled={submittingApproval}
-                  onclick={() => (showChangesBox = !showChangesBox)}
-                >
-                  Request changes
-                </button>
-              {/if}
-            {:else}
-              <button
-                type="button"
-                class="small"
-                onclick={() =>
-                  (specMode = specMode === "diff" ? "read" : "diff")}
-              >
-                {specMode === "diff" ? "Read & Comment" : "View Diff"}
-              </button>
-              {#if proj.approval_status !== "approved"}
-                <button
-                  type="button"
-                  class="ok small"
-                  disabled={submittingApproval}
-                  onclick={() => setProjectApproval(proj.id, "approved")}
-                >
-                  Approve
-                </button>
               {:else}
                 <button
                   type="button"
-                  class="warn small"
-                  disabled={submittingApproval}
-                  onclick={() => (showChangesBox = !showChangesBox)}
+                  class="small"
+                  onclick={() =>
+                    (specMode = specMode === "diff" ? "read" : "diff")}
                 >
-                  Request changes
+                  {specMode === "diff" ? "Read & Comment" : "View Diff"}
                 </button>
               {/if}
+              <button
+                type="button"
+                class="ghost small"
+                disabled={submittingApproval}
+                onclick={toggleChangesBox}
+              >
+                Request changes
+              </button>
             {/if}
           </div>
         </div>

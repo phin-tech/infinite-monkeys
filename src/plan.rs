@@ -1757,6 +1757,14 @@ pub fn submit_review(
     let mut triggered = Vec::new();
     match req.status {
         Some(ApprovalStatus::Approved) => {
+            automation::close_open_plan_review_runs(
+                store,
+                project_id,
+                actor,
+                false,
+                "plan_approved",
+                now,
+            )?;
             triggered = automation::on_plan_approved(store, project_id, actor, now)?;
         }
         Some(ApprovalStatus::ChangesRequested) => {
@@ -1805,7 +1813,16 @@ pub fn submit_review(
             }
         }
         _ => {
-            let _ = spec_changed;
+            if spec_changed {
+                automation::close_open_plan_review_runs(
+                    store,
+                    project_id,
+                    actor,
+                    true,
+                    "spec_revised",
+                    now,
+                )?;
+            }
         }
     }
 
@@ -1817,6 +1834,176 @@ pub fn submit_review(
         },
         triggered,
     ))
+}
+
+/// Request payload to explicitly start a build Run for an approved project.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StartBuildRequest {
+    #[serde(default)]
+    pub agent_name: Option<String>,
+    #[serde(default)]
+    pub issue_id: Option<String>,
+    #[serde(default)]
+    pub prompt: Option<String>,
+}
+
+/// Result returned when starting (or deduplicating) a project build Run.
+#[derive(Debug, Clone, Serialize)]
+pub struct StartBuildResult {
+    pub run: Run,
+    pub already_queued: bool,
+    pub issue: Option<Issue>,
+}
+
+/// Explicitly enqueues a `plan_build` Run for an approved project.
+///
+/// Refuses unapproved plans with `WorkError::Conflict` (HTTP 409). Resolves the target agent from
+/// `req.agent_name`, then `project.build_agent`, then the default `"build"` agent profile; returns
+/// `WorkError::Invalid` (HTTP 400) if none is configured. Idempotent while a `plan_build` run for
+/// the same project and issue is already queued or running.
+pub fn start_build(
+    store: &Store,
+    project_id: &str,
+    req: &StartBuildRequest,
+    actor: &str,
+    now: i64,
+) -> Result<StartBuildResult, WorkError> {
+    let project = store.project(project_id)?;
+    if project.approval_status != ApprovalStatus::Approved {
+        return Err(WorkError::Conflict(format!(
+            "project {project_id} must be approved before starting a build (current status: {})",
+            project.approval_status.as_str()
+        )));
+    }
+
+    let agent_name = req
+        .agent_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            project
+                .build_agent
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            store
+                .default_agent_profile_for_role("build")
+                .ok()
+                .flatten()
+                .map(|p| p.id)
+        })
+        .ok_or_else(|| {
+            WorkError::Invalid(format!(
+                "no build agent configured for project {project_id}: pass agent_name, set project.build_agent, or configure a default 'build' agent profile"
+            ))
+        })?;
+
+    let issue = match req
+        .issue_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(issue_id) => {
+            let issue = store.issue(issue_id)?;
+            if issue.project.as_deref() != Some(project_id) {
+                return Err(WorkError::Invalid(format!(
+                    "issue {issue_id} does not belong to project {project_id}"
+                )));
+            }
+            Some(issue)
+        }
+        None => plan_status(store, project_id, now)?.ready.into_iter().next(),
+    };
+
+    let existing_id = match issue.as_ref() {
+        Some(issue) => store.db().query_opt(
+            "SELECT id FROM runs
+             WHERE trigger_kind = 'plan_build'
+               AND project_id = ?1
+               AND issue_id = ?2
+               AND status IN ('queued', 'running')
+             LIMIT 1",
+            &[project_id.into(), issue.id.as_str().into()],
+            |row| row.get_string(0),
+        )?,
+        None => store.db().query_opt(
+            "SELECT id FROM runs
+             WHERE trigger_kind = 'plan_build'
+               AND project_id = ?1
+               AND issue_id IS NULL
+               AND status IN ('queued', 'running')
+             LIMIT 1",
+            &[project_id.into()],
+            |row| row.get_string(0),
+        )?,
+    };
+    if let Some(run_id) = existing_id {
+        let run = automation::get_run(store, &run_id)?;
+        return Ok(StartBuildResult {
+            run,
+            already_queued: true,
+            issue,
+        });
+    }
+
+    let prompt = match req
+        .prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(custom) => custom.to_string(),
+        None => match issue.as_ref() {
+            Some(issue) => format!(
+                "Build approved project {} ({}, spec v{}): start with issue {} ({}).",
+                project.name, project.id, project.spec_version, issue.id, issue.title
+            ),
+            None => format!(
+                "Build approved project {} ({}, spec v{}).",
+                project.name, project.id, project.spec_version
+            ),
+        },
+    };
+
+    let run = automation::enqueue_run(
+        store,
+        &EnqueueRun {
+            trigger_kind: "plan_build",
+            trigger_id: Some(project_id),
+            project_id: Some(project_id),
+            issue_id: issue.as_ref().map(|i| i.id.as_str()),
+            agent_name: &agent_name,
+            prompt: &prompt,
+            ..EnqueueRun::default()
+        },
+        now,
+    )?;
+
+    store.record_event(
+        Some(project_id),
+        issue.as_ref().map(|i| i.id.as_str()),
+        actor,
+        "build_started",
+        &json!({
+            "run_id": run.id,
+            "agent_name": run.agent_name,
+            "issue_id": run.issue_id,
+            "spec_version": project.spec_version,
+        }),
+        now,
+    )?;
+
+    Ok(StartBuildResult {
+        run,
+        already_queued: false,
+        issue,
+    })
 }
 
 /// Returns the current spec review state, revision history, inline comments, and optional unified diff from `after_version`.
@@ -2582,5 +2769,220 @@ mod tests {
         let diff = compute_line_diff("a\nb\nc\n", "a\nB\nc\n");
         assert!(diff.contains("-b"));
         assert!(diff.contains("+B"));
+    }
+
+    #[test]
+    fn close_open_plan_review_runs_on_approve_and_spec_revision() {
+        let store = Store::in_memory().unwrap();
+        let project = store
+            .create_project("ReviewClose", "", "v1", "sam", 1_000)
+            .unwrap();
+        store
+            .update_project_by(
+                &project.id,
+                &ProjectPatch {
+                    review_agent: Some(Some("reviewer".to_string())),
+                    ..ProjectPatch::default()
+                },
+                "sam",
+                1_001,
+            )
+            .unwrap();
+
+        // Request changes -> enqueues queued plan_review run.
+        let (_, triggered) = submit_review(
+            &store,
+            &project.id,
+            &ReviewRequest {
+                status: Some(ApprovalStatus::ChangesRequested),
+                note: Some("Fix scope".to_string()),
+                ..ReviewRequest::default()
+            },
+            "sam",
+            1_010,
+        )
+        .unwrap();
+        assert_eq!(triggered.len(), 1);
+        let run1 = &triggered[0].0;
+
+        // Another changes_requested does NOT close the open run.
+        submit_review(
+            &store,
+            &project.id,
+            &ReviewRequest {
+                status: Some(ApprovalStatus::ChangesRequested),
+                note: Some("Still needs work".to_string()),
+                ..ReviewRequest::default()
+            },
+            "sam",
+            1_020,
+        )
+        .unwrap();
+        assert_eq!(
+            automation::get_run(&store, &run1.id).unwrap().status,
+            crate::state::RunStatus::Queued
+        );
+
+        // Claim run1 so it is running, then enqueue a second queued plan_review run.
+        let claimed = automation::claim_next_run(&store, "reviewer", 60, 1_025)
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.id, run1.id);
+        let queued2 = automation::enqueue_run(
+            &store,
+            &EnqueueRun {
+                trigger_kind: "plan_review",
+                trigger_id: Some(&project.id),
+                project_id: Some(&project.id),
+                agent_name: "reviewer-2",
+                prompt: "Also review",
+                ..EnqueueRun::default()
+            },
+            1_026,
+        )
+        .unwrap();
+
+        // Revising spec without approval completes running run1 and cancels queued2.
+        submit_review(
+            &store,
+            &project.id,
+            &ReviewRequest {
+                spec: Some("v2".to_string()),
+                ..ReviewRequest::default()
+            },
+            "planner",
+            1_030,
+        )
+        .unwrap();
+        let r1_after = automation::get_run(&store, &run1.id).unwrap();
+        assert_eq!(r1_after.status, crate::state::RunStatus::Completed);
+        assert_eq!(r1_after.outcome, Some(crate::state::RunOutcome::Done));
+        let r2_after = automation::get_run(&store, &queued2.id).unwrap();
+        assert_eq!(r2_after.status, crate::state::RunStatus::Canceled);
+
+        // Approving cancels any remaining queued/running plan_review runs.
+        let queued3 = automation::enqueue_run(
+            &store,
+            &EnqueueRun {
+                trigger_kind: "plan_review",
+                trigger_id: Some(&project.id),
+                project_id: Some(&project.id),
+                agent_name: "reviewer-3",
+                prompt: "Pending",
+                ..EnqueueRun::default()
+            },
+            1_035,
+        )
+        .unwrap();
+        submit_review(
+            &store,
+            &project.id,
+            &ReviewRequest {
+                status: Some(ApprovalStatus::Approved),
+                ..ReviewRequest::default()
+            },
+            "sam",
+            1_040,
+        )
+        .unwrap();
+        assert_eq!(
+            automation::get_run(&store, &queued3.id).unwrap().status,
+            crate::state::RunStatus::Canceled
+        );
+    }
+
+    #[test]
+    fn start_build_enforces_approval_agent_precedence_and_idempotency() {
+        let store = Store::in_memory().unwrap();
+        let project = store
+            .create_project("BuildProj", "", "spec", "sam", 1_000)
+            .unwrap();
+        let other = store
+            .create_project("OtherProj", "", "spec", "sam", 1_000)
+            .unwrap();
+        let other_issue = store
+            .create_issue_in(
+                &IssueDraft {
+                    title: "Other",
+                    project: Some(&other.id),
+                    ..IssueDraft::default()
+                },
+                1_001,
+            )
+            .unwrap();
+
+        // Unapproved -> Conflict (409).
+        assert!(matches!(
+            start_build(&store, &project.id, &StartBuildRequest::default(), "sam", 1_010),
+            Err(WorkError::Conflict(_))
+        ));
+
+        // Approve project; still no build agent -> Invalid (400).
+        store
+            .set_project_approval(&project.id, ApprovalStatus::Approved, "sam", None, 1_020)
+            .unwrap();
+        assert!(matches!(
+            start_build(&store, &project.id, &StartBuildRequest::default(), "sam", 1_021),
+            Err(WorkError::Invalid(_))
+        ));
+
+        // Wrong-project issue -> Invalid (400).
+        assert!(matches!(
+            start_build(
+                &store,
+                &project.id,
+                &StartBuildRequest {
+                    agent_name: Some("custom-builder".to_string()),
+                    issue_id: Some(other_issue.id.clone()),
+                    ..StartBuildRequest::default()
+                },
+                "sam",
+                1_022,
+            ),
+            Err(WorkError::Invalid(_))
+        ));
+
+        // Default build profile used as fallback.
+        let build_profile = store
+            .create_agent_profile(
+                &crate::store::NewAgentProfile {
+                    label: "Default Builder".to_string(),
+                    agent: "codex".to_string(),
+                    is_default_build: true,
+                    ..crate::store::NewAgentProfile::default()
+                },
+                1_025,
+            )
+            .unwrap();
+        let ready_issue = store
+            .create_issue_in(
+                &IssueDraft {
+                    title: "First Task",
+                    project: Some(&project.id),
+                    ..IssueDraft::default()
+                },
+                1_026,
+            )
+            .unwrap();
+
+        let first = start_build(&store, &project.id, &StartBuildRequest::default(), "sam", 1_030)
+            .unwrap();
+        assert!(!first.already_queued);
+        assert_eq!(first.run.agent_name, build_profile.id);
+        assert_eq!(first.run.trigger_kind, "plan_build");
+        assert_eq!(
+            first.issue.as_ref().map(|i| i.id.as_str()),
+            Some(ready_issue.id.as_str())
+        );
+
+        // Second call is idempotent.
+        let second = start_build(&store, &project.id, &StartBuildRequest::default(), "sam", 1_031)
+            .unwrap();
+        assert!(second.already_queued);
+        assert_eq!(second.run.id, first.run.id);
+
+        // build_started event recorded.
+        let events = store.events_for_project(&project.id).unwrap();
+        assert!(events.iter().any(|e| e.kind == "build_started"));
     }
 }

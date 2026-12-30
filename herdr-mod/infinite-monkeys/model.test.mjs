@@ -14,6 +14,8 @@ import {
   findProfileForRun,
   findTerminalForRun,
   formatProfileBadge,
+  groupRuns,
+  isDefaultForRole,
   isRiskyProfile,
   normalizeServerUrl,
   profileLabel,
@@ -64,7 +66,7 @@ test("summarizeCounts and approvalLabel compute expected dashboard totals", () =
   assert.deepEqual(counts, {
     plans: 2,
     waitingReview: 1,
-    queued: 1,
+    queued: 2,
     running: 1,
   });
   assert.equal(approvalLabel("approved"), "Approved");
@@ -227,4 +229,133 @@ test("server-defined agentTypes override flags including mcp_approve_args and pr
     "-p",
     "Do work",
   ]);
+});
+
+test("isDefaultForRole checks default_roles and legacy boolean flags", () => {
+  assert.equal(isDefaultForRole({ default_roles: ["build"] }, "build"), true);
+  assert.equal(isDefaultForRole({ default_roles: ["build"] }, "plan_review"), false);
+  assert.equal(isDefaultForRole({ is_default_review: true }, "plan_review"), true);
+  assert.equal(isDefaultForRole({ is_default_build: true }, "build"), true);
+  assert.equal(isDefaultForRole(null, "build"), false);
+});
+
+test("groupRuns splits plan_review runs from build and other runs", () => {
+  const snap = demoSnapshot();
+  const { planReviews, buildRuns } = groupRuns(snap.runs);
+  assert.deepEqual(
+    planReviews.map((r) => r.id),
+    ["RUN-DEMO1"],
+  );
+  assert.deepEqual(
+    buildRuns.map((r) => r.id),
+    ["RUN-DEMO2", "RUN-DEMO3"],
+  );
+});
+
+test("findProfileForRun resolves plan_build and plan_review by project assignment and role", () => {
+  const profiles = [
+    { id: "PRF-REV", label: "Reviewer", plugin_id: "herdr", is_default_review: true },
+    { id: "PRF-BLD", label: "Builder", plugin_id: "herdr", is_default_build: true },
+    { id: "PRF-ALT", label: "Alt Builder", plugin_id: "other", default_roles: [] },
+  ];
+  const projects = [
+    { id: "PRJ-1", review_agent: "PRF-REV", build_agent: "PRF-ALT" },
+    { id: "PRJ-2" },
+  ];
+
+  // Exact match always wins.
+  assert.equal(
+    findProfileForRun({ agent_name: "PRF-BLD", trigger_kind: "plan_review", project_id: "PRJ-1" }, profiles, projects)?.id,
+    "PRF-BLD",
+  );
+  // plan_build prefers project.build_agent.
+  assert.equal(
+    findProfileForRun({ agent_name: "herdr", trigger_kind: "plan_build", project_id: "PRJ-1" }, profiles, projects)?.id,
+    "PRF-ALT",
+  );
+  // plan_build falls back to plugin_id + build default role.
+  assert.equal(
+    findProfileForRun({ agent_name: "herdr", trigger_kind: "plan_build", project_id: "PRJ-2" }, profiles, projects)?.id,
+    "PRF-BLD",
+  );
+  // plan_review prefers project.review_agent.
+  assert.equal(
+    findProfileForRun({ agent_name: "unknown", trigger_kind: "plan_review", project_id: "PRJ-1" }, profiles, projects)?.id,
+    "PRF-REV",
+  );
+});
+
+test("buildAgentPrompt handles plan_build with and without issue_id", () => {
+  const withIssue = buildAgentPrompt(
+    { id: "RUN-B1", project_id: "PRJ-1", issue_id: "ISS-9", trigger_kind: "plan_build" },
+    null,
+  );
+  assert.match(withIssue, /ISS-9/);
+  assert.match(withIssue, /PRJ-1/);
+  assert.match(withIssue, /RUN-B1/);
+  assert.match(withIssue, /show_issue/);
+  assert.match(withIssue, /claim_issue/);
+  assert.match(withIssue, /complete_step/);
+  assert.match(withIssue, /finish_run/);
+
+  const withoutIssue = buildAgentPrompt(
+    { id: "RUN-B2", project_id: "PRJ-1", trigger_kind: "plan_build" },
+    null,
+  );
+  assert.match(withoutIssue, /PRJ-1/);
+  assert.match(withoutIssue, /RUN-B2/);
+  assert.match(withoutIssue, /plan_status/);
+  assert.match(withoutIssue, /next_step/);
+
+  const customPrompt = buildAgentPrompt(
+    { id: "RUN-B3", project_id: "PRJ-1", issue_id: "ISS-10", trigger_kind: "plan_build", prompt: "Custom build instructions" },
+    null,
+  );
+  assert.equal(customPrompt, "Custom build instructions");
+});
+
+test("buildHcLaunchArgs includes trigger_kind and optional issue_id labels", () => {
+  const agentTypes = [
+    {
+      id: "codex",
+      label: "Codex",
+      bin: "codex",
+      subcommand: [],
+      model_flag: "--model",
+      prompt_flag: null,
+      ask_args: [],
+      auto_edit_args: [],
+      yolo_args: [],
+      sandbox_off_args: [],
+      effort_flag: null,
+      mcp_approve_args: [],
+      extra_args: [],
+    },
+  ];
+  const profile = { id: "PRF-CODEX", agent: "codex" };
+  const args = buildHcLaunchArgs(
+    { id: "RUN-B1", project_id: "PRJ-2", issue_id: "ISS-42", trigger_kind: "plan_build" },
+    profile,
+    null,
+    { agentTypes },
+  );
+  assert.ok(args.includes("monkeys.trigger_kind=plan_build"));
+  assert.ok(args.includes("monkeys.issue_id=ISS-42"));
+
+  const noIssueArgs = buildHcLaunchArgs(
+    { id: "RUN-R1", project_id: "PRJ-2", trigger_kind: "plan_review" },
+    profile,
+    null,
+    { agentTypes },
+  );
+  assert.ok(noIssueArgs.includes("monkeys.trigger_kind=plan_review"));
+  assert.ok(!noIssueArgs.some((a) => a.startsWith("monkeys.issue_id=")));
+});
+
+test("describeRun formats plan_build subtitle with issue_id", () => {
+  const snap = demoSnapshot();
+  const buildRun = snap.runs.find((r) => r.id === "RUN-DEMO3");
+  const info = describeRun(buildRun, snap.projects, snap.profiles);
+  assert.equal(info.title, "Remote plugin-worker TLS");
+  assert.equal(info.subtitle, "Build · ISS-DEMO1 · Codex YOLO (Herdr)");
 });

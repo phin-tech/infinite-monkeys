@@ -186,6 +186,7 @@
   let atExtraArgs = $state("");
 
   // Create / Edit Profile form state
+  const KNOWN_DEFAULT_ROLES = new Set(["plan_review", "build", "code_review"]);
   let editingId = $state<string | null>(null);
   let label = $state("");
   let pluginId = $state("");
@@ -195,12 +196,55 @@
   let sandbox = $state<SandboxMode>("default");
   let effort = $state<"" | EffortLevel>("");
   let isDefaultReview = $state(false);
+  let isDefaultBuild = $state(false);
+  let isDefaultCodeReview = $state(false);
+  let otherDefaultRoles = $state<string[]>([]);
 
   let noticeTimer: ReturnType<typeof setTimeout> | null = null;
 
+  function profileRoles(p: AgentProfile): string[] {
+    return Array.isArray(p.default_roles) ? p.default_roles : [];
+  }
+
+  function hasDefaultRole(p: AgentProfile, role: string): boolean {
+    return profileRoles(p).includes(role);
+  }
+
+  function isReviewDefault(p: AgentProfile): boolean {
+    return p.is_default_review || hasDefaultRole(p, "plan_review");
+  }
+
+  function isBuildDefault(p: AgentProfile): boolean {
+    return p.is_default_build || hasDefaultRole(p, "build");
+  }
+
+  function isCodeReviewDefault(p: AgentProfile): boolean {
+    return hasDefaultRole(p, "code_review");
+  }
+
+  function computeDefaultRoles(): string[] {
+    const roles: string[] = [...otherDefaultRoles];
+    if (isDefaultReview && !roles.includes("plan_review")) {
+      roles.push("plan_review");
+    }
+    if (isDefaultBuild && !roles.includes("build")) {
+      roles.push("build");
+    }
+    if (isDefaultCodeReview && !roles.includes("code_review")) {
+      roles.push("code_review");
+    }
+    return roles;
+  }
+
   let isRisky = $derived(permissionMode === "yolo" || sandbox === "off");
   let defaultReviewProfile = $derived(
-    profiles.find((p) => p.is_default_review) ?? null,
+    profiles.find((p) => isReviewDefault(p)) ?? null,
+  );
+  let defaultBuildProfile = $derived(
+    profiles.find((p) => isBuildDefault(p)) ?? null,
+  );
+  let defaultCodeReviewProfile = $derived(
+    profiles.find((p) => isCodeReviewDefault(p)) ?? null,
   );
   let unrestrictedProfilesCount = $derived(
     profiles.filter(
@@ -268,6 +312,9 @@
     sandbox = "default";
     effort = "";
     isDefaultReview = false;
+    isDefaultBuild = false;
+    isDefaultCodeReview = false;
+    otherDefaultRoles = [];
   }
 
   function startEdit(profile: AgentProfile) {
@@ -279,7 +326,12 @@
     permissionMode = profile.permission_mode;
     sandbox = profile.sandbox;
     effort = profile.effort ?? "";
-    isDefaultReview = profile.is_default_review;
+    isDefaultReview = isReviewDefault(profile);
+    isDefaultBuild = isBuildDefault(profile);
+    isDefaultCodeReview = isCodeReviewDefault(profile);
+    otherDefaultRoles = profileRoles(profile).filter(
+      (r) => !KNOWN_DEFAULT_ROLES.has(r),
+    );
     error = "";
     activeSection = "profiles";
   }
@@ -474,6 +526,8 @@
       const normalizedModel = model.trim() || null;
       const normalizedEffort: EffortLevel | null = effort === "" ? null : effort;
 
+      const defaultRoles = computeDefaultRoles();
+
       if (editingId) {
         const patch: AgentProfilePatch = {
           label: trimmedLabel,
@@ -484,6 +538,8 @@
           sandbox,
           effort: normalizedEffort,
           is_default_review: isDefaultReview,
+          is_default_build: isDefaultBuild,
+          default_roles: defaultRoles,
         };
         await api<AgentProfile>(
           "PATCH",
@@ -501,6 +557,8 @@
           sandbox,
           effort: normalizedEffort,
           is_default_review: isDefaultReview,
+          is_default_build: isDefaultBuild,
+          default_roles: defaultRoles,
         };
         await api<AgentProfile>("POST", "/agent-profiles", payload);
         showNotice(`Created profile "${trimmedLabel}".`);
@@ -547,6 +605,16 @@
           {#if defaultReviewProfile}
             <span class="pill ok">
               Default review: {defaultReviewProfile.label}
+            </span>
+          {/if}
+          {#if defaultBuildProfile}
+            <span class="pill info">
+              Default build: {defaultBuildProfile.label}
+            </span>
+          {/if}
+          {#if defaultCodeReviewProfile}
+            <span class="pill accent">
+              Default code review: {defaultCodeReviewProfile.label}
             </span>
           {/if}
           {#if usingFallbackAgentTypes}
@@ -768,8 +836,14 @@
                   <div style="min-width: 0;">
                     <div class="row" style="gap: 6px;">
                       <strong class="profile-label">{profile.label}</strong>
-                      {#if profile.is_default_review}
+                      {#if isReviewDefault(profile)}
                         <span class="pill ok">Default review</span>
+                      {/if}
+                      {#if isBuildDefault(profile)}
+                        <span class="pill info">Default build</span>
+                      {/if}
+                      {#if isCodeReviewDefault(profile)}
+                        <span class="pill accent">Default code review</span>
                       {/if}
                       {#if editingId === profile.id}
                         <span class="pill info">Editing</span>
@@ -823,6 +897,9 @@
                   {#if profile.effort}
                     <span class="pill mono">effort: {profile.effort}</span>
                   {/if}
+                  {#each profileRoles(profile) as role (role)}
+                    <span class="pill mono">role: {role}</span>
+                  {/each}
                 </div>
               </div>
             {/each}
@@ -937,13 +1014,40 @@
               </div>
             {/if}
 
-            <label
-              class="row"
-              style="gap: 7px; font-size: 13px; cursor: pointer;"
-            >
-              <input type="checkbox" bind:checked={isDefaultReview} />
-              <span>Default profile for plan reviews</span>
-            </label>
+            <fieldset class="roles-fieldset">
+              <legend class="roles-legend">Default roles</legend>
+              <div class="stack" style="gap: 6px;">
+                <label
+                  class="row"
+                  style="gap: 7px; font-size: 13px; cursor: pointer;"
+                >
+                  <input type="checkbox" bind:checked={isDefaultReview} />
+                  <span>Plan reviews</span>
+                </label>
+                <label
+                  class="row"
+                  style="gap: 7px; font-size: 13px; cursor: pointer;"
+                >
+                  <input type="checkbox" bind:checked={isDefaultBuild} />
+                  <span>Builds</span>
+                </label>
+                <label
+                  class="row"
+                  style="gap: 7px; font-size: 13px; cursor: pointer;"
+                >
+                  <input type="checkbox" bind:checked={isDefaultCodeReview} />
+                  <span>Code reviews</span>
+                </label>
+              </div>
+              {#if otherDefaultRoles.length > 0}
+                <div class="row" style="gap: 4px; margin-top: 6px;">
+                  <span class="meta" style="font-size: 11.5px;">Preserved:</span>
+                  {#each otherDefaultRoles as role (role)}
+                    <span class="pill mono" style="font-size: 11px;">{role}</span>
+                  {/each}
+                </div>
+              {/if}
+            </fieldset>
 
             <div class="row" style="margin-top: 2px;">
               <button type="submit" class="primary small" disabled={saving}>
@@ -1488,6 +1592,19 @@
     border: 1px solid var(--warn-border);
     font-size: 12.5px;
     line-height: 1.4;
+  }
+  .roles-fieldset {
+    margin: 0;
+    padding: 8px 10px 9px;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    background: var(--surface-muted);
+  }
+  .roles-legend {
+    padding: 0 4px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-muted);
   }
   .fallback-banner {
     padding: 8px 12px;

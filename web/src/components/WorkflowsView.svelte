@@ -2813,14 +2813,24 @@
                   </div>
                 </div>
 
-                <label class="field wf-prompt-field">
-                  <span>Prompt template</span>
-                  <textarea
-                    rows="4"
-                    bind:value={selectedStep.prompt_template}
-                    placeholder={"Instructions for {{issue.id}}: {{issue.title}}"}
-                  ></textarea>
-                </label>
+                {#if selectedStep.step_kind === "agent"}
+                  <label class="field wf-prompt-field">
+                    <span>Prompt template</span>
+                    <textarea
+                      rows="4"
+                      bind:value={selectedStep.prompt_template}
+                      placeholder={"Instructions for {{issue.id}}: {{issue.title}}"}
+                    ></textarea>
+                  </label>
+                {:else if selectedStep.step_kind === "check"}
+                  <div class="meta" style="padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface);">
+                    Runs deterministically inside the server at <strong>$0 token cost</strong> — no agent or prompt is used. Fails with a feedback comment if the check doesn't pass.
+                  </div>
+                {:else if selectedStep.step_kind === "wait"}
+                  <div class="meta" style="padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface);">
+                    Parks the workflow until a human or external signal calls <strong>Approve</strong>, <strong>Request changes</strong>, or <strong>Fail</strong>.
+                  </div>
+                {/if}
               </div>
             {/if}
           {:else if inspectorTab === "edges"}

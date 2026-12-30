@@ -328,6 +328,19 @@ pub fn handle_with_query_with_auth(
             collect_webhooks(&mut webhooks, triggered);
             Ok((200, json!(result.project)))
         }),
+        ("POST", ["projects", id, "build"]) => {
+            let req = if body.trim().is_empty() {
+                Ok(plan::StartBuildRequest::default())
+            } else {
+                parse::<plan::StartBuildRequest>(body)
+            };
+            req.and_then(|req| {
+                let result =
+                    plan::start_build(store, id, &req, &agent, now).map_err(Failure::Work)?;
+                let status = if result.already_queued { 200 } else { 201 };
+                Ok((status, json!(result)))
+            })
+        }
         ("POST", ["projects", id, "reviews"]) => {
             parse::<plan::ReviewRequest>(body).and_then(|req| {
                 let (result, triggered) =
@@ -2204,5 +2217,73 @@ mod tests {
 
         let missing = call(&store, "GET", "/agent-types/my-agent", &token, "");
         assert_eq!(missing.status, 404);
+    }
+
+    #[test]
+    fn post_project_build_statuses() {
+        let (store, token, _) = setup();
+        let created = call(
+            &store,
+            "POST",
+            "/projects",
+            &token,
+            r#"{"name":"Ship It","spec":"do the thing"}"#,
+        );
+        assert_eq!(created.status, 201);
+        let project_id = created.body["project"]["id"].as_str().unwrap();
+
+        // Unapproved -> 409.
+        let unapproved = call(
+            &store,
+            "POST",
+            &format!("/projects/{project_id}/build"),
+            &token,
+            "{}",
+        );
+        assert_eq!(unapproved.status, 409);
+
+        // Approve project.
+        let approved = call(
+            &store,
+            "POST",
+            &format!("/projects/{project_id}/approve"),
+            &token,
+            r#"{"status":"approved"}"#,
+        );
+        assert_eq!(approved.status, 200);
+
+        // No build agent -> 400.
+        let missing_agent = call(
+            &store,
+            "POST",
+            &format!("/projects/{project_id}/build"),
+            &token,
+            "{}",
+        );
+        assert_eq!(missing_agent.status, 400);
+
+        // Explicit agent_name -> 201.
+        let started = call(
+            &store,
+            "POST",
+            &format!("/projects/{project_id}/build"),
+            &token,
+            r#"{"agent_name":"builder-1"}"#,
+        );
+        assert_eq!(started.status, 201);
+        assert_eq!(started.body["already_queued"], false);
+        assert_eq!(started.body["run"]["agent_name"], "builder-1");
+
+        // Repeat -> 200 already_queued.
+        let dup = call(
+            &store,
+            "POST",
+            &format!("/projects/{project_id}/build"),
+            &token,
+            r#"{"agent_name":"builder-1"}"#,
+        );
+        assert_eq!(dup.status, 200);
+        assert_eq!(dup.body["already_queued"], true);
+        assert_eq!(dup.body["run"]["id"], started.body["run"]["id"]);
     }
 }

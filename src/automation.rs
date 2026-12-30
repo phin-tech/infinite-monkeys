@@ -310,6 +310,70 @@ pub fn renew_run(
     get_run(store, run_id)
 }
 
+/// Closes any open (`queued` or `running`) `plan_review` Runs for `project_id`.
+///
+/// Queued runs are always transitioned to `canceled` (since `queued -> completed` is illegal).
+/// Running runs are transitioned to `completed` with outcome `done` when `complete_running` is true,
+/// or `canceled` otherwise. Records a `"run_completed"` or `"run_canceled"` event for each closed run.
+pub fn close_open_plan_review_runs(
+    store: &Store,
+    project_id: &str,
+    actor: &str,
+    complete_running: bool,
+    reason: &str,
+    now: i64,
+) -> Result<Vec<Run>, WorkError> {
+    let sql = format!(
+        "SELECT {RUN_COLUMNS} FROM runs
+         WHERE trigger_kind = 'plan_review'
+           AND project_id = ?1
+           AND status IN ('queued', 'running')
+         ORDER BY created_at ASC, step_order ASC, id ASC"
+    );
+    let open = store.db().query_all(&sql, &[project_id.into()], run_from_row)?;
+    let mut closed = Vec::with_capacity(open.len());
+    for run in open {
+        let should_complete = complete_running && run.status == RunStatus::Running;
+        let target_status = if should_complete {
+            RunStatus::Completed
+        } else {
+            RunStatus::Canceled
+        };
+        let next_status = run.status.transition(target_status)?;
+        let (outcome, event_kind) = if should_complete {
+            (Some(RunOutcome::Done), "run_completed")
+        } else {
+            (None, "run_canceled")
+        };
+        store.db().execute(
+            "UPDATE runs
+             SET status = ?2, outcome = ?3, claimed_by = NULL, lease_until = NULL, finished_at = ?4
+             WHERE id = ?1",
+            &[
+                run.id.as_str().into(),
+                next_status.into(),
+                outcome.into(),
+                now.into(),
+            ],
+        )?;
+        let updated = get_run(store, &run.id)?;
+        store.record_event(
+            updated.project_id.as_deref(),
+            updated.issue_id.as_deref(),
+            actor,
+            event_kind,
+            &serde_json::json!({
+                "run_id": updated.id,
+                "agent_name": updated.agent_name,
+                "reason": reason,
+            }),
+            now,
+        )?;
+        closed.push(updated);
+    }
+    Ok(closed)
+}
+
 /// Cancels a queued or running Run.
 pub fn cancel_run(store: &Store, run_id: &str, actor: &str, now: i64) -> Result<Run, WorkError> {
     let run = get_run(store, run_id)?;
