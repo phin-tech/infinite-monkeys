@@ -55,9 +55,7 @@ pub fn cli_main() -> anyhow::Result<()> {
             let store = open_store(rest)?;
             let listen = option(rest, "--listen").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
             let sign_in = SignIn::from_options(rest)?;
-            let plugins =
-                load_plugins(option_or_env(rest, "--plugins-dir", "MONKEYS_PLUGINS_DIR"))?;
-            serve(store, &listen, sign_in, plugins)
+            serve(store, &listen, sign_in)
         }
         ["agent", "add", name, rest @ ..] => {
             let store = open_store(rest)?;
@@ -84,27 +82,7 @@ pub fn serve_local(db_path: &Path, listen: &str) -> anyhow::Result<()> {
         public_url: format!("http://{listen}"),
         no_auth: true,
     };
-    let plugins_dir = std::env::var("MONKEYS_PLUGINS_DIR")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            let default_dir = db_path.parent()?.join("plugins");
-            default_dir
-                .is_dir()
-                .then(|| default_dir.to_string_lossy().into_owned())
-        });
-    let plugins = load_plugins(plugins_dir)?;
-    serve(store, listen, sign_in, plugins)
-}
-
-fn load_plugins(dir: Option<String>) -> anyhow::Result<Vec<plugins::LoadedPlugin>> {
-    let Some(dir) = dir.filter(|s| !s.trim().is_empty()) else {
-        return Ok(Vec::new());
-    };
-    let loaded = plugins::discover_plugins(Path::new(&dir))
-        .with_context(|| format!("could not load plugins from {dir}"))?;
-    eprintln!("loaded {} plugin(s) from {dir}", loaded.len());
-    Ok(loaded)
+    serve(store, listen, sign_in)
 }
 
 /// Default SQLite database path when neither `--database-url` nor `--db` is specified.
@@ -233,12 +211,7 @@ type SharedStore = Arc<(Mutex<Store>, Condvar)>;
 
 /// Answers each request on its own thread so long-polling workers never block other HTTP traffic, while a background
 /// thread wakes periodically for due cron Schedules.
-fn serve(
-    store: Store,
-    listen: &str,
-    sign_in: SignIn,
-    loaded_plugins: Vec<plugins::LoadedPlugin>,
-) -> anyhow::Result<()> {
+fn serve(store: Store, listen: &str, sign_in: SignIn) -> anyhow::Result<()> {
     if sign_in.no_auth && !is_loopback_listen(listen) {
         bail!(
             "--no-auth / MONKEYS_NO_AUTH is only allowed on a loopback listen address \
@@ -247,11 +220,7 @@ fn serve(
     }
     let shared: SharedStore = Arc::new((Mutex::new(store), Condvar::new()));
     let sign_in = Arc::new(sign_in);
-    let loaded_plugins = Arc::new(loaded_plugins);
     spawn_scheduler(Arc::clone(&shared));
-    if !loaded_plugins.is_empty() {
-        spawn_plugin_worker(Arc::clone(&shared), Arc::clone(&loaded_plugins));
-    }
 
     let server = tiny_http::Server::http(listen)
         .map_err(|error| anyhow::anyhow!("could not listen on {listen}: {error}"))?;
@@ -268,8 +237,7 @@ fn serve(
     for request in server.incoming_requests() {
         let shared = Arc::clone(&shared);
         let sign_in = Arc::clone(&sign_in);
-        let loaded_plugins = Arc::clone(&loaded_plugins);
-        std::thread::spawn(move || handle_request(request, &shared, &sign_in, &loaded_plugins));
+        std::thread::spawn(move || handle_request(request, &shared, &sign_in));
     }
     Ok(())
 }
@@ -296,12 +264,7 @@ fn is_spa_path(path: &str) -> bool {
     path == "/" || path == "/app" || path.starts_with("/app/")
 }
 
-fn handle_request(
-    mut request: tiny_http::Request,
-    shared: &SharedStore,
-    sign_in: &SignIn,
-    loaded_plugins: &[plugins::LoadedPlugin],
-) {
+fn handle_request(mut request: tiny_http::Request, shared: &SharedStore, sign_in: &SignIn) {
     let method = request.method().as_str().to_string();
     let url = request.url().to_string();
     let (path, query) = match url.split_once('?') {
@@ -366,13 +329,7 @@ fn handle_request(
                 );
                 drop(locked);
                 let mut resp = match auth {
-                    Ok(_) => {
-                        let infos: Vec<plugins::PluginInfo> = loaded_plugins
-                            .iter()
-                            .map(plugins::LoadedPlugin::info)
-                            .collect();
-                        json(200, &serde_json::json!(infos).to_string())
-                    }
+                    Ok(_) => json(200, "[]"),
                     Err(reply) => json(reply.status, &reply.body.to_string()),
                 };
                 if let Some(origin) = cors_origin {
@@ -566,237 +523,6 @@ fn spawn_scheduler(shared: SharedStore) {
             for (url, payload) in webhooks {
                 send_webhook(&url, &payload);
             }
-        }
-    });
-}
-
-/// How long the in-process plugin worker waits on the condvar before checking the `runs` queue again.
-const PLUGIN_POLL_INTERVAL: Duration = Duration::from_secs(5);
-
-/// Claims queued `plan_review` Runs targeted at any loaded executable plugin, invokes the plugin outside the
-/// global store lock, and applies structured results atomically via `plan::submit_review`.
-fn spawn_plugin_worker(shared: SharedStore, loaded_plugins: Arc<Vec<plugins::LoadedPlugin>>) {
-    std::thread::spawn(move || {
-        loop {
-            let (store_lock, cvar) = &*shared;
-            let claimed = {
-                let mut guard = store_lock
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner());
-                let mut found = None;
-                let all_profiles = guard.list_agent_profiles().unwrap_or_default();
-                for plugin in loaded_plugins.iter() {
-                    if !plugin.manifest.hooks.iter().any(|h| h == "plan_review") {
-                        continue;
-                    }
-                    let lease_secs = plugin.manifest.timeout().as_secs().max(60) as i64;
-                    let plugin_profiles: Vec<&store::AgentProfile> = all_profiles
-                        .iter()
-                        .filter(|p| p.plugin_id.as_deref() == Some(plugin.manifest.id.as_str()))
-                        .collect();
-
-                    match automation::claim_next_run(&guard, &plugin.manifest.id, lease_secs, now())
-                    {
-                        Ok(Some(run)) => {
-                            let review = run
-                                .project_id
-                                .as_deref()
-                                .and_then(|pid| plan::get_plan_review(&guard, pid, None).ok());
-                            let default_profile = plugin_profiles
-                                .iter()
-                                .copied()
-                                .find(|p| p.is_default_review)
-                                .cloned();
-                            found = Some((plugin.clone(), run, review, default_profile));
-                            break;
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
-                            eprintln!(
-                                "plugin worker failed to claim run for {}: {err}",
-                                plugin.manifest.id
-                            );
-                        }
-                    }
-
-                    for profile in plugin_profiles {
-                        match automation::claim_next_run(&guard, &profile.id, lease_secs, now()) {
-                            Ok(Some(run)) => {
-                                let review = run
-                                    .project_id
-                                    .as_deref()
-                                    .and_then(|pid| plan::get_plan_review(&guard, pid, None).ok());
-                                found = Some((plugin.clone(), run, review, Some(profile.clone())));
-                                break;
-                            }
-                            Ok(None) => {}
-                            Err(err) => {
-                                eprintln!(
-                                    "plugin worker failed to claim run for {} (profile {}): {err}",
-                                    plugin.manifest.id, profile.id
-                                );
-                            }
-                        }
-                    }
-                    if found.is_some() {
-                        break;
-                    }
-                }
-                if found.is_none() {
-                    let (new_guard, _) = cvar
-                        .wait_timeout(guard, PLUGIN_POLL_INTERVAL)
-                        .unwrap_or_else(|poison| poison.into_inner());
-                    guard = new_guard;
-                }
-                drop(guard);
-                found
-            };
-
-            let Some((plugin, run, review_opt, profile_opt)) = claimed else {
-                continue;
-            };
-
-            let base_spec_version = review_opt.as_ref().map(|r| r.spec_version);
-            let mut payload = match &review_opt {
-                Some(review) => serde_json::json!({
-                    "run_id": run.id,
-                    "project_id": review.project_id,
-                    "spec_version": review.spec_version,
-                    "approval_status": review.approval_status,
-                    "summary_note": review.approval_note,
-                    "spec": review.spec,
-                    "spec_diff": review.spec_diff,
-                    "comments": review.comments,
-                    "prompt": run.prompt,
-                }),
-                None => serde_json::json!({
-                    "run_id": run.id,
-                    "project_id": run.project_id,
-                    "prompt": run.prompt,
-                }),
-            };
-            if let Some(profile) = &profile_opt {
-                payload["profile"] = serde_json::json!({
-                    "id": profile.id,
-                    "label": profile.label,
-                    "agent": profile.agent,
-                    "model": profile.model,
-                    "permission_mode": profile.permission_mode,
-                    "sandbox": profile.sandbox,
-                    "effort": profile.effort,
-                });
-            }
-
-            let mut context_env: Vec<(&str, &str)> = vec![("MONKEYS_RUN_ID", &run.id)];
-            if let Some(pid) = run.project_id.as_deref() {
-                context_env.push(("MONKEYS_PROJECT_ID", pid));
-            }
-
-            let invoke_result =
-                plugins::invoke_plugin(&plugin, "plan_review", &payload, &context_env);
-
-            let (mutated, webhooks) = {
-                let guard = store_lock
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner());
-                let mut mutated = true;
-                let mut hooks = Vec::new();
-                let finish_input = match invoke_result {
-                    Ok(outcome) => {
-                        if let (plugins::PluginResultStatus::Done, Some(pid)) =
-                            (outcome.result.status, run.project_id.as_deref())
-                            && (outcome.result.updated_spec.is_some()
-                                || outcome
-                                    .result
-                                    .resolved_comments
-                                    .as_ref()
-                                    .is_some_and(|c| !c.is_empty()))
-                        {
-                            let resolve_comments = outcome
-                                .result
-                                .resolved_comments
-                                .unwrap_or_default()
-                                .into_iter()
-                                .map(|c| plan::ResolveSpecCommentInput {
-                                    id: c.id,
-                                    resolution_note: c.resolution_note,
-                                })
-                                .collect();
-                            let req = plan::ReviewRequest {
-                                status: Some(state::ApprovalStatus::Draft),
-                                note: outcome.result.note.clone(),
-                                spec: outcome.result.updated_spec,
-                                base_spec_version,
-                                comments: Vec::new(),
-                                resolve_comments,
-                            };
-                            match plan::submit_review(&guard, pid, &req, &plugin.manifest.id, now())
-                            {
-                                Ok((_, triggered)) => {
-                                    for (triggered_run, url) in triggered {
-                                        if let Some(url) = url.filter(|u| !u.trim().is_empty()) {
-                                            hooks.push((
-                                                url,
-                                                http::run_webhook_payload(&triggered_run),
-                                            ));
-                                        }
-                                    }
-                                    automation::FinishRunInput {
-                                        outcome: state::RunOutcome::Done,
-                                        comment: outcome.result.note,
-                                        error: None,
-                                        usage: cost::Usage::default(),
-                                    }
-                                }
-                                Err(err) => automation::FinishRunInput {
-                                    outcome: state::RunOutcome::Failed,
-                                    comment: None,
-                                    error: Some(format!("failed to apply plugin result: {err}")),
-                                    usage: cost::Usage::default(),
-                                },
-                            }
-                        } else {
-                            automation::FinishRunInput {
-                                outcome: state::RunOutcome::Done,
-                                comment: outcome.result.note,
-                                error: None,
-                                usage: cost::Usage::default(),
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        eprintln!(
-                            "plugin {} failed for run {}: {err}",
-                            plugin.manifest.id, run.id
-                        );
-                        automation::FinishRunInput {
-                            outcome: state::RunOutcome::Failed,
-                            comment: None,
-                            error: Some(err.to_string()),
-                            usage: cost::Usage::default(),
-                        }
-                    }
-                };
-                let holder = run.claimed_by.as_deref().unwrap_or(&plugin.manifest.id);
-                if automation::get_run(&guard, &run.id)
-                    .is_ok_and(|r| r.status == state::RunStatus::Running)
-                {
-                    if let Err(err) =
-                        automation::finish_run(&guard, &run.id, holder, &finish_input, now())
-                    {
-                        eprintln!("plugin worker failed to finish run {}: {err}", run.id);
-                        mutated = false;
-                    }
-                } else {
-                    mutated = false;
-                }
-                (mutated, hooks)
-            };
-
-            if mutated {
-                cvar.notify_all();
-            }
-            dispatch_webhooks(webhooks);
         }
     });
 }

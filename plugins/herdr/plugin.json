@@ -1,9 +1,0 @@
-{
-  "id": "herdr",
-  "name": "Herdr Agent (hc)",
-  "description": "Launches a local agent session via herdr-core (hc) using normalized Agent Profile settings (agent, model, permission_mode, sandbox, effort).",
-  "command": ["./run.sh"],
-  "hooks": ["plan_review"],
-  "timeout_secs": 30,
-  "env_passthrough": ["HERDR_CMD", "MONKEYS_URL"]
-}

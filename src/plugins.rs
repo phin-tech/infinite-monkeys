@@ -79,6 +79,7 @@ impl PluginManifest {
 }
 
 /// Public, safe metadata exposed by `GET /plugins` (never paths or env vars).
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginInfo {
     pub id: String,
@@ -88,6 +89,7 @@ pub struct PluginInfo {
     pub hooks: Vec<String>,
 }
 
+#[cfg(test)]
 impl From<&PluginManifest> for PluginInfo {
     fn from(manifest: &PluginManifest) -> Self {
         Self {
@@ -99,6 +101,7 @@ impl From<&PluginManifest> for PluginInfo {
     }
 }
 
+#[cfg(test)]
 impl From<&LoadedPlugin> for PluginInfo {
     fn from(plugin: &LoadedPlugin) -> Self {
         Self::from(&plugin.manifest)
@@ -114,6 +117,7 @@ pub struct LoadedPlugin {
 }
 
 impl LoadedPlugin {
+    #[cfg(test)]
     /// Returns the safe public metadata for this plugin.
     pub fn info(&self) -> PluginInfo {
         PluginInfo::from(self)

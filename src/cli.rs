@@ -21,7 +21,6 @@ usage: monkeys <command> [options]
 
 server commands:
   serve [--db <file> | --database-url <url>] [--listen <addr>] [--no-auth]
-        [--plugins-dir <dir>]
         [--public-url <url> --oidc-issuer <url> --oidc-client-id <id>
          --oidc-client-secret-file <file>]
   agent add <name> [--db <file> | --database-url <url>]
