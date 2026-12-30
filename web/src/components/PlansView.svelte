@@ -197,7 +197,7 @@
         .__TAURI_INTERNALS__?.invoke,
     );
 
-  async function pickLocalRepoFolder() {
+  async function pickLocalRepoFolder(target: "edit" | "new" = "edit") {
     const win = window as unknown as {
       __TAURI_INTERNALS__?: { invoke: <T>(cmd: string) => Promise<T> };
     };
@@ -207,7 +207,18 @@
         "pick_local_folder",
       );
       if (selected) {
-        editRepo = selected;
+        if (target === "new") {
+          newPlanRepo = selected;
+          if (!newPlanName.trim()) {
+            const parts = selected.split("/").filter(Boolean);
+            newPlanName = parts[parts.length - 1] ?? "";
+          }
+          if (!newPlanDefaultBranch.trim()) {
+            newPlanDefaultBranch = "main";
+          }
+        } else {
+          editRepo = selected;
+        }
       }
     } catch (err) {
       toastError(err instanceof Error ? err.message : String(err));
@@ -1397,11 +1408,25 @@
         <div class="grid-2">
           <label class="field">
             Repo
-            <input
-              type="text"
-              placeholder="phin-tech/infinite-monkeys or https://github.com/..."
-              bind:value={newPlanRepo}
-            />
+            <div class="row" style="gap: 6px; width: 100%;">
+              <input
+                type="text"
+                style="flex: 1; min-width: 0;"
+                placeholder="owner/repo, https://github.com/..., or /local/path"
+                bind:value={newPlanRepo}
+              />
+              {#if canPickLocalFolder}
+                <button
+                  type="button"
+                  class="small"
+                  style="flex: none;"
+                  disabled={creatingPlan}
+                  onclick={() => void pickLocalRepoFolder("new")}
+                >
+                  Pick Folder…
+                </button>
+              {/if}
+            </div>
           </label>
           <label class="field">
             Branch
