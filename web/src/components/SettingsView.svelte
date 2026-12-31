@@ -1,6 +1,7 @@
 <script lang="ts">
   import { api, formatTime } from "../lib/api";
   import { toast, toastError } from "../lib/toasts.svelte";
+  import ServerConnectionCard from "./ServerConnectionCard.svelte";
   import type {
     AgentProfile,
     AgentProfilePatch,
@@ -621,6 +622,9 @@
 </script>
 
 <div class="settings-shell">
+  <div style="padding: 14px 20px 0;">
+    <ServerConnectionCard onConnected={() => window.location.reload()} />
+  </div>
   <!-- Top Header & Section Sub-Nav -->
   <div class="plan-header-shell">
     <div class="plan-header-body">

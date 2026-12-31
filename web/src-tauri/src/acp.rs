@@ -1,15 +1,20 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
+use agent_client_protocol_schema::v1::{
+    CancelNotification, ClientCapabilities, HttpHeader, Implementation, InitializeRequest,
+    McpServer, McpServerHttp, NewSessionRequest, RequestPermissionOutcome,
+    RequestPermissionResponse, SelectedPermissionOutcome,
+};
+use agent_client_protocol_schema::ProtocolVersion;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, State};
 
 const MAX_EVENTS: usize = 400;
-const ACP_PROTOCOL_VERSION: u64 = 1;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AcpEventItem {
@@ -187,11 +192,10 @@ fn send_session_new(
 ) {
     let mut headers = Vec::new();
     if let Some(tok) = mcp_token.filter(|t| !t.trim().is_empty()) {
-        headers.push(json!({
-            "name": "Authorization",
-            "value": format!("Bearer {}", tok.trim())
-        }));
+        headers.push(HttpHeader::new("Authorization", format!("Bearer {}", tok.trim())));
     }
+    let mcp_server = McpServer::Http(McpServerHttp::new("infinite-monkeys", mcp_url).headers(headers));
+    let params = NewSessionRequest::new(PathBuf::from(cwd)).mcp_servers(vec![mcp_server]);
 
     let mut inner = state.0.lock().unwrap_or_else(|p| p.into_inner());
     let id = inner.next_rpc_id;
@@ -200,17 +204,7 @@ fn send_session_new(
         "jsonrpc": "2.0",
         "id": id,
         "method": "session/new",
-        "params": {
-            "cwd": cwd,
-            "mcpServers": [
-                {
-                    "type": "http",
-                    "name": "infinite-monkeys",
-                    "url": mcp_url,
-                    "headers": headers
-                }
-            ]
-        }
+        "params": params
     });
     inner.pending.insert(id, PendingKind::SessionNew);
     if let Some(stdin) = inner.stdin.as_mut() {
@@ -368,6 +362,56 @@ pub fn acp_read_events(state: State<'_, AcpState>, after_seq: Option<u64>) -> Ve
         .collect()
 }
 
+fn augmented_path() -> String {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(existing) = std::env::var("PATH") {
+        for p in std::env::split_paths(&existing) {
+            if !p.as_os_str().is_empty() && !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let h = PathBuf::from(home);
+        for rel in [
+            ".local/bin",
+            ".bun/bin",
+            ".cargo/bin",
+            ".deno/bin",
+            ".opencode/bin",
+            "bin",
+        ] {
+            let p = h.join(rel);
+            if !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+    for sys in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+        let p = PathBuf::from(sys);
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    std::env::join_paths(dirs)
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| std::env::var("PATH").unwrap_or_default())
+}
+
+fn resolve_agent_bin(bin: &str, path_env: &str) -> PathBuf {
+    let candidate = Path::new(bin);
+    if candidate.components().count() > 1 || candidate.is_absolute() {
+        return candidate.to_path_buf();
+    }
+    for dir in std::env::split_paths(path_env) {
+        let full = dir.join(bin);
+        if full.is_file() {
+            return full;
+        }
+    }
+    PathBuf::from(bin)
+}
+
 #[tauri::command]
 pub fn acp_start_session(
     app: AppHandle,
@@ -396,16 +440,23 @@ pub fn acp_start_session(
     inner.next_seq = 1;
     inner.last_error = None;
 
-    let mut cmd = Command::new(&bin);
+    let path_env = augmented_path();
+    let resolved_bin = resolve_agent_bin(&bin, &path_env);
+
+    let mut cmd = Command::new(&resolved_bin);
     cmd.args(&req.args)
+        .env("PATH", &path_env)
         .current_dir(&cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| format!("Failed to start ACP agent `{bin}`: {err}"))?;
+    let mut child = cmd.spawn().map_err(|err| {
+        format!(
+            "Failed to start ACP agent `{bin}` (resolved `{}`): {err}",
+            resolved_bin.display()
+        )
+    })?;
 
     let pid = child.id();
     let mut stdin = child
@@ -417,18 +468,14 @@ pub fn acp_start_session(
 
     let init_id = inner.next_rpc_id;
     inner.next_rpc_id += 1;
+    let init_params = InitializeRequest::new(ProtocolVersion::V1)
+        .client_capabilities(ClientCapabilities::new())
+        .client_info(Implementation::new("infinite-monkeys-desktop", env!("CARGO_PKG_VERSION")));
     let init_msg = json!({
         "jsonrpc": "2.0",
         "id": init_id,
         "method": "initialize",
-        "params": {
-            "protocolVersion": ACP_PROTOCOL_VERSION,
-            "clientCapabilities": {},
-            "clientInfo": {
-                "name": "infinite-monkeys-desktop",
-                "version": env!("CARGO_PKG_VERSION")
-            }
-        }
+        "params": init_params
     });
     write_rpc(&mut stdin, &init_msg)?;
     inner.pending.insert(init_id, PendingKind::Initialize);
@@ -525,16 +572,17 @@ pub fn acp_respond_permission(
 ) -> Result<(), String> {
     let mut inner = state.0.lock().unwrap_or_else(|p| p.into_inner());
     let outcome = if req.cancelled {
-        json!({ "outcome": "cancelled" })
+        RequestPermissionOutcome::Cancelled
     } else if let Some(option_id) = req.option_id {
-        json!({ "outcome": "selected", "optionId": option_id })
+        RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(option_id))
     } else {
-        json!({ "outcome": "cancelled" })
+        RequestPermissionOutcome::Cancelled
     };
+    let result = RequestPermissionResponse::new(outcome);
     let reply = json!({
         "jsonrpc": "2.0",
         "id": req.request_id,
-        "result": { "outcome": outcome }
+        "result": result
     });
     let stdin = inner
         .stdin
@@ -549,10 +597,11 @@ pub fn acp_cancel(state: State<'_, AcpState>) -> Result<(), String> {
     let Some(session_id) = inner.session_id.clone() else {
         return Ok(());
     };
+    let params = CancelNotification::new(session_id);
     let msg = json!({
         "jsonrpc": "2.0",
         "method": "session/cancel",
-        "params": { "sessionId": session_id }
+        "params": params
     });
     if let Some(stdin) = inner.stdin.as_mut() {
         write_rpc(stdin, &msg)?;

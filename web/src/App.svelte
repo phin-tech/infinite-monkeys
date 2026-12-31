@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { Identity, Issue, ProjectSummary, WorkflowDetail } from "./lib/types";
-  import { api, getToken, setToken } from "./lib/api";
+  import { api, getToken, initLocalServerUrl, setToken } from "./lib/api";
   import { navigate, parseRoute, type RouteState, type TabId } from "./lib/router";
   import TopBar from "./components/TopBar.svelte";
   import ContextMenu from "./components/ContextMenu.svelte";
@@ -10,6 +10,7 @@
   import WorkflowsView from "./components/WorkflowsView.svelte";
   import WorkerView from "./components/WorkerView.svelte";
   import SettingsView from "./components/SettingsView.svelte";
+  import ServerConnectionCard from "./components/ServerConnectionCard.svelte";
 
   const initialRoute = parseRoute(
     typeof window !== "undefined" ? window.location.pathname : "/",
@@ -101,7 +102,10 @@
   }
 
   $effect(() => {
-    void checkMe();
+    void (async () => {
+      await initLocalServerUrl();
+      await checkMe();
+    })();
   });
 
   // Canonicalize `/` or `/app` on load and sync browser Back / Forward.
@@ -240,14 +244,8 @@
   </div>
 {:else if !me}
   <div class="view">
-    <div class="panel signed-out-card">
-      <h3 style="font-size: 16px; margin-bottom: 8px;">Infinite Monkeys Control Room</h3>
-      <p class="meta" style="margin: 0 0 18px;">
-        Sign in with Authelia or connect with an agent token (<span class="mono">imk_...</span>).
-      </p>
-      <div class="row" style="justify-content: center;">
-        <a class="button primary" href="/login">Sign in</a>
-      </div>
+    <div class="signed-out-card" style="max-width: 440px; width: 100%;">
+      <ServerConnectionCard onConnected={refreshAll} />
     </div>
   </div>
 {:else if activeTab === "plans"}

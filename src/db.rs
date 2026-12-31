@@ -108,6 +108,7 @@ const POSTGRES_V2_SCHEMA: &str = "
         sandbox_off_args_json TEXT NOT NULL DEFAULT '[]',
         effort_flag TEXT,
         mcp_approve_args_json TEXT NOT NULL DEFAULT '[]',
+        acp_args_json TEXT NOT NULL DEFAULT '[]',
         extra_args_json TEXT NOT NULL DEFAULT '[]',
         created_at BIGINT NOT NULL,
         updated_at BIGINT NOT NULL
@@ -1252,6 +1253,22 @@ impl Db {
                 tx.execute(
                     "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
                     &[DbVal::Int(20)],
+                )?;
+            }
+            let v21_applied = tx.query_opt(
+                "SELECT version FROM schema_migrations WHERE version = ?1",
+                &[DbVal::Int(21)],
+                |row| row.get_i64(0),
+            )?;
+            if v21_applied.is_none() {
+                tx.execute_batch(
+                    "ALTER TABLE agent_types ADD COLUMN IF NOT EXISTS acp_args_json TEXT NOT NULL DEFAULT '[]';
+                     UPDATE agent_types SET acp_args_json = '[\"--mode=acp\"]' WHERE id = 'omp' AND acp_args_json = '[]';
+                     UPDATE agent_types SET acp_args_json = '[\"acp\"]' WHERE id = 'agy' AND acp_args_json = '[]';",
+                )?;
+                tx.execute(
+                    "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
+                    &[DbVal::Int(21)],
                 )?;
             }
             Ok::<(), DbError>(())

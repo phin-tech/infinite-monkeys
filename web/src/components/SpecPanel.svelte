@@ -3,6 +3,7 @@
   import { parseMarkdown, type BlockNode, type InlineNode } from "../lib/markdown";
   import { toast, toastError } from "../lib/toasts.svelte";
   import AcpChatDrawer, { type QueuedCommentRef } from "./AcpChatDrawer.svelte";
+  import MermaidBlock from "./MermaidBlock.svelte";
   import type {
     AgentProfile,
     ApprovalStatus,
@@ -61,6 +62,14 @@
   // Click-to-comment inline popover + pending draft tray
   let activeCommentBlock = $state<BlockNode | null>(null);
   let draftCommentBody = $state("");
+  let draftCommentQuote = $state<string | null>(null);
+  let mdDocEl = $state<HTMLElement | null>(null);
+  let selectionPill = $state<{
+    block: BlockNode;
+    quote: string;
+    top: number;
+    left: number;
+  } | null>(null);
   let pendingComments = $state<SubmitReviewCommentInput[]>([]);
   let highlightedBlockLine = $state<number | null>(null);
 
@@ -75,7 +84,8 @@
   let submitting = $state(false);
   let conflictMessage = $state("");
   let resolvingCommentId = $state<string | null>(null);
-  let chatOpen = $state(isTauri());
+  let rightTab = $state<"chat" | "review">(isTauri() ? "chat" : "review");
+  let specImageInputEl = $state<HTMLInputElement | null>(null);
   let queuedChatComments = $state<QueuedCommentRef[]>([]);
 
   function sendCommentToChat(comment: QueuedCommentRef) {
@@ -88,7 +98,31 @@
     ) {
       queuedChatComments = [...queuedChatComments, comment];
     }
-    chatOpen = true;
+    rightTab = "chat";
+  }
+
+  async function insertSpecImage(files: FileList | null) {
+    if (!files || files.length === 0) return;
+    const file = files[0];
+    if (!file.type.startsWith("image/")) {
+      toastError("Choose a PNG, JPEG, GIF, or WEBP image.");
+      return;
+    }
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result ?? ""));
+        reader.onerror = () => reject(reader.error ?? new Error("Failed to read image"));
+        reader.readAsDataURL(file);
+      });
+      const label = (file.name || "image").replace(/[[\]]/g, "");
+      const snippet = `\n\n![${label}](${dataUrl})\n`;
+      draftSpec = draftSpec ? `${draftSpec.trimEnd()}${snippet}` : snippet.trimStart();
+      if (mode !== "edit") mode = "edit";
+      toast(`Inserted ${file.name} — save draft or review to persist.`);
+    } catch (err) {
+      toastError(err instanceof Error ? err.message : String(err));
+    }
   }
 
   let reviewLoadSeq = 0;
@@ -383,15 +417,55 @@
     conflictMessage = "";
   }
 
-  function openBlockComment(block: BlockNode) {
+  function openBlockComment(block: BlockNode, customQuote?: string | null) {
     if (mode !== "read") return;
-    if (activeCommentBlock?.id === block.id) {
+    if (!customQuote && activeCommentBlock?.id === block.id) {
       activeCommentBlock = null;
       draftCommentBody = "";
+      draftCommentQuote = null;
       return;
     }
     activeCommentBlock = block;
     draftCommentBody = "";
+    draftCommentQuote = customQuote ?? null;
+    selectionPill = null;
+  }
+
+  function handleDocMouseUp() {
+    if (mode !== "read" || !mdDocEl) {
+      selectionPill = null;
+      return;
+    }
+    const sel = window.getSelection();
+    const quote = sel?.toString().replace(/\s+/g, " ").trim() ?? "";
+    if (!sel || sel.isCollapsed || quote.length < 2 || sel.rangeCount === 0) {
+      selectionPill = null;
+      return;
+    }
+    const range = sel.getRangeAt(0);
+    const startEl =
+      range.startContainer.nodeType === Node.ELEMENT_NODE
+        ? (range.startContainer as HTMLElement)
+        : range.startContainer.parentElement;
+    const blockEl = startEl?.closest("[data-block-id]") as HTMLElement | null;
+    if (!blockEl || !mdDocEl.contains(blockEl)) {
+      selectionPill = null;
+      return;
+    }
+    const blockId = blockEl.dataset.blockId;
+    const block = parsedBlocks.find((b) => b.id === blockId);
+    if (!block) {
+      selectionPill = null;
+      return;
+    }
+    const rect = range.getBoundingClientRect();
+    const docRect = mdDocEl.getBoundingClientRect();
+    selectionPill = {
+      block,
+      quote: quote.length > 240 ? quote.slice(0, 239).trimEnd() + "…" : quote,
+      top: Math.max(0, rect.top - docRect.top - 36),
+      left: Math.max(8, Math.min(docRect.width - 140, rect.left - docRect.left + rect.width / 2 - 56)),
+    };
   }
 
   function addDraftComment(event: SubmitEvent) {
@@ -403,13 +477,15 @@
       ...pendingComments,
       {
         heading: activeCommentBlock.heading,
-        quote: activeCommentBlock.rawText || null,
+        quote: draftCommentQuote ?? (activeCommentBlock.rawText || null),
         line_start: activeCommentBlock.lineStart,
         body,
       },
     ];
     activeCommentBlock = null;
     draftCommentBody = "";
+    draftCommentQuote = null;
+    window.getSelection()?.removeAllRanges();
   }
 
   function removePendingComment(index: number) {
@@ -565,7 +641,11 @@
   {:else if block.type === "paragraph"}
     <p class="md-p">{@render renderInlines(block.children)}</p>
   {:else if block.type === "code"}
-    <pre class="md-pre"><code>{#if block.lang}<span class="md-code-lang">{block.lang}</span>{/if}{block.code}</code></pre>
+    {#if block.lang.toLowerCase() === "mermaid"}
+      <MermaidBlock code={block.code} />
+    {:else}
+      <pre class="md-pre"><code>{#if block.lang}<span class="md-code-lang">{block.lang}</span>{/if}{block.code}</code></pre>
+    {/if}
   {:else if block.type === "blockquote"}
     <blockquote class="md-quote">{@render renderInlines(block.children)}</blockquote>
   {:else if block.type === "hr"}
@@ -577,6 +657,27 @@
         <figcaption class="md-caption">{block.alt}</figcaption>
       {/if}
     </figure>
+  {:else if block.type === "table"}
+    <div class="md-table-wrap">
+      <table class="md-table">
+        <thead>
+          <tr>
+            {#each block.headers as cell, cIdx (cIdx)}
+              <th>{@render renderInlines(cell)}</th>
+            {/each}
+          </tr>
+        </thead>
+        <tbody>
+          {#each block.rows as row, rIdx (rIdx)}
+            <tr>
+              {#each row as cell, cIdx (cIdx)}
+                <td>{@render renderInlines(cell)}</td>
+              {/each}
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+    </div>
   {:else if block.type === "list"}
     {#if block.ordered}
       <ol class="md-list">
@@ -605,151 +706,95 @@
 {/snippet}
 
 <div class="spec-shell">
-  <!-- Spec Mode Switcher & Review Status Banner -->
-  <div class="spec-header-card panel">
-    <div class="spec-mode-bar between">
-      <div class="tabs spec-mode-tabs" role="tablist" aria-label="Specification view mode">
+  <!-- Single Slim 44px Spec Toolbar (matching Designer layout) -->
+  <div class="spec-toolbar">
+    <div class="spec-toolbar-left">
+      <div class="spec-seg" role="tablist" aria-label="Specification view mode">
         <button
           type="button"
-          class="tab spec-mode-tab"
+          class="spec-seg-btn"
           role="tab"
           aria-selected={mode === "read"}
           class:active={mode === "read"}
           onclick={() => (mode = "read")}
         >
-          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-            <polyline points="14 2 14 8 20 8" />
-            <line x1="8" y1="13" x2="16" y2="13" />
-            <line x1="8" y1="17" x2="13" y2="17" />
-          </svg>
-          Read &amp; Comment
+          Read
         </button>
         <button
           type="button"
-          class="tab spec-mode-tab"
+          class="spec-seg-btn"
           role="tab"
           aria-selected={mode === "edit"}
           class:active={mode === "edit"}
           onclick={() => (mode = "edit")}
         >
-          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M12 20h9" />
-            <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" />
-          </svg>
-          Edit
-          {#if isDirty}
-            <span class="dirty-dot" title="Unsaved edits"></span>
-          {/if}
+          Edit{#if isDirty}<span class="dirty-dot" title="Unsaved edits"></span>{/if}
         </button>
         <button
           type="button"
-          class="tab spec-mode-tab"
+          class="spec-seg-btn"
           role="tab"
           aria-selected={mode === "diff"}
           class:active={mode === "diff"}
           onclick={() => void enterDiffMode()}
         >
-          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <line x1="12" y1="3" x2="12" y2="21" />
-            <polyline points="8 8 4 12 8 16" />
-            <polyline points="16 16 20 12 16 8" />
-          </svg>
           Diff
-          {#if revisions.length > 1}
-            <span class="mode-badge mono">{revisions.length}</span>
-          {/if}
         </button>
       </div>
 
-      <div class="row" style="gap: 8px;">
-        <label class="review-agent-field">
-          <span class="review-agent-label">Review agent</span>
-          <input
-            type="text"
-            class="review-agent-input"
-            list="imk-plugin-agents"
-            placeholder="Unassigned"
-            bind:value={reviewAgentInput}
-            disabled={savingReviewAgent}
-            onchange={() => void saveReviewAgent(reviewAgentInput)}
-          />
-          <datalist id="imk-plugin-agents">
-            {#each agentProfiles as profile (profile.id)}
-              <option value={profile.id}>{profileOptionSummary(profile)}</option>
-            {/each}
-            {#each plugins as p (p.id)}
-              <option value={p.id}>{p.name}</option>
-            {/each}
-          </datalist>
-        </label>
-        <button
-          type="button"
-          class="small chat-toggle-btn"
-          class:active={chatOpen}
-          onclick={() => (chatOpen = !chatOpen)}
-        >
-          Chat
-        </button>
-        <button
-          type="button"
-          class="small"
-          onclick={() =>
-            void loadReviews(
-              project.id,
-              mode === "diff" ? diffAfterVersion : undefined,
-            )}
-          disabled={loadingReviews || loadingDiff}
-        >
-          Refresh
-        </button>
-      </div>
+      <span class="spec-toolbar-meta mono">
+        v{serverVersion} · {openCommentCount} comment{openCommentCount === 1 ? "" : "s"}
+      </span>
+
+      <span class="pill {project.approval_status}">
+        {approvalLabel(project.approval_status)}
+      </span>
+
+      {#if isDirty}
+        <span class="pill info">Unsaved</span>
+      {/if}
     </div>
 
-    <!-- Review Metadata Banner -->
-    <div class="spec-review-banner status-{project.approval_status}">
-      <div class="row" style="gap: 7px; flex: 1; min-width: 0;">
-        <span class="pill {project.approval_status}">
-          {approvalLabel(project.approval_status)}
-        </span>
-        <span class="pill mono">Spec v{serverVersion}</span>
-        <span class="banner-stat mono">
-          {revisions.length || 1} revision{(revisions.length || 1) === 1 ? "" : "s"}
-        </span>
-        <span class="banner-dot" aria-hidden="true">·</span>
-        <span class="banner-stat">
-          Reviewer:
-          <strong class="mono">{project.review_agent || "unassigned"}</strong>
-        </span>
-        {#if project.approved_by && project.approval_status === "approved"}
-          <span class="banner-dot" aria-hidden="true">·</span>
-          <span class="banner-stat">
-            Approved by <strong>{project.approved_by}</strong>
-          </span>
-        {/if}
-      </div>
-
-      <div class="row" style="gap: 6px;">
-        {#if openCommentCount > 0}
-          <span class="pill warn num">
-            {openCommentCount} open comment{openCommentCount === 1 ? "" : "s"}
-          </span>
-        {/if}
-        {#if isDirty}
-          <span class="pill info">
-            Unsaved edits (base v{baseSpecVersion})
-          </span>
-        {/if}
-        {#if revisions.length > 1 && mode !== "diff"}
-          <button
-            type="button"
-            class="ghost small"
-            onclick={() => void enterDiffMode()}
-          >
-            Compare revisions →
-          </button>
-        {/if}
-      </div>
+    <div class="spec-toolbar-right">
+      <input
+        bind:this={specImageInputEl}
+        type="file"
+        accept="image/png,image/jpeg,image/gif,image/webp"
+        hidden
+        onchange={(e) => {
+          const input = e.currentTarget as HTMLInputElement;
+          void insertSpecImage(input.files);
+          input.value = "";
+        }}
+      />
+      <button
+        type="button"
+        class="small spec-tool-btn"
+        onclick={() => specImageInputEl?.click()}
+      >
+        + Image
+      </button>
+      <button
+        type="button"
+        class="small spec-tool-btn"
+        onclick={() =>
+          void loadReviews(
+            project.id,
+            mode === "diff" ? diffAfterVersion : undefined,
+          )}
+        disabled={loadingReviews || loadingDiff}
+      >
+        Refresh
+      </button>
+      <button
+        type="button"
+        class="small chat-toggle-btn"
+        class:active={rightTab === "chat"}
+        onclick={() => (rightTab = rightTab === "chat" ? "review" : "chat")}
+      >
+        <span class="chat-live-dot" aria-hidden="true"></span>
+        Chat
+      </button>
     </div>
   </div>
 
@@ -791,7 +836,7 @@
         {:else}
           <div class="spec-doc-head between">
             <span class="meta">
-              Click any paragraph, heading, or code block to anchor an inline review comment.
+              Highlight any text to comment on a quote, or click a line badge (<span class="mono">L# +</span>).
             </span>
             <div class="row" style="gap: 6px;">
               <span class="meta mono">{lineCount} lines</span>
@@ -801,41 +846,57 @@
             </div>
           </div>
 
-          <div class="md-doc">
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <div class="md-doc" bind:this={mdDocEl} onmouseup={handleDocMouseUp}>
+            {#if selectionPill}
+              <button
+                type="button"
+                class="selection-comment-pill"
+                style="top: {selectionPill.top}px; left: {selectionPill.left}px;"
+                onmousedown={(e) => e.preventDefault()}
+                onclick={() => {
+                  const p = selectionPill;
+                  if (p) openBlockComment(p.block, p.quote);
+                }}
+              >
+                + Comment
+              </button>
+            {/if}
             {#each parsedBlocks as block (block.id)}
               {@const blockComments = commentsForBlock(block)}
               <div class="md-row" class:has-bubbles={blockComments.length > 0}>
                 <div
                   id="spec-block-L{block.lineStart}"
+                  data-block-id={block.id}
                   class="md-block"
                   class:commenting={activeCommentBlock?.id === block.id}
                   class:has-comments={blockComments.length > 0}
                   class:highlighted={highlightedBlockLine === block.lineStart}
                 >
-                  <button
-                    type="button"
-                    class="md-block-hit"
-                    onclick={() => openBlockComment(block)}
-                    title="Anchor review comment at line {block.lineStart}"
-                  >
+                  <div class="md-block-hit">
                     <div class="md-block-inner">
                       {@render blockContent(block)}
                     </div>
-                    <span class="md-comment-hint mono">
+                    <button
+                      type="button"
+                      class="md-comment-hint mono"
+                      onclick={() => openBlockComment(block)}
+                      title="Anchor review comment at line {block.lineStart}"
+                    >
                       {#if blockComments.length > 0}
                         <span class="pill warn num" style="padding: 0 6px; font-size: 10.5px;">
                           {blockComments.length}
                         </span>
                       {/if}
                       <span>L{block.lineStart} +</span>
-                    </span>
-                  </button>
+                    </button>
+                  </div>
 
                   {#if activeCommentBlock?.id === block.id}
                     <form class="md-comment-popover stack" onsubmit={addDraftComment}>
                       <div class="between">
                         <span class="meta mono" style="font-size: 11px;">
-                          Inline comment at L{block.lineStart}{#if block.heading} · {block.heading}{/if}
+                          Comment at L{block.lineStart}{#if block.heading} · {block.heading}{/if}
                         </span>
                         <button
                           type="button"
@@ -843,24 +904,51 @@
                           onclick={() => {
                             activeCommentBlock = null;
                             draftCommentBody = "";
+                            draftCommentQuote = null;
                           }}
                         >
                           Cancel
                         </button>
                       </div>
+                      {#if draftCommentQuote}
+                        <div class="spec-quote-preview active-quote">
+                          “{draftCommentQuote}”
+                        </div>
+                      {/if}
                       <textarea
                         aria-label="Inline review comment"
-                        placeholder="Write feedback on this section (queued until you submit your review)…"
+                        placeholder="Write feedback on this highlight (queued in Review tab)…"
                         bind:value={draftCommentBody}
                         style="min-height: 60px;"
                       ></textarea>
-                      <div class="row">
+                      <div class="row" style="gap: 6px;">
                         <button
                           type="submit"
                           class="primary small"
                           disabled={!draftCommentBody.trim()}
                         >
                           Queue comment
+                        </button>
+                        <button
+                          type="button"
+                          class="small"
+                          disabled={!draftCommentBody.trim()}
+                          onclick={() => {
+                            const body = draftCommentBody.trim();
+                            if (!body || !activeCommentBlock) return;
+                            sendCommentToChat({
+                              line_start: activeCommentBlock.lineStart,
+                              heading: activeCommentBlock.heading,
+                              quote: draftCommentQuote ?? (activeCommentBlock.rawText || null),
+                              body,
+                            });
+                            activeCommentBlock = null;
+                            draftCommentBody = "";
+                            draftCommentQuote = null;
+                            window.getSelection()?.removeAllRanges();
+                          }}
+                        >
+                          Send to chat
                         </button>
                       </div>
                     </form>
@@ -1013,9 +1101,38 @@
       {/if}
     </div>
 
-    <!-- Right Sticky Review Rail: ACP Chat + Atomic Submit Review + Draft Tray + Comments -->
+    <!-- Right Sticky Sidebar: Tabbed Chat | Review (zero vertical stacking) -->
     <aside class="spec-review-rail">
-      {#if chatOpen}
+      <div class="rail-tabs" role="tablist" aria-label="Sidebar panel">
+        <button
+          type="button"
+          class="rail-tab"
+          role="tab"
+          aria-selected={rightTab === "chat"}
+          class:active={rightTab === "chat"}
+          onclick={() => (rightTab = "chat")}
+        >
+          Chat
+          {#if queuedChatComments.length > 0}
+            <span class="rail-tab-badge mono">{queuedChatComments.length}</span>
+          {/if}
+        </button>
+        <button
+          type="button"
+          class="rail-tab"
+          role="tab"
+          aria-selected={rightTab === "review"}
+          class:active={rightTab === "review"}
+          onclick={() => (rightTab = "review")}
+        >
+          Review
+          {#if openCommentCount + pendingComments.length > 0}
+            <span class="rail-tab-badge mono">{openCommentCount + pendingComments.length}</span>
+          {/if}
+        </button>
+      </div>
+
+      {#if rightTab === "chat"}
         <AcpChatDrawer
           {project}
           queuedComments={queuedChatComments}
@@ -1032,9 +1149,32 @@
             );
             await onProjectUpdated();
           }}
-          onClose={() => (chatOpen = false)}
+          onClose={() => (rightTab = "review")}
         />
-      {/if}
+      {:else}
+      <!-- Review agent assignment (moved neatly into Review tab) -->
+      <div class="panel stack" style="gap: 8px;">
+        <label class="review-agent-field" style="width: 100%; justify-content: space-between;">
+          <span class="review-agent-label">Review agent</span>
+          <input
+            type="text"
+            class="review-agent-input"
+            list="imk-plugin-agents"
+            placeholder="Unassigned"
+            bind:value={reviewAgentInput}
+            disabled={savingReviewAgent}
+            onchange={() => void saveReviewAgent(reviewAgentInput)}
+          />
+          <datalist id="imk-plugin-agents">
+            {#each agentProfiles as profile (profile.id)}
+              <option value={profile.id}>{profileOptionSummary(profile)}</option>
+            {/each}
+            {#each plugins as p (p.id)}
+              <option value={p.id}>{p.name}</option>
+            {/each}
+          </datalist>
+        </label>
+      </div>
 
       <!-- Atomic Submit Review Card -->
       <div class="spec-submit-card panel stack">
@@ -1239,6 +1379,7 @@
           </div>
         {/if}
       </div>
+      {/if}
     </aside>
   </div>
 </div>
@@ -1248,6 +1389,115 @@
     display: flex;
     flex-direction: column;
     gap: 12px;
+  }
+
+  .spec-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    min-height: 44px;
+    padding: 0 14px;
+    background: var(--surface, #fff);
+    border: 1px solid var(--border, rgba(23, 23, 26, 0.09));
+    border-radius: 10px;
+  }
+  .spec-toolbar-left,
+  .spec-toolbar-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+  .spec-toolbar-meta {
+    font-size: 11.5px;
+    color: var(--text-muted, #565862);
+    white-space: nowrap;
+  }
+  .spec-seg {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 7px;
+    background: var(--surface-muted, #f1efe9);
+  }
+  .spec-seg-btn {
+    border: 0;
+    box-shadow: none;
+    background: transparent;
+    padding: 4px 11px;
+    border-radius: 5px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-muted, #565862);
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    cursor: pointer;
+  }
+  .spec-seg-btn.active {
+    background: var(--surface, #fff);
+    color: var(--text, #17171a);
+    font-weight: 600;
+    box-shadow: 0 1px 2px rgba(17, 19, 24, 0.06);
+  }
+  .spec-tool-btn {
+    font-size: 11.5px;
+    padding: 4px 10px;
+  }
+  .chat-live-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--ok-text, #157539);
+    display: inline-block;
+  }
+  .chat-toggle-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 4px 11px;
+  }
+
+  .rail-tabs {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px;
+    padding: 3px;
+    border-radius: 8px;
+    background: var(--surface-pill, #e6e3db);
+  }
+  .rail-tab {
+    border: 0;
+    box-shadow: none;
+    background: transparent;
+    padding: 5px 10px;
+    border-radius: 6px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-secondary, #484951);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    cursor: pointer;
+  }
+  .rail-tab.active {
+    background: var(--surface, #fff);
+    color: var(--text, #17171a);
+    font-weight: 600;
+    box-shadow: 0 1px 2px rgba(17, 19, 24, 0.06);
+  }
+  .rail-tab-badge {
+    font-size: 10px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: var(--tab-badge-active-bg, rgba(197, 51, 40, 0.12));
+    color: var(--tab-badge-active-fg, #a9261c);
+    font-weight: 600;
   }
   .spec-header-card {
     padding: 0;
@@ -1470,6 +1720,38 @@
     border-top: 1px solid var(--border, rgba(23, 23, 26, 0.09));
   }
 
+  .md-table-wrap {
+    margin: 4px 0;
+    overflow-x: auto;
+    border: 1px solid var(--border-strong, rgba(23, 23, 26, 0.16));
+    border-radius: 8px;
+  }
+  .md-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+    line-height: 1.45;
+  }
+  .md-table th,
+  .md-table td {
+    padding: 7px 11px;
+    text-align: left;
+    vertical-align: top;
+    border-bottom: 1px solid var(--border, rgba(23, 23, 26, 0.09));
+  }
+  .md-table th {
+    font-weight: 600;
+    background: var(--surface-muted, #f1efe9);
+    color: var(--text, #17171a);
+    white-space: nowrap;
+  }
+  .md-table tbody tr:last-child td {
+    border-bottom: 0;
+  }
+  .md-table tbody tr:hover td {
+    background: var(--subnav-bg, #faf9f5);
+  }
+
   @media (max-width: 1100px) {
     .md-row.has-bubbles {
       grid-template-columns: minmax(0, 1fr);
@@ -1619,6 +1901,35 @@
     border-color: var(--running-border);
     box-shadow: 0 0 0 3px var(--running-glow);
   }
+  .md-doc {
+    position: relative;
+  }
+  .selection-comment-pill {
+    position: absolute;
+    z-index: 20;
+    padding: 5px 11px;
+    border-radius: 999px;
+    border: 1px solid var(--brand-border, rgba(197, 51, 40, 0.35));
+    background: var(--accent, #17171a);
+    color: var(--accent-fg, #fff);
+    font-size: 11.5px;
+    font-weight: 600;
+    box-shadow: var(--shadow-md);
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .selection-comment-pill:hover {
+    background: var(--brand, #c53328);
+  }
+  .spec-quote-preview.active-quote {
+    padding: 5px 9px;
+    border-radius: 5px;
+    border-left: 3px solid #c46a0c;
+    background: var(--warn-bg, #fef7ea);
+    color: var(--text, #17171a);
+    font-size: 12px;
+    line-height: 1.4;
+  }
   .md-block-hit {
     width: 100%;
     text-align: left;
@@ -1630,31 +1941,37 @@
     align-items: flex-start;
     justify-content: space-between;
     gap: 10px;
-    cursor: pointer;
     font-weight: 400;
     border-radius: 6px;
+    user-select: text;
+    -webkit-user-select: text;
   }
-  .md-block-hit:hover:not(:disabled) {
+  .md-block-hit:hover {
     background: var(--surface-muted);
-  }
-  .md-block-hit:active:not(:disabled) {
-    transform: none;
   }
   .md-block-inner {
     flex: 1;
     min-width: 0;
   }
   .md-comment-hint {
-    opacity: 0.36;
+    opacity: 0.42;
     font-size: 11px;
     color: var(--text-muted);
     white-space: nowrap;
     flex: none;
-    padding-top: 2px;
+    padding: 2px 6px;
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+    border-radius: 5px;
+    cursor: pointer;
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    transition: opacity 120ms var(--ease-out), color 120ms var(--ease-out);
+    transition: opacity 120ms var(--ease-out), color 120ms var(--ease-out), background-color 120ms var(--ease-out);
+  }
+  .md-comment-hint:hover {
+    background: var(--surface-hover, #e9e6de);
   }
   .md-block-hit:hover .md-comment-hint,
   .md-block.has-comments .md-comment-hint,

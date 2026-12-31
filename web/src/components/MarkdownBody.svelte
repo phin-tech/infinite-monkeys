@@ -1,5 +1,6 @@
 <script lang="ts">
   import { parseMarkdown, type BlockNode, type InlineNode } from "../lib/markdown";
+  import MermaidBlock from "./MermaidBlock.svelte";
 
   interface Props {
     source: string;
@@ -46,7 +47,11 @@
   {:else if block.type === "paragraph"}
     <p class="md-p">{@render renderInlines(block.children)}</p>
   {:else if block.type === "code"}
-    <pre class="md-pre"><code>{#if block.lang}<span class="md-code-lang">{block.lang}</span>{/if}{block.code}</code></pre>
+    {#if block.lang.toLowerCase() === "mermaid"}
+      <MermaidBlock code={block.code} />
+    {:else}
+      <pre class="md-pre"><code>{#if block.lang}<span class="md-code-lang">{block.lang}</span>{/if}{block.code}</code></pre>
+    {/if}
   {:else if block.type === "blockquote"}
     <blockquote class="md-quote">{@render renderInlines(block.children)}</blockquote>
   {:else if block.type === "hr"}
@@ -58,6 +63,27 @@
         <figcaption class="md-caption">{block.alt}</figcaption>
       {/if}
     </figure>
+  {:else if block.type === "table"}
+    <div class="md-table-wrap">
+      <table class="md-table">
+        <thead>
+          <tr>
+            {#each block.headers as cell, cIdx (cIdx)}
+              <th>{@render renderInlines(cell)}</th>
+            {/each}
+          </tr>
+        </thead>
+        <tbody>
+          {#each block.rows as row, rIdx (rIdx)}
+            <tr>
+              {#each row as cell, cIdx (cIdx)}
+                <td>{@render renderInlines(cell)}</td>
+              {/each}
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+    </div>
   {:else if block.type === "list"}
     {#if block.ordered}
       <ol class="md-list">
@@ -213,5 +239,32 @@
     color: var(--text-muted, #565862);
     background: var(--subnav-bg, #faf9f5);
     border-top: 1px solid var(--border, rgba(23, 23, 26, 0.09));
+  }
+
+  .md-table-wrap {
+    margin: 4px 0;
+    overflow-x: auto;
+    border: 1px solid var(--border-strong, rgba(23, 23, 26, 0.16));
+    border-radius: 7px;
+  }
+  .md-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+    line-height: 1.45;
+  }
+  .md-table th,
+  .md-table td {
+    padding: 6px 9px;
+    text-align: left;
+    vertical-align: top;
+    border-bottom: 1px solid var(--border, rgba(23, 23, 26, 0.09));
+  }
+  .md-table th {
+    font-weight: 600;
+    background: var(--surface-muted, #f1efe9);
+  }
+  .md-table tbody tr:last-child td {
+    border-bottom: 0;
   }
 </style>

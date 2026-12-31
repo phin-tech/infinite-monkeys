@@ -32,7 +32,7 @@ const MILESTONE_COLUMNS: &str = "id, project, name, description, position, targe
 
 const AGENT_TYPE_COLUMNS: &str = "id, label, bin, subcommand_json, model_flag, prompt_flag, \
     print_prompt_flag, ask_args_json, auto_edit_args_json, yolo_args_json, sandbox_off_args_json, \
-    effort_flag, mcp_approve_args_json, extra_args_json, created_at, updated_at";
+    effort_flag, mcp_approve_args_json, acp_args_json, extra_args_json, created_at, updated_at";
 
 pub(crate) const AGENT_TYPES_TABLE_AND_SEED_SQL: &str = r#"
     CREATE TABLE IF NOT EXISTS agent_types (
@@ -49,6 +49,7 @@ pub(crate) const AGENT_TYPES_TABLE_AND_SEED_SQL: &str = r#"
         sandbox_off_args_json TEXT NOT NULL DEFAULT '[]',
         effort_flag TEXT,
         mcp_approve_args_json TEXT NOT NULL DEFAULT '[]',
+        acp_args_json TEXT NOT NULL DEFAULT '[]',
         extra_args_json TEXT NOT NULL DEFAULT '[]',
         created_at BIGINT NOT NULL,
         updated_at BIGINT NOT NULL
@@ -56,16 +57,16 @@ pub(crate) const AGENT_TYPES_TABLE_AND_SEED_SQL: &str = r#"
     INSERT INTO agent_types (
         id, label, bin, subcommand_json, model_flag, prompt_flag, print_prompt_flag,
         ask_args_json, auto_edit_args_json, yolo_args_json, sandbox_off_args_json,
-        effort_flag, mcp_approve_args_json, extra_args_json, created_at, updated_at
+        effort_flag, mcp_approve_args_json, acp_args_json, extra_args_json, created_at, updated_at
     ) VALUES
-        ('claude', 'Claude Code', 'claude', '[]', '--model', NULL, '-p', '[]', '["--permission-mode","acceptEdits"]', '["--dangerously-skip-permissions"]', '[]', '--effort', '[]', '[]', 0, 0),
-        ('codex', 'Codex', 'codex', '[]', '--model', NULL, NULL, '[]', '["--full-auto"]', '["--dangerously-bypass-approvals-and-sandbox"]', '["--sandbox","danger-full-access"]', NULL, '[]', '[]', 0, 0),
-        ('gemini', 'Gemini CLI', 'gemini', '[]', '--model', NULL, NULL, '[]', '["--approval-mode","auto_edit"]', '["--yolo"]', '[]', NULL, '[]', '[]', 0, 0),
-        ('opencode', 'OpenCode', 'opencode', '["run"]', '--model', NULL, NULL, '[]', '["--auto"]', '["--auto"]', '[]', '--variant', '[]', '[]', 0, 0),
-        ('agy', 'Antigravity (agy)', 'agy', '[]', '--model', '-i', '-p', '[]', '["--mode","accept-edits"]', '["--dangerously-skip-permissions"]', '[]', '--effort', '[]', '[]', 0, 0),
-        ('pi', 'Pi', 'pi', '[]', '--model', NULL, '-p', '["--no-approve"]', '[]', '[]', '[]', '--thinking', '[]', '[]', 0, 0),
-        ('omp', 'Oh My Pi (omp)', 'omp', '[]', '--model', NULL, '-p', '["--approval-mode","always-ask"]', '["--approval-mode","write"]', '["--approval-mode","yolo"]', '[]', '--thinking', '[]', '[]', 0, 0),
-        ('cursor-agent', 'Cursor Agent', 'cursor-agent', '[]', '--model', NULL, '-p', '[]', '["--trust"]', '["--yolo"]', '["--sandbox","disabled"]', NULL, '["--approve-mcps"]', '[]', 0, 0)
+        ('claude', 'Claude Code', 'claude', '[]', '--model', NULL, '-p', '[]', '["--permission-mode","acceptEdits"]', '["--dangerously-skip-permissions"]', '[]', '--effort', '[]', '[]', '[]', 0, 0),
+        ('codex', 'Codex', 'codex', '[]', '--model', NULL, NULL, '[]', '["--full-auto"]', '["--dangerously-bypass-approvals-and-sandbox"]', '["--sandbox","danger-full-access"]', NULL, '[]', '[]', '[]', 0, 0),
+        ('gemini', 'Gemini CLI', 'gemini', '[]', '--model', NULL, NULL, '[]', '["--approval-mode","auto_edit"]', '["--yolo"]', '[]', NULL, '[]', '[]', '[]', 0, 0),
+        ('opencode', 'OpenCode', 'opencode', '["run"]', '--model', NULL, NULL, '[]', '["--auto"]', '["--auto"]', '[]', '--variant', '[]', '[]', '[]', 0, 0),
+        ('agy', 'Antigravity (agy)', 'agy', '[]', '--model', '-i', '-p', '[]', '["--mode","accept-edits"]', '["--dangerously-skip-permissions"]', '[]', '--effort', '[]', '["acp"]', '[]', 0, 0),
+        ('pi', 'Pi', 'pi', '[]', '--model', NULL, '-p', '["--no-approve"]', '[]', '[]', '[]', '--thinking', '[]', '[]', '[]', 0, 0),
+        ('omp', 'Oh My Pi (omp)', 'omp', '[]', '--model', NULL, '-p', '["--approval-mode","always-ask"]', '["--approval-mode","write"]', '["--approval-mode","yolo"]', '[]', '--thinking', '[]', '["--mode=acp"]', '[]', 0, 0),
+        ('cursor-agent', 'Cursor Agent', 'cursor-agent', '[]', '--model', NULL, '-p', '[]', '["--trust"]', '["--yolo"]', '["--sandbox","disabled"]', NULL, '["--approve-mcps"]', '[]', '[]', 0, 0)
     ON CONFLICT (id) DO NOTHING;
 "#;
 
@@ -179,6 +180,7 @@ const V2_TABLES: &str = "
         sandbox_off_args_json TEXT NOT NULL DEFAULT '[]',
         effort_flag TEXT,
         mcp_approve_args_json TEXT NOT NULL DEFAULT '[]',
+        acp_args_json TEXT NOT NULL DEFAULT '[]',
         extra_args_json TEXT NOT NULL DEFAULT '[]',
         created_at BIGINT NOT NULL,
         updated_at BIGINT NOT NULL
@@ -186,16 +188,16 @@ const V2_TABLES: &str = "
     INSERT INTO agent_types (
         id, label, bin, subcommand_json, model_flag, prompt_flag, print_prompt_flag,
         ask_args_json, auto_edit_args_json, yolo_args_json, sandbox_off_args_json,
-        effort_flag, mcp_approve_args_json, extra_args_json, created_at, updated_at
+        effort_flag, mcp_approve_args_json, acp_args_json, extra_args_json, created_at, updated_at
     ) VALUES
-        ('claude', 'Claude Code', 'claude', '[]', '--model', NULL, '-p', '[]', '[\"--permission-mode\",\"acceptEdits\"]', '[\"--dangerously-skip-permissions\"]', '[]', '--effort', '[]', '[]', 0, 0),
-        ('codex', 'Codex', 'codex', '[]', '--model', NULL, NULL, '[]', '[\"--full-auto\"]', '[\"--dangerously-bypass-approvals-and-sandbox\"]', '[\"--sandbox\",\"danger-full-access\"]', NULL, '[]', '[]', 0, 0),
-        ('gemini', 'Gemini CLI', 'gemini', '[]', '--model', NULL, NULL, '[]', '[\"--approval-mode\",\"auto_edit\"]', '[\"--yolo\"]', '[]', NULL, '[]', '[]', 0, 0),
-        ('opencode', 'OpenCode', 'opencode', '[\"run\"]', '--model', NULL, NULL, '[]', '[\"--auto\"]', '[\"--auto\"]', '[]', '--variant', '[]', '[]', 0, 0),
-        ('agy', 'Antigravity (agy)', 'agy', '[]', '--model', '-i', '-p', '[]', '[\"--mode\",\"accept-edits\"]', '[\"--dangerously-skip-permissions\"]', '[]', '--effort', '[]', '[]', 0, 0),
-        ('pi', 'Pi', 'pi', '[]', '--model', NULL, '-p', '[\"--no-approve\"]', '[]', '[]', '[]', '--thinking', '[]', '[]', 0, 0),
-        ('omp', 'Oh My Pi (omp)', 'omp', '[]', '--model', NULL, '-p', '[\"--approval-mode\",\"always-ask\"]', '[\"--approval-mode\",\"write\"]', '[\"--approval-mode\",\"yolo\"]', '[]', '--thinking', '[]', '[]', 0, 0),
-        ('cursor-agent', 'Cursor Agent', 'cursor-agent', '[]', '--model', NULL, '-p', '[]', '[\"--trust\"]', '[\"--yolo\"]', '[\"--sandbox\",\"disabled\"]', NULL, '[\"--approve-mcps\"]', '[]', 0, 0)
+        ('claude', 'Claude Code', 'claude', '[]', '--model', NULL, '-p', '[]', '[\"--permission-mode\",\"acceptEdits\"]', '[\"--dangerously-skip-permissions\"]', '[]', '--effort', '[]', '[]', '[]', 0, 0),
+        ('codex', 'Codex', 'codex', '[]', '--model', NULL, NULL, '[]', '[\"--full-auto\"]', '[\"--dangerously-bypass-approvals-and-sandbox\"]', '[\"--sandbox\",\"danger-full-access\"]', NULL, '[]', '[]', '[]', 0, 0),
+        ('gemini', 'Gemini CLI', 'gemini', '[]', '--model', NULL, NULL, '[]', '[\"--approval-mode\",\"auto_edit\"]', '[\"--yolo\"]', '[]', NULL, '[]', '[]', '[]', 0, 0),
+        ('opencode', 'OpenCode', 'opencode', '[\"run\"]', '--model', NULL, NULL, '[]', '[\"--auto\"]', '[\"--auto\"]', '[]', '--variant', '[]', '[]', '[]', 0, 0),
+        ('agy', 'Antigravity (agy)', 'agy', '[]', '--model', '-i', '-p', '[]', '[\"--mode\",\"accept-edits\"]', '[\"--dangerously-skip-permissions\"]', '[]', '--effort', '[]', '[\"acp\"]', '[]', 0, 0),
+        ('pi', 'Pi', 'pi', '[]', '--model', NULL, '-p', '[\"--no-approve\"]', '[]', '[]', '[]', '--thinking', '[]', '[]', '[]', 0, 0),
+        ('omp', 'Oh My Pi (omp)', 'omp', '[]', '--model', NULL, '-p', '[\"--approval-mode\",\"always-ask\"]', '[\"--approval-mode\",\"write\"]', '[\"--approval-mode\",\"yolo\"]', '[]', '--thinking', '[]', '[\"--mode=acp\"]', '[]', 0, 0),
+        ('cursor-agent', 'Cursor Agent', 'cursor-agent', '[]', '--model', NULL, '-p', '[]', '[\"--trust\"]', '[\"--yolo\"]', '[\"--sandbox\",\"disabled\"]', NULL, '[\"--approve-mcps\"]', '[]', '[]', 0, 0)
     ON CONFLICT (id) DO NOTHING;
     CREATE TABLE IF NOT EXISTS milestones (
         id TEXT PRIMARY KEY,
@@ -552,6 +554,7 @@ pub struct AgentType {
     pub sandbox_off_args: Vec<String>,
     pub effort_flag: Option<String>,
     pub mcp_approve_args: Vec<String>,
+    pub acp_args: Vec<String>,
     pub extra_args: Vec<String>,
     pub created_at: i64,
     pub updated_at: i64,
@@ -582,6 +585,8 @@ pub struct NewAgentType {
     pub effort_flag: Option<String>,
     #[serde(default)]
     pub mcp_approve_args: Vec<String>,
+    #[serde(default)]
+    pub acp_args: Vec<String>,
     #[serde(default)]
     pub extra_args: Vec<String>,
 }
@@ -631,6 +636,7 @@ pub struct AgentTypePatch {
     #[serde(default, deserialize_with = "double_option")]
     pub effort_flag: Option<Option<String>>,
     pub mcp_approve_args: Option<Vec<String>>,
+    pub acp_args: Option<Vec<String>>,
     pub extra_args: Option<Vec<String>>,
 }
 
@@ -836,6 +842,9 @@ impl Store {
         }
         if version < 20 {
             migrate_v20(&mut connection)?;
+        }
+        if version < 21 {
+            migrate_v21(&mut connection)?;
         }
         Ok(Store {
             db: Db::Sqlite(connection),
@@ -2157,14 +2166,15 @@ impl Store {
         let sandbox_off_args_json = encode_string_vec(&input.sandbox_off_args, "sandbox_off_args")?;
         let effort_flag = normalize_opt_string(input.effort_flag.as_deref());
         let mcp_approve_args_json = encode_string_vec(&input.mcp_approve_args, "mcp_approve_args")?;
+        let acp_args_json = encode_string_vec(&input.acp_args, "acp_args")?;
         let extra_args_json = encode_string_vec(&input.extra_args, "extra_args")?;
 
         match self.db.execute(
             "INSERT INTO agent_types (
                 id, label, bin, subcommand_json, model_flag, prompt_flag, print_prompt_flag,
                 ask_args_json, auto_edit_args_json, yolo_args_json, sandbox_off_args_json,
-                effort_flag, mcp_approve_args_json, extra_args_json, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15)",
+                effort_flag, mcp_approve_args_json, acp_args_json, extra_args_json, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?16)",
             &[
                 id.as_str().into(),
                 label.as_str().into(),
@@ -2179,6 +2189,7 @@ impl Store {
                 sandbox_off_args_json.as_str().into(),
                 effort_flag.as_deref().into(),
                 mcp_approve_args_json.as_str().into(),
+                acp_args_json.as_str().into(),
                 extra_args_json.as_str().into(),
                 now.into(),
             ],
@@ -2235,6 +2246,9 @@ impl Store {
         if let Some(values) = &patch.mcp_approve_args {
             agent_type.mcp_approve_args = values.clone();
         }
+        if let Some(values) = &patch.acp_args {
+            agent_type.acp_args = values.clone();
+        }
         if let Some(values) = &patch.extra_args {
             agent_type.extra_args = values.clone();
         }
@@ -2247,6 +2261,7 @@ impl Store {
             encode_string_vec(&agent_type.sandbox_off_args, "sandbox_off_args")?;
         let mcp_approve_args_json =
             encode_string_vec(&agent_type.mcp_approve_args, "mcp_approve_args")?;
+        let acp_args_json = encode_string_vec(&agent_type.acp_args, "acp_args")?;
         let extra_args_json = encode_string_vec(&agent_type.extra_args, "extra_args")?;
 
         self.db.execute(
@@ -2254,8 +2269,8 @@ impl Store {
                 label = ?1, bin = ?2, subcommand_json = ?3, model_flag = ?4, prompt_flag = ?5,
                 print_prompt_flag = ?6, ask_args_json = ?7, auto_edit_args_json = ?8,
                 yolo_args_json = ?9, sandbox_off_args_json = ?10, effort_flag = ?11,
-                mcp_approve_args_json = ?12, extra_args_json = ?13, updated_at = ?14
-             WHERE id = ?15",
+                mcp_approve_args_json = ?12, acp_args_json = ?13, extra_args_json = ?14, updated_at = ?15
+             WHERE id = ?16",
             &[
                 agent_type.label.as_str().into(),
                 agent_type.bin.as_str().into(),
@@ -2269,6 +2284,7 @@ impl Store {
                 sandbox_off_args_json.as_str().into(),
                 agent_type.effort_flag.as_deref().into(),
                 mcp_approve_args_json.as_str().into(),
+                acp_args_json.as_str().into(),
                 extra_args_json.as_str().into(),
                 now.into(),
                 id.into(),
@@ -2880,6 +2896,31 @@ fn migrate_v20(connection: &mut Connection) -> Result<(), WorkError> {
     Ok(())
 }
 
+fn migrate_v21(connection: &mut Connection) -> Result<(), WorkError> {
+    let tx = connection.transaction()?;
+    let cols: HashSet<String> = {
+        let mut statement = tx.prepare("PRAGMA table_info(agent_types)")?;
+        let mapped = statement.query_map([], |row| row.get::<_, String>(1))?;
+        mapped.collect::<Result<HashSet<_>, _>>()?
+    };
+    if !cols.contains("acp_args_json") {
+        tx.execute_batch(
+            "ALTER TABLE agent_types ADD COLUMN acp_args_json TEXT NOT NULL DEFAULT '[]';",
+        )?;
+    }
+    tx.execute(
+        "UPDATE agent_types SET acp_args_json = '[\"--mode=acp\"]' WHERE id = 'omp' AND acp_args_json = '[]'",
+        [],
+    )?;
+    tx.execute(
+        "UPDATE agent_types SET acp_args_json = '[\"acp\"]' WHERE id = 'agy' AND acp_args_json = '[]'",
+        [],
+    )?;
+    tx.pragma_update(None, "user_version", 21)?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn validate_default_role(raw: &str) -> Result<String, WorkError> {
     let role = raw.trim().to_ascii_lowercase();
     if role.is_empty()
@@ -3076,9 +3117,10 @@ fn agent_type_from_row(row: &DbRow) -> Result<AgentType, DbError> {
         sandbox_off_args: decode_string_vec(row.get_string(10)?, "sandbox_off_args_json")?,
         effort_flag: row.get_opt_string(11)?,
         mcp_approve_args: decode_string_vec(row.get_string(12)?, "mcp_approve_args_json")?,
-        extra_args: decode_string_vec(row.get_string(13)?, "extra_args_json")?,
-        created_at: row.get_i64(14)?,
-        updated_at: row.get_i64(15)?,
+        acp_args: decode_string_vec(row.get_string(13)?, "acp_args_json")?,
+        extra_args: decode_string_vec(row.get_string(14)?, "extra_args_json")?,
+        created_at: row.get_i64(15)?,
+        updated_at: row.get_i64(16)?,
     })
 }
 
@@ -4392,6 +4434,7 @@ mod tests {
                     sandbox_off_args: vec!["--no-sandbox".to_string()],
                     effort_flag: Some("--effort".to_string()),
                     mcp_approve_args: vec!["--yes-mcp".to_string()],
+                    acp_args: vec![],
                     extra_args: vec!["--verbose".to_string()],
                 },
                 100,

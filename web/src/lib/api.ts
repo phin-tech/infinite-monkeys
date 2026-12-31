@@ -3,9 +3,33 @@ import type { CheckboxItem, Issue } from "./types";
 const TOKEN_STORAGE_KEY = "imk-token";
 const SERVER_URL_STORAGE_KEY = "imk-server-url";
 const DEFAULT_TAURI_SERVER_URL = "http://127.0.0.1:8088";
+let embeddedLocalServerUrl: string | null = null;
 
 export function isTauri(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+export async function initLocalServerUrl(): Promise<string> {
+  if (!isTauri()) return "";
+  try {
+    const win = window as unknown as {
+      __TAURI_INTERNALS__?: {
+        invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+      };
+    };
+    const url = await win.__TAURI_INTERNALS__?.invoke?.<string | null>("local_server_url");
+    if (url && url.trim()) {
+      embeddedLocalServerUrl = url.trim().replace(/\/+$/, "");
+      return embeddedLocalServerUrl;
+    }
+  } catch {
+    // Fall back to default localhost URL if invoke fails.
+  }
+  return embeddedLocalServerUrl || DEFAULT_TAURI_SERVER_URL;
+}
+
+export function getLocalServerUrl(): string {
+  return embeddedLocalServerUrl || DEFAULT_TAURI_SERVER_URL;
 }
 
 export function getServerUrl(): string {
@@ -17,7 +41,7 @@ export function getServerUrl(): string {
   } catch {
     // Ignore storage errors (e.g. restricted browsing contexts).
   }
-  return isTauri() ? DEFAULT_TAURI_SERVER_URL : "";
+  return isTauri() ? getLocalServerUrl() : "";
 }
 
 export function setServerUrl(url: string): void {

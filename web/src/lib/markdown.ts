@@ -1,5 +1,19 @@
-// Zero-dependency, XSS-safe structured Markdown parser.
-// Produces block/inline AST nodes only — never HTML strings.
+// Extendable, XSS-safe CommonMark + GFM Markdown parser backed by mdast.
+// Produces structured block/inline AST nodes only — never HTML strings.
+// To add syntax (e.g. math, directives, frontmatter), register additional
+// micromark / mdast-util extensions in `MICROMARK_EXTENSIONS` / `MDAST_EXTENSIONS`.
+
+import { fromMarkdown } from "mdast-util-from-markdown";
+import { gfmFromMarkdown } from "mdast-util-gfm";
+import { gfm } from "micromark-extension-gfm";
+import type {
+  BlockContent,
+  DefinitionContent,
+  ListItem,
+  PhrasingContent,
+  RootContent,
+  TableCell,
+} from "mdast";
 
 export type InlineNode =
   | { type: "text"; text: string }
@@ -53,45 +67,18 @@ export type BlockNode =
       type: "image";
       alt: string;
       src: string;
+    })
+  | (BlockMeta & {
+      type: "table";
+      headers: InlineNode[][];
+      rows: InlineNode[][][];
     });
 
-/**
- * Only permit safe image sources: http://, https://, and base64 raster data URLs
- * (png/jpeg/gif/webp). SVG data URLs and all other schemes are rejected.
- */
-export function sanitizeImageSrc(raw: string): string | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  if (/^data:image\/(?:png|jpe?g|gif|webp);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) {
-    return trimmed;
-  }
-  const lower = trimmed.toLowerCase();
-  if (lower.startsWith("http://") || lower.startsWith("https://")) {
-    try {
-      const parsed = new URL(trimmed);
-      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-        return trimmed;
-      }
-      return null;
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
-
-function parseImageBlock(line: string): { alt: string; src: string } | null {
-  const match = /^!\[([^\]]*)\]\(([^)]+)\)[ \t]*$/.exec(line.trim());
-  if (!match) return null;
-  const safeSrc = sanitizeImageSrc(match[2]);
-  if (!safeSrc) return null;
-  return { alt: match[1].trim(), src: safeSrc };
-}
+const MICROMARK_EXTENSIONS = [gfm()];
+const MDAST_EXTENSIONS = [gfmFromMarkdown()];
 
 /**
  * Only permit safe link schemes: http://, https://, mailto:, and fragment #.
- * Everything else (javascript:, data:, vbscript:, relative ambiguity, etc.)
- * is rejected and rendered as plain text.
  */
 export function sanitizeLinkHref(raw: string): string | null {
   const trimmed = raw.trim();
@@ -120,180 +107,29 @@ export function sanitizeLinkHref(raw: string): string | null {
   return null;
 }
 
-export function parseInline(input: string): InlineNode[] {
-  const nodes: InlineNode[] = [];
-  let buf = "";
-  let i = 0;
-
-  const flush = () => {
-    if (buf) {
-      nodes.push({ type: "text", text: buf });
-      buf = "";
-    }
-  };
-
-  while (i < input.length) {
-    const ch = input[i];
-
-    // Escaped character
-    if (ch === "\\" && i + 1 < input.length) {
-      buf += input[i + 1];
-      i += 2;
-      continue;
-    }
-
-    // Inline code span: `...`
-    if (ch === "`") {
-      const end = input.indexOf("`", i + 1);
-      if (end !== -1) {
-        flush();
-        nodes.push({ type: "code", text: input.slice(i + 1, end) });
-        i = end + 1;
-        continue;
+/**
+ * Only permit safe image sources: http://, https://, and base64 raster data URLs
+ * (png/jpeg/gif/webp). SVG data URLs and all other schemes are rejected.
+ */
+export function sanitizeImageSrc(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^data:image\/(?:png|jpe?g|gif|webp);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) {
+    return trimmed;
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith("http://") || lower.startsWith("https://")) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        return trimmed;
       }
-    }
-
-    // Link: [text](url)
-    if (ch === "[") {
-      const closeBracket = findMatchingBracket(input, i);
-      if (closeBracket !== -1 && input[closeBracket + 1] === "(") {
-        const closeParen = input.indexOf(")", closeBracket + 2);
-        if (closeParen !== -1) {
-          const label = input.slice(i + 1, closeBracket);
-          const rawHref = input.slice(closeBracket + 2, closeParen);
-          const safeHref = sanitizeLinkHref(rawHref);
-          flush();
-          if (safeHref) {
-            nodes.push({
-              type: "link",
-              text: parseInline(label),
-              href: safeHref,
-            });
-          } else {
-            nodes.push({ type: "text", text: input.slice(i, closeParen + 1) });
-          }
-          i = closeParen + 1;
-          continue;
-        }
-      }
-    }
-
-    // Bold: **...** or __...__
-    if ((ch === "*" || ch === "_") && input[i + 1] === ch) {
-      const marker = ch + ch;
-      const end = input.indexOf(marker, i + 2);
-      if (end !== -1 && end > i + 2) {
-        flush();
-        nodes.push({
-          type: "bold",
-          children: parseInline(input.slice(i + 2, end)),
-        });
-        i = end + 2;
-        continue;
-      }
-    }
-
-    // Italic: *...* or _..._
-    if (ch === "*" || ch === "_") {
-      const end = input.indexOf(ch, i + 1);
-      if (end !== -1 && end > i + 1) {
-        const prev = i > 0 ? input[i - 1] : " ";
-        const nextAfter = end + 1 < input.length ? input[end + 1] : " ";
-        const isUnderscoreWord =
-          ch === "_" && /[A-Za-z0-9]/.test(prev) && /[A-Za-z0-9]/.test(nextAfter);
-        if (!isUnderscoreWord) {
-          flush();
-          nodes.push({
-            type: "italic",
-            children: parseInline(input.slice(i + 1, end)),
-          });
-          i = end + 1;
-          continue;
-        }
-      }
-    }
-
-    buf += ch;
-    i += 1;
-  }
-
-  flush();
-  return nodes;
-}
-
-function findMatchingBracket(input: string, openIndex: number): number {
-  let depth = 0;
-  for (let i = openIndex; i < input.length; i++) {
-    if (input[i] === "\\") {
-      i += 1;
-      continue;
-    }
-    if (input[i] === "[") depth += 1;
-    else if (input[i] === "]") {
-      depth -= 1;
-      if (depth === 0) return i;
+      return null;
+    } catch {
+      return null;
     }
   }
-  return -1;
-}
-
-function isHorizontalRule(line: string): boolean {
-  const trimmed = line.trim();
-  return /^(?:-[ \t]*){3,}$|^(?:\*[ \t]*){3,}$|^(?:_[ \t]*){3,}$/.test(trimmed);
-}
-
-function parseHeading(line: string): { level: 1 | 2 | 3 | 4 | 5 | 6; text: string } | null {
-  const match = /^(#{1,6})[ \t]+(.+?)(?:[ \t]+#+)?$/.exec(line.trim());
-  if (!match) return null;
-  const level = match[1].length as 1 | 2 | 3 | 4 | 5 | 6;
-  return { level, text: match[2].trim() };
-}
-
-function parseFenceOpen(line: string): { marker: "`" | "~"; count: number; lang: string } | null {
-  const match = /^(`{3,}|~{3,})[ \t]*([^\s`~]*)/.exec(line.trimStart());
-  if (!match) return null;
-  return {
-    marker: match[1][0] as "`" | "~",
-    count: match[1].length,
-    lang: match[2] || "",
-  };
-}
-
-function isFenceClose(line: string, marker: "`" | "~", minCount: number): boolean {
-  const trimmed = line.trim();
-  if (trimmed.length < minCount) return false;
-  for (let i = 0; i < trimmed.length; i++) {
-    if (trimmed[i] !== marker) return false;
-  }
-  return true;
-}
-
-function parseUnorderedItem(line: string): { checked: boolean | null; text: string } | null {
-  const match = /^[ \t]*[-*+][ \t]+(.*)$/.exec(line);
-  if (!match) return null;
-  const rest = match[1];
-  const cb = /^\[([ xX])\](?:[ \t]+(.*)|$)/.exec(rest);
-  if (cb) {
-    return {
-      checked: cb[1] === "x" || cb[1] === "X",
-      text: (cb[2] ?? "").trim(),
-    };
-  }
-  return { checked: null, text: rest };
-}
-
-function parseOrderedItem(line: string): { checked: boolean | null; text: string } | null {
-  const match = /^[ \t]*\d+[.)][ \t]+(.*)$/.exec(line);
-  if (!match) return null;
-  const rest = match[1];
-  const cb = /^\[([ xX])\](?:[ \t]+(.*)|$)/.exec(rest);
-  if (cb) {
-    return {
-      checked: cb[1] === "x" || cb[1] === "X",
-      text: (cb[2] ?? "").trim(),
-    };
-  }
-  return { checked: null, text: rest };
+  return null;
 }
 
 function truncateQuote(text: string, maxLen = 180): string {
@@ -302,195 +138,251 @@ function truncateQuote(text: string, maxLen = 180): string {
   return compact.slice(0, maxLen - 1).trimEnd() + "…";
 }
 
+function plainText(nodes: InlineNode[]): string {
+  return nodes
+    .map((n) => {
+      if (n.type === "text" || n.type === "code") return n.text;
+      if (n.type === "link") return plainText(n.text);
+      return plainText(n.children);
+    })
+    .join("");
+}
+
+function convertPhrasing(nodes: PhrasingContent[]): InlineNode[] {
+  const out: InlineNode[] = [];
+  for (const node of nodes) {
+    switch (node.type) {
+      case "text":
+        out.push({ type: "text", text: node.value });
+        break;
+      case "inlineCode":
+        out.push({ type: "code", text: node.value });
+        break;
+      case "strong":
+        out.push({ type: "bold", children: convertPhrasing(node.children) });
+        break;
+      case "emphasis":
+        out.push({ type: "italic", children: convertPhrasing(node.children) });
+        break;
+      case "delete":
+        // Preserve deleted text visibly until dedicated strikethrough styling is added.
+        out.push({ type: "text", text: `~~${plainText(convertPhrasing(node.children))}~~` });
+        break;
+      case "link": {
+        const href = sanitizeLinkHref(node.url);
+        const text = convertPhrasing(node.children);
+        if (href) {
+          out.push({ type: "link", text, href });
+        } else {
+          out.push(...text);
+        }
+        break;
+      }
+      case "image": {
+        out.push({ type: "text", text: node.alt || node.url });
+        break;
+      }
+      case "break":
+        out.push({ type: "text", text: " " });
+        break;
+      case "html":
+        // Never emit raw HTML; show escaped text only.
+        out.push({ type: "text", text: node.value });
+        break;
+      default:
+        break;
+    }
+  }
+  return out;
+}
+
+function flattenBlockText(children: (BlockContent | DefinitionContent)[]): InlineNode[] {
+  const out: InlineNode[] = [];
+  children.forEach((child, idx) => {
+    if (idx > 0) out.push({ type: "text", text: " " });
+    if (child.type === "paragraph" || child.type === "heading") {
+      out.push(...convertPhrasing(child.children));
+    } else if (child.type === "blockquote") {
+      out.push(...flattenBlockText(child.children));
+    } else if (child.type === "code") {
+      out.push({ type: "code", text: child.value });
+    } else if (child.type === "list") {
+      child.children.forEach((li, liIdx) => {
+        if (liIdx > 0) out.push({ type: "text", text: "; " });
+        out.push(...flattenBlockText(li.children));
+      });
+    }
+  });
+  return out;
+}
+
+function convertListItem(item: ListItem): ListItemNode {
+  const children = flattenBlockText(item.children);
+  return {
+    checked: typeof item.checked === "boolean" ? item.checked : null,
+    children,
+    lineStart: item.position?.start.line ?? 1,
+    rawText: truncateQuote(plainText(children)),
+  };
+}
+
+function convertTableCell(cell: TableCell): InlineNode[] {
+  return convertPhrasing(cell.children);
+}
+
+export function parseInline(input: string): InlineNode[] {
+  const tree = fromMarkdown(input, {
+    extensions: MICROMARK_EXTENSIONS,
+    mdastExtensions: MDAST_EXTENSIONS,
+  });
+  const first = tree.children[0];
+  if (first && first.type === "paragraph") {
+    return convertPhrasing(first.children);
+  }
+  return input ? [{ type: "text", text: input }] : [];
+}
+
 export function parseMarkdown(source: string): BlockNode[] {
-  const lines = source.replace(/\r\n/g, "\n").split("\n");
+  const tree = fromMarkdown(source.replace(/\r\n/g, "\n"), {
+    extensions: MICROMARK_EXTENSIONS,
+    mdastExtensions: MDAST_EXTENSIONS,
+  });
+
   const blocks: BlockNode[] = [];
   let currentHeading: string | null = null;
-  let i = 0;
   let blockSeq = 0;
 
   const nextId = (lineStart: number) => `b-${lineStart}-${++blockSeq}`;
 
-  while (i < lines.length) {
-    const line = lines[i];
-    const lineNum = i + 1;
+  for (const node of tree.children as RootContent[]) {
+    const lineStart = node.position?.start.line ?? 1;
 
-    // Skip blank lines
-    if (line.trim() === "") {
-      i += 1;
-      continue;
-    }
-
-    // Fenced code block
-    const fence = parseFenceOpen(line);
-    if (fence) {
-      const codeLines: string[] = [];
-      i += 1;
-      while (i < lines.length && !isFenceClose(lines[i], fence.marker, fence.count)) {
-        codeLines.push(lines[i]);
-        i += 1;
-      }
-      if (i < lines.length) i += 1; // consume closing fence
-      const code = codeLines.join("\n");
-      blocks.push({
-        type: "code",
-        id: nextId(lineNum),
-        lineStart: lineNum,
-        heading: currentHeading,
-        lang: fence.lang,
-        code,
-        rawText: truncateQuote(code),
-      });
-      continue;
-    }
-
-    // Heading
-    const heading = parseHeading(line);
-    if (heading) {
-      currentHeading = heading.text;
-      blocks.push({
-        type: "heading",
-        id: nextId(lineNum),
-        lineStart: lineNum,
-        heading: heading.text,
-        level: heading.level,
-        children: parseInline(heading.text),
-        rawText: truncateQuote(heading.text),
-      });
-      i += 1;
-      continue;
-    }
-
-    // Horizontal rule
-    if (isHorizontalRule(line)) {
-      blocks.push({
-        type: "hr",
-        id: nextId(lineNum),
-        lineStart: lineNum,
-        heading: currentHeading,
-        rawText: "---",
-      });
-      i += 1;
-      continue;
-    }
-
-    // Standalone image block: ![alt](src)
-    const img = parseImageBlock(line);
-    if (img) {
-      blocks.push({
-        type: "image",
-        id: nextId(lineNum),
-        lineStart: lineNum,
-        heading: currentHeading,
-        alt: img.alt,
-        src: img.src,
-        rawText: img.alt || "Image",
-      });
-      i += 1;
-      continue;
-    }
-
-    // Blockquote
-    if (/^[ \t]*>/.test(line)) {
-      const quoteLines: string[] = [];
-      while (i < lines.length && /^[ \t]*>/.test(lines[i])) {
-        quoteLines.push(lines[i].replace(/^[ \t]*>[ \t]?/, ""));
-        i += 1;
-      }
-      const text = quoteLines.join("\n").trim();
-      blocks.push({
-        type: "blockquote",
-        id: nextId(lineNum),
-        lineStart: lineNum,
-        heading: currentHeading,
-        children: parseInline(text.replace(/\n+/g, " ")),
-        rawText: truncateQuote(text),
-      });
-      continue;
-    }
-
-    // Unordered list
-    const ulFirst = parseUnorderedItem(line);
-    if (ulFirst) {
-      const items: ListItemNode[] = [];
-      while (i < lines.length) {
-        const parsed = parseUnorderedItem(lines[i]);
-        if (!parsed) break;
-        items.push({
-          checked: parsed.checked,
-          children: parseInline(parsed.text),
-          lineStart: i + 1,
-          rawText: parsed.text,
+    switch (node.type) {
+      case "heading": {
+        const children = convertPhrasing(node.children);
+        const raw = truncateQuote(plainText(children));
+        currentHeading = raw;
+        blocks.push({
+          type: "heading",
+          id: nextId(lineStart),
+          lineStart,
+          heading: raw,
+          level: node.depth,
+          children,
+          rawText: raw,
         });
-        i += 1;
-      }
-      blocks.push({
-        type: "list",
-        ordered: false,
-        id: nextId(lineNum),
-        lineStart: lineNum,
-        heading: currentHeading,
-        items,
-        rawText: truncateQuote(items.map((it) => it.rawText).join("; ")),
-      });
-      continue;
-    }
-
-    // Ordered list
-    const olFirst = parseOrderedItem(line);
-    if (olFirst) {
-      const items: ListItemNode[] = [];
-      while (i < lines.length) {
-        const parsed = parseOrderedItem(lines[i]);
-        if (!parsed) break;
-        items.push({
-          checked: parsed.checked,
-          children: parseInline(parsed.text),
-          lineStart: i + 1,
-          rawText: parsed.text,
-        });
-        i += 1;
-      }
-      blocks.push({
-        type: "list",
-        ordered: true,
-        id: nextId(lineNum),
-        lineStart: lineNum,
-        heading: currentHeading,
-        items,
-        rawText: truncateQuote(items.map((it) => it.rawText).join("; ")),
-      });
-      continue;
-    }
-
-    // Paragraph (consume consecutive non-blank, non-block lines)
-    const paraLines: string[] = [];
-    while (i < lines.length) {
-      const cur = lines[i];
-      if (
-        cur.trim() === "" ||
-        parseFenceOpen(cur) ||
-        parseHeading(cur) ||
-        isHorizontalRule(cur) ||
-        parseImageBlock(cur) ||
-        /^[ \t]*>/.test(cur) ||
-        parseUnorderedItem(cur) ||
-        parseOrderedItem(cur)
-      ) {
         break;
       }
-      paraLines.push(cur);
-      i += 1;
+      case "paragraph": {
+        // Standalone image paragraph -> render as dedicated image figure block.
+        if (node.children.length === 1 && node.children[0].type === "image") {
+          const img = node.children[0];
+          const safeSrc = sanitizeImageSrc(img.url);
+          if (safeSrc) {
+            blocks.push({
+              type: "image",
+              id: nextId(lineStart),
+              lineStart,
+              heading: currentHeading,
+              alt: (img.alt ?? "").trim(),
+              src: safeSrc,
+              rawText: img.alt || "Image",
+            });
+            break;
+          }
+        }
+        const children = convertPhrasing(node.children);
+        blocks.push({
+          type: "paragraph",
+          id: nextId(lineStart),
+          lineStart,
+          heading: currentHeading,
+          children,
+          rawText: truncateQuote(plainText(children)),
+        });
+        break;
+      }
+      case "code": {
+        blocks.push({
+          type: "code",
+          id: nextId(lineStart),
+          lineStart,
+          heading: currentHeading,
+          lang: node.lang ?? "",
+          code: node.value,
+          rawText: truncateQuote(node.value),
+        });
+        break;
+      }
+      case "blockquote": {
+        const children = flattenBlockText(node.children);
+        blocks.push({
+          type: "blockquote",
+          id: nextId(lineStart),
+          lineStart,
+          heading: currentHeading,
+          children,
+          rawText: truncateQuote(plainText(children)),
+        });
+        break;
+      }
+      case "thematicBreak": {
+        blocks.push({
+          type: "hr",
+          id: nextId(lineStart),
+          lineStart,
+          heading: currentHeading,
+          rawText: "---",
+        });
+        break;
+      }
+      case "list": {
+        const items = node.children.map(convertListItem);
+        blocks.push({
+          type: "list",
+          ordered: Boolean(node.ordered),
+          id: nextId(lineStart),
+          lineStart,
+          heading: currentHeading,
+          items,
+          rawText: truncateQuote(items.map((it) => it.rawText).join("; ")),
+        });
+        break;
+      }
+      case "table": {
+        const [headerRow, ...bodyRows] = node.children;
+        const headers = headerRow ? headerRow.children.map(convertTableCell) : [];
+        const rows = bodyRows.map((row) =>
+          headers.map((_, colIdx) =>
+            row.children[colIdx] ? convertTableCell(row.children[colIdx]) : [],
+          ),
+        );
+        blocks.push({
+          type: "table",
+          id: nextId(lineStart),
+          lineStart,
+          heading: currentHeading,
+          headers,
+          rows,
+          rawText: truncateQuote(headers.map((h) => plainText(h)).join(" | ")),
+        });
+        break;
+      }
+      case "html": {
+        // Never emit raw HTML; display safely as plain text paragraph.
+        blocks.push({
+          type: "paragraph",
+          id: nextId(lineStart),
+          lineStart,
+          heading: currentHeading,
+          children: [{ type: "text", text: node.value }],
+          rawText: truncateQuote(node.value),
+        });
+        break;
+      }
+      default:
+        break;
     }
-    const text = paraLines.join(" ").trim();
-    blocks.push({
-      type: "paragraph",
-      id: nextId(lineNum),
-      lineStart: lineNum,
-      heading: currentHeading,
-      children: parseInline(text),
-      rawText: truncateQuote(text),
-    });
   }
 
   return blocks;

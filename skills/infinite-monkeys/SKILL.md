@@ -40,6 +40,15 @@ monkeys plan export <id>                    # raw Markdown unless --json
 monkeys plan archive <id> [--unarchive]
 ```
 
+### Spec Formatting (Rich Markdown)
+
+Project `spec` content is rendered with `mdast` + GFM (never raw HTML). Agents authoring specs via MCP (`submit_plan_spec`, `create_plan`) or the API can use:
+
+- **GFM tables, task lists, nested/wrapped lists, and multi-backtick fences**
+- **Mermaid diagrams:** fenced ```` ```mermaid ```` blocks render interactively in the Spec UI with a **Source / Diagram** toggle
+- **Safe images:** standalone `![alt](https://...)` or base64 PNG/JPEG/GIF/WEBP data URLs (SVG data URLs are stripped)
+- **Inline review anchors:** reviewers can highlight any text in a spec block to create a quote-anchored comment in `spec_comments` (`get_plan_review` / `resolve_spec_comment`)
+
 ### Issues
 
 ```sh

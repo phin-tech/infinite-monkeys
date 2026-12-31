@@ -493,6 +493,7 @@ export interface AgentType {
   sandbox_off_args: string[];
   effort_flag: string | null;
   mcp_approve_args: string[];
+  acp_args?: string[];
   extra_args: string[];
   created_at: number;
   updated_at: number;
@@ -512,6 +513,7 @@ export interface NewAgentType {
   sandbox_off_args?: string[];
   effort_flag?: string | null;
   mcp_approve_args?: string[];
+  acp_args?: string[];
   extra_args?: string[];
 }
 
@@ -528,6 +530,7 @@ export interface AgentTypePatch {
   sandbox_off_args?: string[];
   effort_flag?: string | null;
   mcp_approve_args?: string[];
+  acp_args?: string[];
   extra_args?: string[];
 }
 

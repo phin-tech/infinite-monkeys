@@ -15,6 +15,7 @@
 //! (`MONKEYS_OIDC_ISSUER`, `MONKEYS_DB_PATH`, `MONKEYS_DATABASE_URL`, …). Without an issuer there is no
 //! sign-in, and the page works with agents' tokens alone.
 
+mod acp_bridge;
 mod automation;
 mod checklist;
 mod checks;
@@ -57,6 +58,10 @@ pub fn cli_main() -> anyhow::Result<()> {
             let listen = option(rest, "--listen").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
             let sign_in = SignIn::from_options(rest)?;
             serve(store, &listen, sign_in)
+        }
+        ["acp-bridge", rest @ ..] => {
+            let listen = option(rest, "--listen").unwrap_or_else(|_| "127.0.0.1:8089".to_string());
+            acp_bridge::serve_bridge(&listen)
         }
         ["agent", "add", name, rest @ ..] => {
             let store = open_store(rest)?;
@@ -546,6 +551,27 @@ fn send_webhook(url: &str, payload: &Value) {
     }
 }
 
+fn is_valid_desktop_callback(raw: &str) -> bool {
+    let Some(rest) = raw.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let Some((host, port)) = authority.rsplit_once(':') else {
+        return false;
+    };
+    (host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost"))
+        && port.parse::<u16>().is_ok()
+        && !raw.contains('#')
+        && !raw.contains('\r')
+        && !raw.contains('\n')
+}
+
+fn desktop_callbacks() -> &'static Mutex<std::collections::HashMap<String, String>> {
+    static MAP: std::sync::OnceLock<Mutex<std::collections::HashMap<String, String>>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
 /// The routes a browser follows to sign in and out. `None` for any other path.
 fn browser_route(
     store: &Store,
@@ -564,7 +590,21 @@ fn browser_route(
             let verifier = oidc::new_verifier();
             let state = oidc::new_token();
             let nonce = oidc::new_token();
+            if let Some(cb) = http::query_param(query, "desktop_callback") {
+                if !is_valid_desktop_callback(&cb) {
+                    return Some(plain(
+                        400,
+                        "desktop_callback must be an http://127.0.0.1:<port>/... or http://localhost:<port>/... URL.",
+                    ));
+                }
+                if let Ok(mut map) = desktop_callbacks().lock() {
+                    map.insert(state.clone(), cb);
+                }
+            }
             if store.start_login(&state, &nonce, &verifier, now).is_err() {
+                if let Ok(mut map) = desktop_callbacks().lock() {
+                    map.remove(&state);
+                }
                 return Some(plain(500, "The store could not start the sign-in."));
             }
             Some(redirect(
@@ -606,6 +646,22 @@ fn browser_route(
                 Ok(identity) => identity,
                 Err(error) => return Some(plain(401, &error.to_string())),
             };
+            let desktop_cb = desktop_callbacks()
+                .lock()
+                .ok()
+                .and_then(|mut map| map.remove(&state));
+            if let Some(cb) = desktop_cb {
+                let short = oidc::new_token();
+                let short_suffix = short.chars().take(6).collect::<String>();
+                let agent_name = format!("desktop-{}-{short_suffix}", identity.username);
+                let token = match store.add_agent(&agent_name) {
+                    Ok(tok) => tok,
+                    Err(_) => return Some(plain(500, "Could not mint desktop token.")),
+                };
+                let sep = if cb.contains('?') { '&' } else { '?' };
+                let dest = format!("{cb}{sep}token={token}&user={}", identity.username);
+                return Some(redirect(&dest, None));
+            }
             match store.start_session(&identity.username, now) {
                 Ok(session) => Some(redirect(
                     "/",

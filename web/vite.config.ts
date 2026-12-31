@@ -31,6 +31,7 @@ export default defineConfig({
       "/agent-profiles": apiTarget,
       "/agent-types": apiTarget,
       "/mcp": apiTarget,
+      "/acp": "http://127.0.0.1:8089",
     },
   },
 });

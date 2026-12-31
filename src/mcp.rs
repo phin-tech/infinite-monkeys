@@ -27,6 +27,7 @@ const MAX_RUN_LIMIT: usize = 500;
 const SERVER_INSTRUCTIONS: &str = "\
 Infinite Monkeys coordinates multi-agent software plans, Issues, leases, Schedules, Workflows, and Runs.\n\
 - Plans: Author a project DAG atomically with `create_plan` (or extend with `add_plan_steps`), inspect readiness and bottlenecks with `plan_status` / `export_plan`, and have a reviewer approve it with `approve_plan`.\n\
+- Rich Specs: Project `spec` Markdown renders with CommonMark + GFM (tables, task lists, nested/wrapped lists, multi-backtick fences), inline `mermaid` diagrams (```` ```mermaid ````), and safe images (`![alt](https://...)` or base64 PNG/JPEG/GIF/WEBP).\n\
 - Leases: Claim work with `next_step` (respecting plan approval unless `force=true`) or `claim_issue`. Extend active leases with `renew_claim`, hand back with `release_issue`, and close steps with `complete_step` (verifying acceptance criteria).\n\
 - Schedules & Workflows: Create cron or state-transition triggers with `create_schedule` and trigger manually with `trigger_schedule`. `update_issue` automatically fires matching state-transition schedules and workflows. Start workflows explicitly with `start_workflow`.\n\
 - Runs & Usage: Pull queued automation work with `next_run` and complete it with `finish_run`. Always include `usage` (`model`, `input_tokens`, `output_tokens`, `cache_read_tokens`, optional `cost_usd`) in `finish_run` so workflow cost rollups and budget guards stay accurate.";
@@ -384,7 +385,7 @@ fn handle_tools_list() -> Value {
                 "properties": {
                     "name": { "type": "string", "description": "Project name." },
                     "summary": { "type": "string", "description": "Short project summary." },
-                    "spec": { "type": "string", "description": "Detailed project specification." },
+                    "spec": { "type": "string", "description": "Detailed project specification in GFM Markdown (supports tables, task lists, ```mermaid diagrams, and safe images)." },
                     "repo": { "type": "string", "description": "Optional repository (e.g. 'owner/repo' or 'https://github.com/owner/repo')." },
                     "default_branch": { "type": "string", "description": "Default branch for the repository (defaults to 'main')." },
                     "status": {
@@ -532,7 +533,7 @@ fn handle_tools_list() -> Value {
         ),
         tool_def(
             "submit_plan_spec",
-            "Update a project's spec (with optional optimistic concurrency check) and optionally resolve inline spec comments.",
+            "Update a project's spec (with optional optimistic concurrency check) and optionally resolve inline spec comments. Supports GFM Markdown, tables, ```mermaid diagrams, and safe images.",
             false,
             json!({
                 "type": "object",

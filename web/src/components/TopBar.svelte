@@ -140,7 +140,7 @@
       aria-current={activeTab === "schedules" ? "page" : undefined}
       onclick={() => onTab("schedules")}
     >
-      Schedules
+      Triggers
     </button>
     <button
       type="button"

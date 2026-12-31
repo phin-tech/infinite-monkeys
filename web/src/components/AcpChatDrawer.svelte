@@ -1,4 +1,5 @@
 <script lang="ts">
+  import SvelteVirtualChat from "@humanspeak/svelte-virtual-chat";
   import { api, getServerUrl, getToken } from "../lib/api";
   import { toastError } from "../lib/toasts.svelte";
   import type { AgentProfile, AgentType, Project } from "../lib/types";
@@ -84,6 +85,59 @@
   const invoke = getInvoke();
   const isDesktop = invoke !== null;
 
+  async function bridgeFetch<T>(
+    method: "GET" | "POST",
+    path: string,
+    body?: unknown,
+  ): Promise<T> {
+    const res = await fetch(path, {
+      method,
+      headers: body !== undefined ? { "Content-Type": "application/json" } : undefined,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const text = await res.text();
+    const data = text ? JSON.parse(text) : {};
+    if (!res.ok) {
+      const msg =
+        typeof data?.error === "string" ? data.error : `ACP bridge error (${res.status})`;
+      throw new Error(msg);
+    }
+    return data as T;
+  }
+
+  const acpTransport = {
+    status: () =>
+      invoke
+        ? invoke<AcpStatusSnapshot>("acp_session_status")
+        : bridgeFetch<AcpStatusSnapshot>("GET", "/acp/status"),
+    events: (afterSeq: number) =>
+      invoke
+        ? invoke<AcpEventItem[]>("acp_read_events", { afterSeq })
+        : bridgeFetch<AcpEventItem[]>("GET", `/acp/events?after_seq=${afterSeq}`),
+    start: (req: Record<string, unknown>) =>
+      invoke
+        ? invoke<AcpStatusSnapshot>("acp_start_session", { req })
+        : bridgeFetch<AcpStatusSnapshot>("POST", "/acp/start", req),
+    prompt: (req: Record<string, unknown>) =>
+      invoke
+        ? invoke<void>("acp_send_prompt", { req })
+        : bridgeFetch<void>("POST", "/acp/prompt", req),
+    permission: (req: Record<string, unknown>) =>
+      invoke
+        ? invoke<void>("acp_respond_permission", { req })
+        : bridgeFetch<void>("POST", "/acp/permission", req),
+    cancel: () =>
+      invoke
+        ? invoke<void>("acp_cancel")
+        : bridgeFetch<void>("POST", "/acp/cancel"),
+    stop: () =>
+      invoke
+        ? invoke<AcpStatusSnapshot>("acp_stop_session")
+        : bridgeFetch<AcpStatusSnapshot>("POST", "/acp/stop"),
+  };
+
+  let bridgeAvailable = $state(isDesktop);
+
   let profiles = $state<AgentProfile[]>([]);
   let agentTypes = $state<AgentType[]>([]);
   let selectedProfileId = $state("");
@@ -109,6 +163,7 @@
   let lastSeq = $state(0);
   let streamingEntryId = $state<string | null>(null);
   let threadEl = $state<HTMLElement | null>(null);
+  let virtualChat = $state<{ scrollToBottom: (opts?: { smooth?: boolean }) => void } | null>(null);
   let fileInputEl = $state<HTMLInputElement | null>(null);
   let entrySeq = 0;
 
@@ -118,6 +173,7 @@
 
   function scrollBottom() {
     queueMicrotask(() => {
+      virtualChat?.scrollToBottom({ smooth: false });
       if (threadEl) threadEl.scrollTop = threadEl.scrollHeight;
     });
   }
@@ -133,7 +189,7 @@
   });
 
   function buildLaunchArgs(profile: AgentProfile, agentType: AgentType): string[] {
-    const args: string[] = [...(agentType.subcommand ?? [])];
+    const args: string[] = [...(agentType.subcommand ?? []), ...(agentType.acp_args ?? [])];
     if (profile.model && agentType.model_flag) {
       args.push(agentType.model_flag, profile.model);
     }
@@ -181,6 +237,50 @@
     }
   }
 
+  function buildDisplayGroups(items: ChatEntry[]): Array<
+    | { kind: "entry"; entry: ChatEntry }
+    | { kind: "tool_group"; id: string; tools: ChatEntry[]; done: boolean }
+  > {
+    const out: Array<
+      | { kind: "entry"; entry: ChatEntry }
+      | { kind: "tool_group"; id: string; tools: ChatEntry[]; done: boolean }
+    > = [];
+    for (const item of items) {
+      if (item.role === "tool") {
+        const last = out[out.length - 1];
+        if (last && last.kind === "tool_group") {
+          last.tools.push(item);
+          last.done = last.tools.every(
+            (t) => t.toolStatus === "completed" || t.toolStatus === "failed",
+          );
+        } else {
+          out.push({
+            kind: "tool_group",
+            id: `group-${item.id}`,
+            tools: [item],
+            done: item.toolStatus === "completed" || item.toolStatus === "failed",
+          });
+        }
+      } else {
+        out.push({ kind: "entry", entry: item });
+      }
+    }
+    return out;
+  }
+
+  let displayGroups = $derived(buildDisplayGroups(entries));
+  let expandedGroups = $state<Record<string, boolean>>({});
+
+  function toggleGroup(id: string) {
+    expandedGroups = { ...expandedGroups, [id]: !expandedGroups[id] };
+  }
+
+  function formatToolLabel(name: string | undefined): string {
+    if (!name) return "tool";
+    if (/^call_[0-9a-f]{12,}$/i.test(name)) return "tool call";
+    return name;
+  }
+
   function applyEvent(ev: AcpEventItem) {
     const p = ev.payload ?? {};
     if (ev.kind === "session_ready") {
@@ -211,19 +311,22 @@
         return;
       }
       if (sessionUpdate === "tool_call" || sessionUpdate === "tool_call_update") {
-        const rawTitle =
-          typeof p.title === "string"
-            ? p.title
-            : typeof p.toolCallId === "string"
-              ? p.toolCallId
-              : "tool_call";
-        const toolStatus = typeof p.status === "string" ? p.status : "running";
         const callId = typeof p.toolCallId === "string" ? p.toolCallId : nextEntryId("tool");
+        const toolKind = typeof p.kind === "string" ? p.kind : "";
+        const rawTitle =
+          typeof p.title === "string" && p.title.trim()
+            ? p.title.trim()
+            : toolKind || "";
+        const toolStatus = typeof p.status === "string" ? p.status : "running";
         const existing = entries.find((e) => e.id === `tool-${callId}`);
         if (existing) {
           entries = entries.map((e) =>
             e.id === `tool-${callId}`
-              ? { ...e, toolName: rawTitle || e.toolName, toolStatus }
+              ? {
+                  ...e,
+                  toolName: rawTitle || e.toolName || callId,
+                  toolStatus,
+                }
               : e,
           );
         } else {
@@ -234,14 +337,16 @@
               id: `tool-${callId}`,
               role: "tool",
               text: "",
-              toolName: rawTitle,
+              toolName: rawTitle || callId,
               toolStatus,
             },
           ];
         }
         if (
           toolStatus === "completed" &&
-          /submit_plan_spec|resolve_spec_comment|add_plan_steps/.test(rawTitle)
+          /submit_plan_spec|resolve_spec_comment|add_plan_steps/.test(
+            `${rawTitle} ${existing?.toolName ?? ""}`,
+          )
         ) {
           void onSpecMaybeChanged();
         }
@@ -278,6 +383,17 @@
       scrollBottom();
       return;
     }
+    if (ev.kind === "stderr") {
+      const msg = typeof p.text === "string" ? p.text.trim() : "";
+      if (msg) {
+        entries = [
+          ...entries,
+          { id: nextEntryId("tool"), role: "tool", text: "", toolName: msg, toolStatus: "stderr" },
+        ];
+        scrollBottom();
+      }
+      return;
+    }
     if (ev.kind === "error") {
       streamingEntryId = null;
       sending = false;
@@ -296,13 +412,11 @@
   }
 
   async function pollAcp() {
-    if (!invoke) return;
     try {
-      const snap = await invoke<AcpStatusSnapshot>("acp_session_status");
+      const snap = await acpTransport.status();
+      bridgeAvailable = true;
       status = snap;
-      const newEvents = await invoke<AcpEventItem[]>("acp_read_events", {
-        afterSeq: lastSeq,
-      });
+      const newEvents = await acpTransport.events(lastSeq);
       if (newEvents.length > 0) {
         for (const ev of newEvents) {
           lastSeq = Math.max(lastSeq, ev.seq);
@@ -310,15 +424,13 @@
         }
       }
     } catch {
-      // Ignore transient poll errors.
+      if (!isDesktop) {
+        bridgeAvailable = false;
+      }
     }
   }
 
   async function connectSession() {
-    if (!invoke) {
-      configError = "ACP chat is available in the Infinite Monkeys desktop app (Tauri).";
-      return;
-    }
     configError = "";
     const profile = selectedProfile;
     if (!profile) {
@@ -344,16 +456,15 @@
       const base = getServerUrl() || "http://127.0.0.1:8088";
       const mcpUrl = `${base.replace(/\/+$/, "")}/mcp`;
       const mcpToken = getToken() || null;
-      const snap = await invoke<AcpStatusSnapshot>("acp_start_session", {
-        req: {
-          bin: agentType.bin,
-          args: buildLaunchArgs(profile, agentType),
-          cwd: project.repo.trim(),
-          mcp_url: mcpUrl,
-          mcp_token: mcpToken,
-          profile_id: profile.id,
-        },
+      const snap = await acpTransport.start({
+        bin: agentType.bin,
+        args: buildLaunchArgs(profile, agentType),
+        cwd: project.repo.trim(),
+        mcp_url: mcpUrl,
+        mcp_token: mcpToken,
+        profile_id: profile.id,
       });
+      bridgeAvailable = true;
       status = snap;
     } catch (err) {
       connecting = false;
@@ -362,9 +473,8 @@
   }
 
   async function stopSession() {
-    if (!invoke) return;
     try {
-      status = await invoke<AcpStatusSnapshot>("acp_stop_session");
+      status = await acpTransport.stop();
       sending = false;
       connecting = false;
       streamingEntryId = null;
@@ -374,14 +484,11 @@
   }
 
   async function handlePermission(entry: ChatEntry, optionId: string | null, cancelled: boolean) {
-    if (!invoke) return;
     try {
-      await invoke("acp_respond_permission", {
-        req: {
-          request_id: entry.requestId,
-          option_id: optionId,
-          cancelled,
-        },
+      await acpTransport.permission({
+        request_id: entry.requestId,
+        option_id: optionId,
+        cancelled,
       });
       entries = entries.map((e) =>
         e.id === entry.id
@@ -462,7 +569,7 @@
   }
 
   async function sendPrompt() {
-    if (!invoke || !status.connected) return;
+    if (!status.connected) return;
     if (!promptDraft.trim() && queuedComments.length === 0 && pendingImages.length === 0) {
       return;
     }
@@ -498,11 +605,9 @@
     scrollBottom();
 
     try {
-      await invoke("acp_send_prompt", {
-        req: {
-          text: fullText,
-          images: payloadImages,
-        },
+      await acpTransport.prompt({
+        text: fullText,
+        images: payloadImages,
       });
     } catch (err) {
       sending = false;
@@ -526,9 +631,8 @@
 
   $effect(() => {
     void loadConfig();
-    if (!invoke) return;
     void pollAcp();
-    const timer = setInterval(() => void pollAcp(), 250);
+    const timer = setInterval(() => void pollAcp(), 350);
     return () => clearInterval(timer);
   });
 </script>
@@ -554,7 +658,7 @@
     </div>
 
     <div class="acp-header-actions">
-      {#if isDesktop}
+      {#if isDesktop || bridgeAvailable}
         {#if status.running}
           <button type="button" class="ghost small" onclick={() => void stopSession()}>
             Stop
@@ -576,9 +680,9 @@
     </div>
   </header>
 
-  {#if !isDesktop}
+  {#if !isDesktop && !bridgeAvailable}
     <div class="acp-notice">
-      ACP stdio chat runs inside the Infinite Monkeys desktop app (Tauri). In the browser, connect any MCP agent to <code>/mcp</code>.
+      Start the loopback ACP bridge to chat from the browser: <code>monkeys acp-bridge</code> (or use the desktop app).
     </div>
   {/if}
 
@@ -586,7 +690,7 @@
     <div class="acp-error" role="alert">{configError}</div>
   {/if}
 
-  <div class="acp-thread" bind:this={threadEl}>
+  <div class="acp-thread-host" bind:this={threadEl}>
     {#if entries.length === 0}
       <div class="acp-empty">
         <p class="acp-empty-title">Iterate on {project.id} with an agent</p>
@@ -595,8 +699,59 @@
         </p>
       </div>
     {:else}
-      {#each entries as entry (entry.id)}
-        {#if entry.role === "user"}
+      <SvelteVirtualChat
+        bind:this={virtualChat}
+        messages={displayGroups}
+        getMessageId={(g) => (g.kind === "entry" ? g.entry.id : g.id)}
+        estimatedMessageHeight={64}
+        containerClass="acp-vchat-container"
+        viewportClass="acp-vchat-viewport"
+        viewportLabel="ACP agent chat"
+      >
+        {#snippet renderMessage(group)}
+          <div class="acp-vchat-item">
+        {#if group.kind === "tool_group"}
+          {@const isExpanded = Boolean(expandedGroups[group.id])}
+          {@const stderrCount = group.tools.filter((t) => t.toolStatus === "stderr").length}
+          <div class="acp-tool-group">
+            <button
+              type="button"
+              class="acp-tool-group-toggle mono"
+              onclick={() => toggleGroup(group.id)}
+            >
+              <span class="acp-tool-summary">
+                {isExpanded ? "▾" : "▸"}
+                {#if group.tools.length === 1}
+                  {formatToolLabel(group.tools[0].toolName)}
+                {:else if stderrCount === group.tools.length}
+                  {group.tools.length} agent logs
+                {:else}
+                  {group.tools.length} tool calls
+                {/if}
+              </span>
+              <span class="acp-tool-status" class:done={group.done}>
+                {#if stderrCount === group.tools.length}
+                  log
+                {:else}
+                  {group.done ? "done" : "running…"}
+                {/if}
+              </span>
+            </button>
+            {#if isExpanded}
+              <div class="acp-tool-group-list">
+                {#each group.tools as tool (tool.id)}
+                  <div class="acp-tool-row mono">
+                    <span class="acp-tool-name">{formatToolLabel(tool.toolName)}</span>
+                    <span class="acp-tool-status" class:done={tool.toolStatus === "completed"}>
+                      {tool.toolStatus || "running"}
+                    </span>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+          </div>
+        {:else if group.entry.role === "user"}
+          {@const entry = group.entry}
           <div class="acp-msg user">
             <span class="acp-msg-author">You</span>
             <p class="acp-msg-text">{entry.text}</p>
@@ -608,19 +763,14 @@
               </div>
             {/if}
           </div>
-        {:else if entry.role === "agent"}
+        {:else if group.entry.role === "agent"}
+          {@const entry = group.entry}
           <div class="acp-msg agent">
             <span class="acp-msg-author">{selectedProfile?.agent || "agent"}</span>
             <MarkdownBody source={entry.text} />
           </div>
-        {:else if entry.role === "tool"}
-          <div class="acp-tool-row mono">
-            <span class="acp-tool-name">{entry.toolName}</span>
-            <span class="acp-tool-status" class:done={entry.toolStatus === "completed"}>
-              {entry.toolStatus || "running"}
-            </span>
-          </div>
-        {:else if entry.role === "permission"}
+        {:else if group.entry.role === "permission"}
+          {@const entry = group.entry}
           <div class="acp-perm-card">
             <div class="acp-perm-head">
               <strong>Allow tool call?</strong>
@@ -651,10 +801,12 @@
               </div>
             {/if}
           </div>
-        {:else if entry.role === "error"}
-          <div class="acp-error">{entry.text}</div>
+        {:else if group.entry.role === "error"}
+          <div class="acp-error">{group.entry.text}</div>
         {/if}
-      {/each}
+          </div>
+        {/snippet}
+      </SvelteVirtualChat>
     {/if}
   </div>
 
@@ -745,7 +897,7 @@
           Attach
         </button>
         {#if sending}
-          <button type="button" class="small" onclick={() => invoke?.("acp_cancel")}>
+          <button type="button" class="small" onclick={() => void acpTransport.cancel()}>
             Cancel
           </button>
         {/if}
@@ -766,10 +918,10 @@
   .acp-drawer {
     display: flex;
     flex-direction: column;
-    min-height: 520px;
-    max-height: calc(100vh - 180px);
+    min-height: calc(100vh - 220px);
+    max-height: calc(100vh - 190px);
     background: var(--subnav-bg, #faf9f5);
-    border: 1px solid var(--border-strong, rgba(23, 23, 26, 0.14));
+    border: 1px solid var(--border, rgba(23, 23, 26, 0.12));
     border-radius: 10px;
     overflow: hidden;
   }
@@ -851,13 +1003,30 @@
     border: 1px solid var(--danger-border, rgba(184, 34, 30, 0.25));
   }
 
-  .acp-thread {
+  .acp-thread-host {
     flex: 1;
-    overflow-y: auto;
-    padding: 12px;
+    min-height: 0;
+    min-width: 0;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    overflow: hidden;
+  }
+
+  :global(.acp-vchat-container) {
+    flex: 1;
+    min-height: 0;
+    width: 100%;
+  }
+
+  :global(.acp-vchat-viewport) {
+    padding: 8px 12px;
+    box-sizing: border-box;
+  }
+
+  .acp-vchat-item {
+    padding: 5px 0;
+    min-width: 0;
+    box-sizing: border-box;
   }
 
   .acp-empty {
@@ -898,18 +1067,53 @@
     color: var(--text, #17171a);
   }
 
+  .acp-tool-group {
+    border-radius: 7px;
+    background: var(--surface-muted, #f1efe9);
+    overflow: hidden;
+    min-width: 0;
+  }
+  .acp-tool-group-toggle {
+    width: 100%;
+    border: 0;
+    box-shadow: none;
+    background: transparent;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 10px;
+    font-size: 11px;
+    color: var(--text-secondary, #484951);
+    cursor: pointer;
+    box-sizing: border-box;
+    text-align: left;
+  }
+  .acp-tool-summary {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .acp-tool-group-list {
+    border-top: 1px solid var(--border, rgba(23, 23, 26, 0.08));
+    display: flex;
+    flex-direction: column;
+  }
   .acp-tool-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 6px 9px;
-    border-radius: 7px;
-    background: var(--surface-muted, #f1efe9);
+    padding: 5px 10px;
     font-size: 10.5px;
     color: var(--text-secondary, #484951);
+    min-width: 0;
+    box-sizing: border-box;
   }
   .acp-tool-name {
+    min-width: 0;
+    flex: 1;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
