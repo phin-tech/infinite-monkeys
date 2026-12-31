@@ -442,7 +442,7 @@ pub fn run(cfg: &WorkerConfig) -> Result<()> {
         let pr_poll_due =
             !cfg.dry_run && last_pr_poll.is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
         if pr_poll_due {
-            poll_open_prs(base, cfg.token.as_deref());
+            poll_open_prs(base, cfg.token.as_deref(), &cfg.workspace_dir);
             last_pr_poll = Some(Instant::now());
         }
 
@@ -727,8 +727,10 @@ pub fn parse_github_pr_url(url: &str) -> Option<(String, u64)> {
 
 /// Poll open GitHub PRs attached to non-archived issues:
 /// - `MERGED`: automatically approves any `waiting` (`wait-pr`) workflow run for that issue.
-/// - `OPEN` + `CONFLICTING`/`DIRTY`: posts an idempotent `[PR CONFLICT]` warning comment.
-pub fn poll_open_prs(base: &str, token: Option<&str>) {
+/// - `OPEN` + `CONFLICTING`/`DIRTY`: posts an idempotent `[PR CONFLICT]` warning comment, tries a
+///   clean `git rebase origin/<base>` first, and if conflicts remain queues a `resolve-conflicts`
+///   agent run (without ever giving the agent GitHub credentials).
+pub fn poll_open_prs(base: &str, token: Option<&str>, workspace_dir: &Path) {
     let Ok(issues_val) = http_json(
         "GET",
         &format!("{base}/issues?include_archived=false"),
@@ -776,7 +778,7 @@ pub fn poll_open_prs(base: &str, token: Option<&str>) {
                     "--repo",
                     &repo,
                     "--json",
-                    "state,mergeable,mergeStateStatus,url",
+                    "state,mergeable,mergeStateStatus,url,headRefName,baseRefName",
                 ])
                 .output();
             let Ok(out) = out else {
@@ -840,8 +842,283 @@ pub fn poll_open_prs(base: &str, token: Option<&str>) {
                         Some(&json!({ "body": body })),
                     );
                 }
+
+                let head_branch = str_field(&pr, "headRefName");
+                let base_branch = opt_str_field(&pr, "baseRefName").unwrap_or("main");
+                if !head_branch.is_empty() {
+                    try_auto_rebase_or_queue_agent(
+                        base,
+                        token,
+                        issue,
+                        &repo,
+                        number,
+                        pr_url,
+                        head_branch,
+                        base_branch,
+                        workspace_dir,
+                    );
+                }
             }
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_auto_rebase_or_queue_agent(
+    base: &str,
+    token: Option<&str>,
+    issue: &Value,
+    repo: &str,
+    pr_number: u64,
+    pr_url: &str,
+    head_branch: &str,
+    base_branch: &str,
+    workspace_dir: &Path,
+) {
+    let issue_id = str_field(issue, "id");
+    let queued_marker = format!("[PR REBASE QUEUED] PR #{pr_number} ({repo})");
+    let already_queued = http_json(
+        "GET",
+        &format!("{base}/issues/{issue_id}/comments"),
+        token,
+        None,
+    )
+    .ok()
+    .and_then(|v| {
+        v.as_array().map(|arr| {
+            arr.iter()
+                .any(|c| str_field(c, "body").contains(&queued_marker))
+        })
+    })
+    .unwrap_or(false);
+    if already_queued {
+        return;
+    }
+
+    let Some(project_id) = opt_str_field(issue, "project") else {
+        return;
+    };
+    let Ok(proj_detail) = http_json("GET", &format!("{base}/projects/{project_id}"), token, None)
+    else {
+        return;
+    };
+    let proj = proj_detail.get("project").unwrap_or(&proj_detail);
+    let Some(repo_val) = opt_str_field(proj, "repo") else {
+        return;
+    };
+    let Some(local_repo) = resolve_local_repo_path(repo_val) else {
+        return;
+    };
+
+    // Fetch latest origin/<base> and origin/<head>.
+    let _ = Command::new("git")
+        .current_dir(&local_repo)
+        .args(["fetch", "origin", base_branch, head_branch])
+        .status();
+
+    let rebase_dir = workspace_dir.join("worktrees").join(format!("rebase-{issue_id}"));
+    let _ = Command::new("git")
+        .current_dir(&local_repo)
+        .args(["worktree", "remove", "--force", rebase_dir.to_str().unwrap_or("")])
+        .status();
+    let _ = fs::create_dir_all(workspace_dir.join("worktrees"));
+
+    let add_ok = Command::new("git")
+        .current_dir(&local_repo)
+        .args([
+            "worktree",
+            "add",
+            "--detach",
+            rebase_dir.to_str().unwrap_or(""),
+            &format!("origin/{head_branch}"),
+        ])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !add_ok {
+        return;
+    }
+
+    // Attempt deterministic clean rebase first ($0, no LLM).
+    let rebase_ok = Command::new("git")
+        .current_dir(&rebase_dir)
+        .args(["rebase", &format!("origin/{base_branch}")])
+        .status()
+        .is_ok_and(|s| s.success());
+
+    if rebase_ok {
+        let pushed = Command::new("git")
+            .current_dir(&rebase_dir)
+            .args([
+                "push",
+                "--force-with-lease",
+                "origin",
+                &format!("HEAD:refs/heads/{head_branch}"),
+            ])
+            .status()
+            .is_ok_and(|s| s.success());
+        let _ = Command::new("git")
+            .current_dir(&local_repo)
+            .args(["worktree", "remove", "--force", rebase_dir.to_str().unwrap_or("")])
+            .status();
+        if pushed {
+            eprintln!("[worker] cleanly rebased {repo}#{pr_number} onto origin/{base_branch}");
+            let _ = http_json(
+                "POST",
+                &format!("{base}/issues/{issue_id}/comments"),
+                token,
+                Some(&json!({
+                    "body": format!(
+                        "[PR CONFLICT RESOLVED] Cleanly rebased `{head_branch}` onto `origin/{base_branch}` and pushed: {pr_url}"
+                    )
+                })),
+            );
+        }
+        return;
+    }
+
+    // Conflicts remain: collect conflicted files, abort temp rebase, and queue agent run.
+    let conflicted = Command::new("git")
+        .current_dir(&rebase_dir)
+        .args(["diff", "--name-only", "--diff-filter=U"])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    let _ = Command::new("git")
+        .current_dir(&rebase_dir)
+        .args(["rebase", "--abort"])
+        .status();
+    let _ = Command::new("git")
+        .current_dir(&local_repo)
+        .args(["worktree", "remove", "--force", rebase_dir.to_str().unwrap_or("")])
+        .status();
+
+    let build_agent = opt_str_field(proj, "build_agent")
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            http_json("GET", &format!("{base}/agent-profiles"), token, None)
+                .ok()
+                .and_then(|v| {
+                    v.as_array()?.iter().find_map(|p| {
+                        let is_default = p.get("is_default_build").and_then(Value::as_bool) == Some(true);
+                        if is_default {
+                            p.get("id").and_then(Value::as_str).map(str::to_string)
+                        } else {
+                            None
+                        }
+                    })
+                })
+        });
+    let Some(agent_name) = build_agent else {
+        eprintln!("[worker] no build agent configured to resolve conflicts for {repo}#{pr_number}");
+        return;
+    };
+
+    let files_note = if conflicted.is_empty() {
+        "(check `git status` after rebasing)".to_string()
+    } else {
+        conflicted
+            .lines()
+            .map(|f| format!("- `{f}`"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let prompt = format!(
+        "Resolve merge conflicts for PR #{pr_number} ({pr_url}) on issue `{issue_id}`.\n\n\
+         - Head branch: `{head_branch}`\n\
+         - Base branch: `origin/{base_branch}`\n\
+         - Conflicted files:\n{files_note}\n\n\
+         ## Important\n\
+         - Do NOT push to GitHub and do NOT run `gh`. The worker pushes with `--force-with-lease` after you finish.\n\n\
+         ## Steps\n\
+         1. Run `git fetch origin {base_branch} {head_branch}` and `git checkout -B {head_branch} origin/{head_branch}`.\n\
+         2. Run `git rebase origin/{base_branch}`, resolve all conflicts cleanly (keeping intended changes from both sides), and finish the rebase.\n\
+         3. Run the repository's tests/linters to verify everything passes.\n\
+         4. Call `finish_run(run_id=\"$MONKEYS_RUN_ID\", outcome=\"done\", comment=\"Rebased `{head_branch}` onto `origin/{base_branch}` and verified tests.\")`."
+    );
+
+    let wf = http_json(
+        "POST",
+        &format!("{base}/workflows"),
+        token,
+        Some(&json!({
+            "name": format!("Resolve PR #{pr_number} Conflicts"),
+            "enabled": true,
+            "project_id": project_id,
+            "steps": [{
+                "step_key": "resolve-conflicts",
+                "name": "Resolve Conflicts",
+                "step_kind": "agent",
+                "agent_name": agent_name,
+                "prompt_template": prompt,
+                "is_entry": true
+            }],
+            "edges": []
+        })),
+    );
+    let Ok(wf_val) = wf else {
+        return;
+    };
+    let Some(wf_id) = wf_val.get("workflow").and_then(|w| w.get("id")).and_then(Value::as_str) else {
+        return;
+    };
+    if let Ok(started) = http_json(
+        "POST",
+        &format!("{base}/workflows/{wf_id}/start"),
+        token,
+        Some(&json!({ "issue_id": issue_id })),
+    ) {
+        let run_id = started
+            .get("run")
+            .and_then(|r| r.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("?");
+        eprintln!("[worker] queued resolve-conflicts run {run_id} for {repo}#{pr_number}");
+        let _ = http_json(
+            "POST",
+            &format!("{base}/issues/{issue_id}/comments"),
+            token,
+            Some(&json!({
+                "body": format!("{queued_marker} — queued agent run `{run_id}` to rebase `{head_branch}` onto `origin/{base_branch}`.")
+            })),
+        );
+    }
+}
+
+/// Push the rebased branch after a `resolve-conflicts` agent run succeeds.
+fn push_rebased_branch_from_worker(base: &str, token: Option<&str>, job: &ActiveJob) {
+    let Some(issue_id) = job.issue_id.as_deref() else {
+        return;
+    };
+    let branch_out = Command::new("git")
+        .current_dir(&job.cwd)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output();
+    let branch = match branch_out {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        _ => return,
+    };
+    if branch.is_empty() || branch == "HEAD" {
+        return;
+    }
+    let pushed = Command::new("git")
+        .current_dir(&job.cwd)
+        .args(["push", "--force-with-lease", "origin", &branch])
+        .status()
+        .is_ok_and(|s| s.success());
+    if pushed {
+        eprintln!("[worker] pushed rebased branch {branch} for {issue_id}");
+        let _ = http_json(
+            "POST",
+            &format!("{base}/issues/{issue_id}/comments"),
+            token,
+            Some(&json!({
+                "body": format!("[PR CONFLICT RESOLVED] Pushed rebased branch `{branch}` via `--force-with-lease`.")
+            })),
+        );
+    } else {
+        eprintln!("[worker] failed to force-with-lease push {branch} for {issue_id}");
     }
 }
 
@@ -1020,10 +1297,13 @@ fn reap_finished(
                     }
                     let is_review_step = job.step_key.as_deref() == Some("review");
                     let is_open_pr_step = job.step_key.as_deref() == Some("open-pr");
+                    let is_resolve_step = job.step_key.as_deref() == Some("resolve-conflicts");
                     eprintln!("[worker] {} finished ok ({elapsed:.1}s)", job.run_id);
                     if !dry_run {
                         if is_open_pr_step {
                             publish_pr_from_worker(base, token, &job, &tail);
+                        } else if is_resolve_step {
+                            push_rebased_branch_from_worker(base, token, &job);
                         }
                         let payload = if is_review_step {
                             json!({
