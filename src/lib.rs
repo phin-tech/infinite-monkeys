@@ -23,6 +23,7 @@ mod cli;
 mod cost;
 mod cron;
 mod db;
+mod log_store;
 mod github;
 mod http;
 mod mcp;
@@ -287,10 +288,20 @@ struct RunLogBuf {
     lines: std::collections::VecDeque<(u64, String)>,
 }
 
-#[derive(Default)]
 struct LogHub {
     runs: std::collections::HashMap<String, RunLogBuf>,
     order: std::collections::VecDeque<String>,
+    backend: Option<Box<dyn log_store::LogStore>>,
+}
+
+impl Default for LogHub {
+    fn default() -> Self {
+        Self {
+            runs: std::collections::HashMap::new(),
+            order: std::collections::VecDeque::new(),
+            backend: log_store::from_env(),
+        }
+    }
 }
 
 impl LogHub {
@@ -312,20 +323,33 @@ impl LogHub {
             }
             buf.lines.push_back((seq, text.clone()));
         }
-        buf.next_seq
+        let next_seq = buf.next_seq;
+        if let Some(backend) = self.backend.as_ref() {
+            let full: Vec<String> = buf.lines.iter().map(|(_, t)| t.clone()).collect();
+            if let Err(err) = backend.append(run_id, &full, new_lines) {
+                eprintln!("[logs] persist failed for {run_id}: {err}");
+            }
+        }
+        next_seq
     }
 
     fn read_after(&self, run_id: &str, after_seq: u64) -> (Vec<Value>, u64) {
-        let Some(buf) = self.runs.get(run_id) else {
-            return (Vec::new(), 0);
-        };
-        let items = buf
-            .lines
-            .iter()
-            .filter(|(seq, _)| *seq > after_seq)
-            .map(|(seq, text)| serde_json::json!({ "seq": seq, "text": text }))
-            .collect();
-        (items, buf.next_seq)
+        if let Some(buf) = self.runs.get(run_id) {
+            let items = buf
+                .lines
+                .iter()
+                .filter(|(seq, _)| *seq > after_seq)
+                .map(|(seq, text)| serde_json::json!({ "seq": seq, "text": text }))
+                .collect();
+            return (items, buf.next_seq);
+        }
+        if let Some(backend) = self.backend.as_ref() {
+            match backend.read_after(run_id, after_seq) {
+                Ok(res) => return res,
+                Err(err) => eprintln!("[logs] backend read failed for {run_id}: {err}"),
+            }
+        }
+        (Vec::new(), 0)
     }
 }
 
