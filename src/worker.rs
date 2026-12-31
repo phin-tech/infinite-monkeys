@@ -43,6 +43,15 @@ struct ActiveJob {
     _mcp_socket: Option<crate::mcp_proxy::RunMcpSocket>,
 }
 
+impl Drop for ActiveJob {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
 /// Match a run's `agent_name` to a server `agent_profile` by `label`, `id`, then `agent`.
 pub fn resolve_profile<'a>(agent_name: &str, profiles: &'a [Value]) -> Result<&'a Value> {
     let needle = agent_name.trim().to_ascii_lowercase();
@@ -714,7 +723,19 @@ fn reap_finished(
                     }
                 }
             }
-            Ok(None) => still_running.push(job),
+            Ok(None) => {
+                if !dry_run
+                    && let Ok(remote) =
+                        http_json("GET", &format!("{base}/runs/{}", job.run_id), token, None)
+                    && str_field(&remote, "status") == "canceled"
+                {
+                    eprintln!("[worker] {} canceled remotely; killing child.", job.run_id);
+                    let _ = job.child.kill();
+                    let _ = job.child.wait();
+                    continue;
+                }
+                still_running.push(job);
+            }
             Err(err) => {
                 eprintln!("[worker] try_wait error for {}: {err}", job.run_id);
             }

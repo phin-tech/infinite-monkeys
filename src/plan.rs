@@ -1875,9 +1875,15 @@ fn ensure_default_milestone_workflow(
         return Ok(wf.workflow.id.clone());
     }
     let review_agent = store
-        .default_agent_profile_for_role("plan_review")
+        .default_agent_profile_for_role("code_review")
         .ok()
         .flatten()
+        .or_else(|| {
+            store
+                .default_agent_profile_for_role("plan_review")
+                .ok()
+                .flatten()
+        })
         .map(|p| p.id)
         .unwrap_or_else(|| build_agent.to_string());
     let created = automation::create_workflow(
@@ -1975,6 +1981,14 @@ fn ensure_default_milestone_workflow(
                     on_outcome: crate::state::RunOutcome::Done,
                     set_state: None,
                     label: "all tasks done".to_string(),
+                    max_traversals: None,
+                },
+                automation::WorkflowEdgeInput {
+                    from_step: "milestone-check".to_string(),
+                    to_step: None,
+                    on_outcome: crate::state::RunOutcome::ChangesRequested,
+                    set_state: Some(IssueState::Done),
+                    label: "task done (milestone continues)".to_string(),
                     max_traversals: None,
                 },
                 automation::WorkflowEdgeInput {

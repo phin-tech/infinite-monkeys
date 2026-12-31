@@ -1661,7 +1661,11 @@ fn dispatch_tool(
             if fail_run && let Some(rid) = run_id {
                 let finish = FinishRunInput {
                     outcome: crate::state::RunOutcome::Failed,
-                    comment: Some(formatted.clone()),
+                    comment: if comment_id.is_some() {
+                        None
+                    } else {
+                        Some(formatted.clone())
+                    },
                     error: Some(message.clone()),
                     usage: Default::default(),
                 };

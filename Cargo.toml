@@ -18,6 +18,10 @@ todo = "warn"
 name = "monkeys"
 path = "src/main.rs"
 
+[[bin]]
+name = "monkeys-dummy-agent"
+path = "src/bin/dummy_agent.rs"
+
 [dependencies]
 anyhow = "1"
 thiserror = "2"

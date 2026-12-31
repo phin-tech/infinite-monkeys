@@ -443,7 +443,7 @@ mod tests {
                 let expected = matches!(
                     (from, to),
                     (Queued, Running | Canceled)
-                        | (Running, Running | Completed | Failed | Canceled)
+                        | (Running, Queued | Running | Completed | Failed | Canceled)
                 );
                 let result = from.transition(to);
                 if expected {

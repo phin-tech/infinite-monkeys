@@ -513,9 +513,36 @@ fn spawn_scheduler(shared: SharedStore) {
                 let guard = store_lock
                     .lock()
                     .unwrap_or_else(|poison| poison.into_inner());
-                match automation::tick_cron_schedules(&guard, now()) {
+                let ts = now();
+                let mut requeued = false;
+                if let Ok(expired) = guard.db().query_all(
+                    "SELECT id, claimed_by FROM runs
+                     WHERE status = 'running'
+                       AND lease_until IS NOT NULL
+                       AND lease_until <= ?1",
+                    &[ts.into()],
+                    |row| Ok((row.get_string(0)?, row.get_opt_string(1)?)),
+                ) {
+                    for (run_id, holder) in expired {
+                        if let Some(agent) = holder.as_deref() {
+                            if let Err(err) = automation::release_run(&guard, &run_id, agent, ts) {
+                                eprintln!("expired lease requeue failed for {run_id}: {err}");
+                            } else {
+                                requeued = true;
+                            }
+                        } else if let Ok(changed) = guard.db().execute(
+                            "UPDATE runs SET status = 'queued', claimed_by = NULL, lease_until = NULL
+                             WHERE id = ?1 AND status = 'running'",
+                            &[run_id.as_str().into()],
+                        ) && changed > 0
+                        {
+                            requeued = true;
+                        }
+                    }
+                }
+                match automation::tick_cron_schedules(&guard, ts) {
                     Ok(triggered) => {
-                        let enqueued = !triggered.is_empty();
+                        let enqueued = requeued || !triggered.is_empty();
                         let hooks = triggered
                             .into_iter()
                             .filter_map(|(run, webhook_url)| {
@@ -527,7 +554,7 @@ fn spawn_scheduler(shared: SharedStore) {
                     }
                     Err(error) => {
                         eprintln!("cron scheduler tick failed: {error}");
-                        (Vec::new(), false)
+                        (Vec::new(), requeued)
                     }
                 }
             };
