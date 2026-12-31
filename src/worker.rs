@@ -863,6 +863,68 @@ pub fn poll_open_prs(base: &str, token: Option<&str>, workspace_dir: &Path) {
     }
 }
 
+const PR_STATUS_MARKER: &str = "<!-- infinite-monkeys-status -->";
+
+/// Create or update a single reusable Infinite Monkeys status comment on a GitHub PR
+/// so conflict/rebase/push updates never spam the PR thread.
+fn upsert_pr_status_comment(repo: &str, pr_number: u64, message: &str) {
+    let body = format!("{PR_STATUS_MARKER}\n**Infinite Monkeys Status**\n\n{message}");
+    let existing_id = Command::new("gh")
+        .args([
+            "api",
+            &format!("repos/{repo}/issues/{pr_number}/comments"),
+            "--jq",
+            &format!("[.[] | select(.body | contains(\"{PR_STATUS_MARKER}\"))][0].id // \"\""),
+        ])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty() && s != "null");
+
+    if let Some(comment_id) = existing_id {
+        let _ = Command::new("gh")
+            .args([
+                "api",
+                "-X",
+                "PATCH",
+                &format!("repos/{repo}/issues/comments/{comment_id}"),
+                "-f",
+                &format!("body={body}"),
+            ])
+            .output();
+    } else {
+        let _ = Command::new("gh")
+            .args([
+                "pr",
+                "comment",
+                &pr_number.to_string(),
+                "--repo",
+                repo,
+                "--body",
+                &body,
+            ])
+            .output();
+    }
+}
+
+/// Attempt to look up the first attached GitHub PR `(repo, number)` for an issue.
+fn attached_pr_for_issue(base: &str, token: Option<&str>, issue_id: &str) -> Option<(String, u64)> {
+    let atts = http_json(
+        "GET",
+        &format!("{base}/issues/{issue_id}/attachments"),
+        token,
+        None,
+    )
+    .ok()?;
+    for att in atts.as_array()? {
+        if let Some(pair) = parse_github_pr_url(str_field(att, "url")) {
+            return Some(pair);
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_auto_rebase_or_queue_agent(
     base: &str,
@@ -962,6 +1024,11 @@ fn try_auto_rebase_or_queue_agent(
             .status();
         if pushed {
             eprintln!("[worker] cleanly rebased {repo}#{pr_number} onto origin/{base_branch}");
+            upsert_pr_status_comment(
+                repo,
+                pr_number,
+                &format!("✅ Cleanly rebased `{head_branch}` onto `origin/{base_branch}` and pushed."),
+            );
             let _ = http_json(
                 "POST",
                 &format!("{base}/issues/{issue_id}/comments"),
@@ -1075,6 +1142,13 @@ fn try_auto_rebase_or_queue_agent(
             .and_then(Value::as_str)
             .unwrap_or("?");
         eprintln!("[worker] queued resolve-conflicts run {run_id} for {repo}#{pr_number}");
+        upsert_pr_status_comment(
+            repo,
+            pr_number,
+            &format!(
+                "🔧 Merge conflicts detected against `origin/{base_branch}`.\nQueued agent run `{run_id}` to rebase `{head_branch}` and resolve:\n{files_note}"
+            ),
+        );
         let _ = http_json(
             "POST",
             &format!("{base}/issues/{issue_id}/comments"),
@@ -1109,6 +1183,14 @@ fn push_rebased_branch_from_worker(base: &str, token: Option<&str>, job: &Active
         .is_ok_and(|s| s.success());
     if pushed {
         eprintln!("[worker] pushed rebased branch {branch} for {issue_id}");
+        if let Some((repo, pr_number)) = attached_pr_for_issue(base, token, issue_id) {
+            let rid = &job.run_id;
+            upsert_pr_status_comment(
+                &repo,
+                pr_number,
+                &format!("✅ Agent resolved conflicts in `{rid}` and pushed `{branch}` via `--force-with-lease`."),
+            );
+        }
         let _ = http_json(
             "POST",
             &format!("{base}/issues/{issue_id}/comments"),
