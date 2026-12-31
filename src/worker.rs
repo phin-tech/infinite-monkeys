@@ -399,6 +399,7 @@ pub fn run(cfg: &WorkerConfig) -> Result<()> {
     let mut active: Vec<ActiveJob> = Vec::new();
     let mut warned_unknown: HashSet<String> = HashSet::new();
     let mut last_heartbeat: Option<Instant> = None;
+    let mut last_pr_poll: Option<Instant> = None;
     let mut server_down = false;
 
     loop {
@@ -436,6 +437,13 @@ pub fn run(cfg: &WorkerConfig) -> Result<()> {
                 }
             }
             last_heartbeat = Some(Instant::now());
+        }
+
+        let pr_poll_due =
+            !cfg.dry_run && last_pr_poll.is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
+        if pr_poll_due {
+            poll_open_prs(base, cfg.token.as_deref());
+            last_pr_poll = Some(Instant::now());
         }
 
         if active.len() < cfg.max_workers {
@@ -695,6 +703,146 @@ fn spawn_job(
         pending_logs,
         _mcp_socket: mcp_socket,
     }))
+}
+
+/// Parse `https://github.com/<owner>/<repo>/pull/<number>` into `(owner_repo, number)`.
+pub fn parse_github_pr_url(url: &str) -> Option<(String, u64)> {
+    let rest = url
+        .trim()
+        .strip_prefix("https://github.com/")
+        .or_else(|| url.trim().strip_prefix("http://github.com/"))?;
+    let mut parts = rest.split('/');
+    let owner = parts.next()?.trim();
+    let repo = parts.next()?.trim();
+    if parts.next()? != "pull" {
+        return None;
+    }
+    let num_str = parts.next()?.split(['?', '#', '/']).next()?;
+    let number = num_str.parse::<u64>().ok()?;
+    if owner.is_empty() || repo.is_empty() {
+        return None;
+    }
+    Some((format!("{owner}/{repo}"), number))
+}
+
+/// Poll open GitHub PRs attached to non-archived issues:
+/// - `MERGED`: automatically approves any `waiting` (`wait-pr`) workflow run for that issue.
+/// - `OPEN` + `CONFLICTING`/`DIRTY`: posts an idempotent `[PR CONFLICT]` warning comment.
+pub fn poll_open_prs(base: &str, token: Option<&str>) {
+    let Ok(issues_val) = http_json(
+        "GET",
+        &format!("{base}/issues?include_archived=false"),
+        token,
+        None,
+    ) else {
+        return;
+    };
+    let Some(issues) = issues_val.as_array() else {
+        return;
+    };
+    let wf_runs_val = http_json("GET", &format!("{base}/workflow-runs"), token, None).ok();
+    let wf_runs = wf_runs_val
+        .as_ref()
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    for issue in issues {
+        let issue_id = str_field(issue, "id");
+        if issue_id.is_empty() {
+            continue;
+        }
+        let Ok(atts_val) = http_json(
+            "GET",
+            &format!("{base}/issues/{issue_id}/attachments"),
+            token,
+            None,
+        ) else {
+            continue;
+        };
+        let Some(atts) = atts_val.as_array() else {
+            continue;
+        };
+        for att in atts {
+            let url = str_field(att, "url");
+            let Some((repo, number)) = parse_github_pr_url(url) else {
+                continue;
+            };
+            let out = Command::new("gh")
+                .args([
+                    "pr",
+                    "view",
+                    &number.to_string(),
+                    "--repo",
+                    &repo,
+                    "--json",
+                    "state,mergeable,mergeStateStatus,url",
+                ])
+                .output();
+            let Ok(out) = out else {
+                continue;
+            };
+            if !out.status.success() {
+                continue;
+            }
+            let Ok(pr) = serde_json::from_slice::<Value>(&out.stdout) else {
+                continue;
+            };
+            let state = str_field(&pr, "state");
+            let mergeable = str_field(&pr, "mergeable");
+            let merge_state = str_field(&pr, "mergeStateStatus");
+            let pr_url = opt_str_field(&pr, "url").unwrap_or(url);
+
+            if state == "MERGED" {
+                for wr in wf_runs {
+                    if str_field(wr, "issue_id") == issue_id
+                        && str_field(wr, "status") == "waiting"
+                    {
+                        let wr_id = str_field(wr, "id");
+                        eprintln!("[worker] PR #{number} merged; approving {wr_id}");
+                        let _ = http_json(
+                            "POST",
+                            &format!("{base}/workflow-runs/{wr_id}/signal"),
+                            token,
+                            Some(&json!({
+                                "outcome": "approved",
+                                "comment": format!("PR #{number} merged on GitHub: {pr_url}")
+                            })),
+                        );
+                    }
+                }
+            } else if state == "OPEN" && (mergeable == "CONFLICTING" || merge_state == "DIRTY") {
+                let marker = format!("[PR CONFLICT] PR #{number} ({repo})");
+                let already_noted = http_json(
+                    "GET",
+                    &format!("{base}/issues/{issue_id}/comments"),
+                    token,
+                    None,
+                )
+                .ok()
+                .and_then(|v| {
+                    v.as_array().map(|arr| {
+                        arr.iter()
+                            .any(|c| str_field(c, "body").contains(&marker))
+                    })
+                })
+                .unwrap_or(false);
+                if !already_noted {
+                    eprintln!("[worker] PR conflict detected: {repo}#{number} ({issue_id})");
+                    let body = format!(
+                        "{marker} has merge conflicts ({mergeable} / {merge_state}): {pr_url}\n\
+                         Rebase or resolve conflicts against the base branch."
+                    );
+                    let _ = http_json(
+                        "POST",
+                        &format!("{base}/issues/{issue_id}/comments"),
+                        token,
+                        Some(&json!({ "body": body })),
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Deterministically push the latest task branch and create/update a GitHub PR via `gh`
@@ -1100,5 +1248,19 @@ mod tests {
         assert!(solo.starts_with("Solo"));
         assert!(solo.contains("flag_error"));
         assert!(solo.contains("http://127.0.0.1:8088/mcp"));
+    }
+
+    #[test]
+    fn parse_github_pr_url_extracts_repo_and_number() {
+        assert_eq!(
+            parse_github_pr_url("https://github.com/phin-tech/monkeys-fastapi-test/pull/2"),
+            Some(("phin-tech/monkeys-fastapi-test".to_string(), 2))
+        );
+        assert_eq!(
+            parse_github_pr_url("https://github.com/org/repo/pull/42/files?diff=split"),
+            Some(("org/repo".to_string(), 42))
+        );
+        assert_eq!(parse_github_pr_url("https://github.com/org/repo/issues/2"), None);
+        assert_eq!(parse_github_pr_url("https://gitlab.com/org/repo/pull/2"), None);
     }
 }
