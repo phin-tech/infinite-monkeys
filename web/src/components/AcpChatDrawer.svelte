@@ -66,6 +66,7 @@
     onRemoveQueuedComment,
     onClearQueuedComments,
     onSpecMaybeChanged,
+    onConnectionChange,
     onClose,
   }: {
     project: Project;
@@ -73,7 +74,8 @@
     onRemoveQueuedComment?: (index: number) => void;
     onClearQueuedComments?: () => void;
     onSpecMaybeChanged: () => void | Promise<void>;
-    onClose: () => void;
+    onConnectionChange?: (connected: boolean) => void;
+    onClose?: () => void;
   } = $props();
 
   function getInvoke(): TauriInternals["invoke"] | null {
@@ -171,10 +173,19 @@
     return `${prefix}-${++entrySeq}`;
   }
 
-  function scrollBottom() {
+  let lastProjectId: string | null = null;
+
+  function scrollBottom(force = false) {
     queueMicrotask(() => {
-      virtualChat?.scrollToBottom({ smooth: false });
-      if (threadEl) threadEl.scrollTop = threadEl.scrollHeight;
+      if (force) {
+        virtualChat?.scrollToBottom({ smooth: false });
+      }
+      if (threadEl) {
+        const dist = threadEl.scrollHeight - threadEl.scrollTop - threadEl.clientHeight;
+        if (force || dist < 80) {
+          threadEl.scrollTop = threadEl.scrollHeight;
+        }
+      }
     });
   }
 
@@ -246,7 +257,7 @@
       | { kind: "tool_group"; id: string; tools: ChatEntry[]; done: boolean }
     > = [];
     for (const item of items) {
-      if (item.role === "tool") {
+      if (item.role === "tool" && item.toolStatus !== "stderr") {
         const last = out[out.length - 1];
         if (last && last.kind === "tool_group") {
           last.tools.push(item);
@@ -277,7 +288,9 @@
 
   function formatToolLabel(name: string | undefined): string {
     if (!name) return "tool";
-    if (/^call_[0-9a-f]{12,}$/i.test(name)) return "tool call";
+    if (/^(call|toolu|fc)_[0-9a-z_-]{8,}$/i.test(name)) {
+      return `tool ${name.slice(-6)}`;
+    }
     return name;
   }
 
@@ -569,7 +582,7 @@
   }
 
   async function sendPrompt() {
-    if (!status.connected) return;
+    if (!status.connected || sending) return;
     if (!promptDraft.trim() && queuedComments.length === 0 && pendingImages.length === 0) {
       return;
     }
@@ -630,6 +643,27 @@
   }
 
   $effect(() => {
+    const nextProjectId = project.id;
+    if (lastProjectId !== null && nextProjectId !== lastProjectId) {
+      entries = [];
+      promptDraft = "";
+      pendingImages = [];
+      sending = false;
+      streamingEntryId = null;
+      lastSeq = 0;
+      expandedGroups = {};
+      if (status.running) {
+        void acpTransport.stop().catch(() => {});
+      }
+    }
+    lastProjectId = nextProjectId;
+  });
+
+  $effect(() => {
+    onConnectionChange?.(status.connected);
+  });
+
+  $effect(() => {
     void loadConfig();
     void pollAcp();
     const timer = setInterval(() => void pollAcp(), 350);
@@ -645,7 +679,7 @@
         class="acp-profile-select"
         aria-label="Agent profile"
         bind:value={selectedProfileId}
-        disabled={connecting || status.connected}
+        disabled={connecting || status.running}
       >
         {#if profiles.length === 0}
           <option value="">No profiles</option>
@@ -667,16 +701,30 @@
           <button
             type="button"
             class="primary small"
-            disabled={connecting || !selectedProfile}
+            disabled={connecting ||
+              !selectedProfile ||
+              !selectedAgentType ||
+              !project.repo?.trim()}
+            title={connecting
+              ? "Starting agent session…"
+              : !selectedProfile
+                ? "Select an agent profile configured in Settings"
+                : !selectedAgentType
+                  ? `Agent type "${selectedProfile.agent}" is not configured in Settings`
+                  : !project.repo?.trim()
+                    ? "Set a repository path on this plan before connecting"
+                    : "Start an ACP session with the selected profile"}
             onclick={() => void connectSession()}
           >
             {connecting ? "Starting…" : "Connect"}
           </button>
         {/if}
       {/if}
-      <button type="button" class="ghost small" aria-label="Close chat" onclick={onClose}>
-        ×
-      </button>
+      {#if onClose}
+        <button type="button" class="ghost small" aria-label="Close chat" onclick={onClose}>
+          ×
+        </button>
+      {/if}
     </div>
   </header>
 
@@ -717,6 +765,7 @@
             <button
               type="button"
               class="acp-tool-group-toggle mono"
+              aria-expanded={isExpanded}
               onclick={() => toggleGroup(group.id)}
             >
               <span class="acp-tool-summary">
@@ -801,6 +850,8 @@
               </div>
             {/if}
           </div>
+        {:else if group.entry.role === "tool"}
+          <div class="acp-stderr-row mono">{group.entry.toolName || group.entry.text}</div>
         {:else if group.entry.role === "error"}
           <div class="acp-error">{group.entry.text}</div>
         {/if}
@@ -848,6 +899,9 @@
       <div class="acp-msg-images">
         {#each pendingImages as img, idx (idx)}
           <span class="acp-img-chip mono">
+            {#if img.previewUrl}
+              <img class="acp-img-thumb" src={img.previewUrl} alt={img.name} />
+            {/if}
             {img.name}
             <button
               type="button"
@@ -892,12 +946,31 @@
           type="button"
           class="small"
           disabled={!status.connected}
+          title={!status.connected
+            ? "Connect an agent above before attaching images"
+            : "Attach image files"}
           onclick={() => fileInputEl?.click()}
         >
           Attach
         </button>
         {#if sending}
-          <button type="button" class="small" onclick={() => void acpTransport.cancel()}>
+          <button
+            type="button"
+            class="small"
+            onclick={() => {
+              void acpTransport.cancel().catch((err) => {
+                sending = false;
+                entries = [
+                  ...entries,
+                  {
+                    id: nextEntryId("err"),
+                    role: "error",
+                    text: err instanceof Error ? err.message : String(err),
+                  },
+                ];
+              });
+            }}
+          >
             Cancel
           </button>
         {/if}
@@ -905,7 +978,16 @@
       <button
         type="button"
         class="primary small send-btn"
-        disabled={!status.connected || sending}
+        disabled={!status.connected ||
+          sending ||
+          (!promptDraft.trim() && pendingImages.length === 0 && queuedComments.length === 0)}
+        title={!status.connected
+          ? "Connect an agent above before sending a message"
+          : sending
+            ? "Wait for the current turn to finish or click Cancel"
+            : !promptDraft.trim() && pendingImages.length === 0 && queuedComments.length === 0
+              ? "Type a message, attach an image, or queue a comment to send"
+              : "Send message (Enter)"}
         onclick={() => void sendPrompt()}
       >
         Send
@@ -1021,11 +1103,14 @@
   :global(.acp-vchat-viewport) {
     padding: 8px 12px;
     box-sizing: border-box;
+    overflow-x: hidden;
   }
 
   .acp-vchat-item {
     padding: 5px 0;
     min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
     box-sizing: border-box;
   }
 
@@ -1046,6 +1131,9 @@
     gap: 4px;
     font-size: 12.5px;
     line-height: 1.45;
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
   }
   .acp-msg.user {
     background: var(--surface, #fff);
@@ -1055,6 +1143,7 @@
   }
   .acp-msg.agent {
     padding: 0 2px;
+    overflow: hidden;
   }
   .acp-msg-author {
     font-size: 10.5px;
@@ -1075,6 +1164,9 @@
   }
   .acp-tool-group-toggle {
     width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    overflow: hidden;
     border: 0;
     box-shadow: none;
     background: transparent;
@@ -1099,6 +1191,24 @@
     border-top: 1px solid var(--border, rgba(23, 23, 26, 0.08));
     display: flex;
     flex-direction: column;
+  }
+  .acp-stderr-row {
+    padding: 6px 10px;
+    border-radius: 7px;
+    border: 1px solid var(--warn-border, rgba(196, 106, 12, 0.35));
+    background: var(--warn-bg, rgba(196, 106, 12, 0.08));
+    color: var(--text-secondary, #484951);
+    font-size: 11px;
+    line-height: 1.4;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .acp-img-thumb {
+    width: 24px;
+    height: 24px;
+    object-fit: cover;
+    border-radius: 4px;
+    border: 1px solid var(--border);
   }
   .acp-tool-row {
     display: flex;

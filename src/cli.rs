@@ -476,7 +476,7 @@ pub fn try_run(args: &[String]) -> anyhow::Result<bool> {
     if args.is_empty() {
         return Ok(false);
     }
-    if matches!(args[0].as_str(), "serve" | "agent" | "acp-bridge") {
+    if matches!(args[0].as_str(), "serve" | "agent" | "acp-bridge" | "mcp-proxy") {
         return Ok(false);
     }
 

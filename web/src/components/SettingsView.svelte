@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { api, formatTime } from "../lib/api";
+  import { api, formatTime, getServerUrl } from "../lib/api";
   import { toast, toastError } from "../lib/toasts.svelte";
   import ServerConnectionCard from "./ServerConnectionCard.svelte";
   import type {
@@ -167,6 +167,9 @@
   ];
 
   let activeSection = $state<SettingsSection>("profiles");
+  let showConnectionCard = $state(false);
+  let showProfileForm = $state(false);
+  let showAgentTypeForm = $state(false);
 
   let profiles = $state<AgentProfile[]>([]);
   let agentTypes = $state<AgentType[]>(DEFAULT_AGENT_TYPES);
@@ -216,6 +219,10 @@
 
   function profileRoles(p: AgentProfile): string[] {
     return Array.isArray(p.default_roles) ? p.default_roles : [];
+  }
+
+  function extraProfileRoles(p: AgentProfile): string[] {
+    return profileRoles(p).filter((r) => !KNOWN_DEFAULT_ROLES.has(r));
   }
 
   function hasDefaultRole(p: AgentProfile, role: string): boolean {
@@ -316,6 +323,17 @@
     otherDefaultRoles = [];
   }
 
+  function openNewProfileForm() {
+    resetForm();
+    showProfileForm = true;
+    activeSection = "profiles";
+  }
+
+  function closeProfileForm() {
+    resetForm();
+    showProfileForm = false;
+  }
+
   function startEdit(profile: AgentProfile) {
     editingId = profile.id;
     label = profile.label;
@@ -331,18 +349,21 @@
     otherDefaultRoles = profileRoles(profile).filter(
       (r) => !KNOWN_DEFAULT_ROLES.has(r),
     );
+    showProfileForm = true;
     activeSection = "profiles";
   }
 
   function useAgentTypeInProfile(agentTypeId: string) {
     resetForm();
     agent = agentTypeId;
+    showProfileForm = true;
     activeSection = "profiles";
   }
 
   function usePluginInProfile(targetPluginId: string) {
     resetForm();
     pluginId = targetPluginId;
+    showProfileForm = true;
     activeSection = "profiles";
   }
 
@@ -375,6 +396,17 @@
     atExtraArgs = "";
   }
 
+  function openNewAgentTypeForm() {
+    resetAgentTypeForm();
+    showAgentTypeForm = true;
+    activeSection = "agent_types";
+  }
+
+  function closeAgentTypeForm() {
+    resetAgentTypeForm();
+    showAgentTypeForm = false;
+  }
+
   function startEditAgentType(at: AgentType) {
     editingAgentTypeId = at.id;
     atId = at.id;
@@ -391,6 +423,7 @@
     atYoloArgs = formatArgs(at.yolo_args);
     atSandboxOffArgs = formatArgs(at.sandbox_off_args);
     atExtraArgs = formatArgs(at.extra_args);
+    showAgentTypeForm = true;
     activeSection = "agent_types";
   }
 
@@ -473,7 +506,7 @@
         extra_args: parseArgs(atExtraArgs),
       };
 
-      if (editingAgentTypeId) {
+      if (editingAgentTypeId && !usingFallbackAgentTypes) {
         const patch: AgentTypePatch = common;
         await api<AgentType>(
           "PATCH",
@@ -484,9 +517,14 @@
       } else {
         const payload: NewAgentType = { id: trimmedId, ...common };
         await api<AgentType>("POST", "/agent-types", payload);
-        toast(`Created agent type "${trimmedId}".`);
+        toast(
+          editingAgentTypeId
+            ? `Saved agent type "${trimmedId}".`
+            : `Created agent type "${trimmedId}".`,
+        );
       }
       resetAgentTypeForm();
+      showAgentTypeForm = false;
       await loadAll();
     } catch (err) {
       toastError(err instanceof Error ? err.message : String(err));
@@ -573,6 +611,7 @@
         toast(`Created profile "${trimmedLabel}".`);
       }
       resetForm();
+      showProfileForm = false;
       await loadAll();
     } catch (err) {
       toastError(err instanceof Error ? err.message : String(err));
@@ -622,8 +661,28 @@
 </script>
 
 <div class="settings-shell">
-  <div style="padding: 14px 20px 0;">
-    <ServerConnectionCard onConnected={() => window.location.reload()} />
+  <div class="conn-bar-wrap">
+    <div class="conn-bar">
+      <div class="row" style="gap: 8px; min-width: 0;">
+        <span class="worker-dot online" aria-hidden="true"></span>
+        <span class="conn-bar-label">Connected</span>
+        {#if getServerUrl()}
+          <span class="meta mono conn-bar-url">{getServerUrl()}</span>
+        {/if}
+      </div>
+      <button
+        type="button"
+        class="small ghost"
+        onclick={() => (showConnectionCard = !showConnectionCard)}
+      >
+        {showConnectionCard ? "Close" : "Change…"}
+      </button>
+    </div>
+    {#if showConnectionCard}
+      <div class="conn-bar-expand">
+        <ServerConnectionCard onConnected={() => window.location.reload()} />
+      </div>
+    {/if}
   </div>
   <!-- Top Header & Section Sub-Nav -->
   <div class="plan-header-shell">
@@ -667,20 +726,6 @@
         <p class="plan-summary">
           Normalized runner profiles, CLI binary flag templates, and discovered runner plugins for plan reviews and workflow runs.
         </p>
-        <div class="stat-strip compact" aria-label="Settings overview">
-          <span class="stat-chip">
-            profiles <strong>{profiles.length}</strong>
-          </span>
-          <span class="stat-chip">
-            agent types <strong>{agentTypes.length}</strong>
-          </span>
-          <span class="stat-chip">
-            plugins <strong>{plugins.length}</strong>
-          </span>
-          <span class="stat-chip">
-            workers <strong>{workers.length}</strong>
-          </span>
-        </div>
       </div>
     </div>
 
@@ -776,25 +821,39 @@
           {#if editingId}
             <span class="pill info">Editing profile</span>
             <span class="subnav-sep" aria-hidden="true"></span>
-            <button type="button" class="small" onclick={resetForm}>
+            <button type="button" class="small" onclick={openNewProfileForm}>
               + New Profile
             </button>
+          {:else if showProfileForm}
+            <button type="button" class="small ghost" onclick={closeProfileForm}>
+              Hide form
+            </button>
           {:else}
-            <span class={["pill", { ok: profiles.length > 0 }]}>
-              {profiles.length} saved
-            </span>
+            <button type="button" class="primary small" onclick={openNewProfileForm}>
+              + New Profile
+            </button>
           {/if}
         {:else if activeSection === "agent_types"}
           {#if editingAgentTypeId}
             <span class="pill info mono">Editing {editingAgentTypeId}</span>
             <span class="subnav-sep" aria-hidden="true"></span>
-            <button type="button" class="small" onclick={resetAgentTypeForm}>
+            <button type="button" class="small" onclick={openNewAgentTypeForm}>
               + New Agent Type
             </button>
-          {:else if usingFallbackAgentTypes}
-            <span class="pill warn">Built-in defaults</span>
           {:else}
-            <span class="pill ok">Server definitions</span>
+            {#if usingFallbackAgentTypes}
+              <span class="pill warn">Built-in defaults</span>
+              <span class="subnav-sep" aria-hidden="true"></span>
+            {/if}
+            {#if showAgentTypeForm}
+              <button type="button" class="small ghost" onclick={closeAgentTypeForm}>
+                Hide form
+              </button>
+            {:else}
+              <button type="button" class="primary small" onclick={openNewAgentTypeForm}>
+                + New Agent Type
+              </button>
+            {/if}
           {/if}
         {:else}
           <span class={["pill", { ok: onlineWorkerCount > 0 || plugins.length > 0 }]}>
@@ -819,7 +878,7 @@
 
   {#if activeSection === "profiles"}
     <!-- Agent Profiles Section -->
-    <div class="settings-workspace">
+    <div class={["settings-workspace", { "single-col": !showProfileForm }]}>
       <section class="stack" style="gap: 10px; min-width: 0;">
         <div class="milestone-head" style="margin-bottom: 0;">
           <div class="row" style="gap: 8px;">
@@ -843,9 +902,14 @@
         {:else if profiles.length === 0}
           <div class="empty-box">
             <p class="empty-box-title">No agent profiles saved yet</p>
-            <p class="meta" style="margin: 0;">
-              Create a profile in the panel on the right to configure reusable plan review and workflow runner presets.
+            <p class="meta" style="margin: 0 0 10px;">
+              Create a profile to configure reusable plan review and workflow runner presets.
             </p>
+            {#if !showProfileForm}
+              <button type="button" class="primary small" onclick={openNewProfileForm}>
+                + New Profile
+              </button>
+            {/if}
           </div>
         {:else}
           <div class="stack" style="gap: 8px;">
@@ -915,13 +979,11 @@
                   </span>
                   {#if profile.sandbox === "off"}
                     <span class="pill warn">Sandbox off</span>
-                  {:else}
-                    <span class="pill">Sandbox default</span>
                   {/if}
                   {#if profile.effort}
                     <span class="pill mono">effort: {profile.effort}</span>
                   {/if}
-                  {#each profileRoles(profile) as role (role)}
+                  {#each extraProfileRoles(profile) as role (role)}
                     <span class="pill mono">role: {role}</span>
                   {/each}
                 </div>
@@ -931,18 +993,17 @@
         {/if}
       </section>
 
-      <aside class="settings-rail">
-        <div class="panel settings-form-card stack">
-          <div class="between">
-            <h3 class="rail-card-title">
-              {editingId ? "Edit Profile" : "New Profile"}
-            </h3>
-            {#if editingId}
-              <button type="button" class="small ghost" onclick={resetForm}>
-                Cancel edit
+      {#if showProfileForm}
+        <aside class="settings-rail">
+          <div class="panel settings-form-card stack">
+            <div class="between">
+              <h3 class="rail-card-title">
+                {editingId ? "Edit Profile" : "New Profile"}
+              </h3>
+              <button type="button" class="small ghost" onclick={closeProfileForm}>
+                {editingId ? "Cancel edit" : "Close"}
               </button>
-            {/if}
-          </div>
+            </div>
 
           <p class="meta" style="margin: 0;">
             Bind a runner plugin, agent CLI, model, and execution permissions into a named preset.
@@ -1083,24 +1144,23 @@
                   Create profile
                 {/if}
               </button>
-              {#if editingId}
-                <button
-                  type="button"
-                  class="small"
-                  onclick={resetForm}
-                  disabled={saving}
-                >
-                  Cancel
-                </button>
-              {/if}
+              <button
+                type="button"
+                class="small"
+                onclick={closeProfileForm}
+                disabled={saving}
+              >
+                Cancel
+              </button>
             </div>
           </form>
         </div>
       </aside>
+      {/if}
     </div>
   {:else if activeSection === "agent_types"}
     <!-- Agent Types Section -->
-    <div class="settings-workspace">
+    <div class={["settings-workspace", { "single-col": !showAgentTypeForm }]}>
       <section class="stack" style="gap: 10px; min-width: 0;">
         <div class="milestone-head" style="margin-bottom: 0;">
           <div class="row" style="gap: 8px;">
@@ -1162,7 +1222,10 @@
                   <button
                     type="button"
                     class="small danger"
-                    disabled={deletingAgentTypeId === at.id}
+                    disabled={usingFallbackAgentTypes || deletingAgentTypeId === at.id}
+                    title={usingFallbackAgentTypes
+                      ? "Built-in defaults are not saved on the server yet"
+                      : undefined}
                     onclick={() => void handleDeleteAgentType(at)}
                   >
                     {deletingAgentTypeId === at.id ? "Deleting…" : "Delete"}
@@ -1220,24 +1283,23 @@
         </div>
       </section>
 
-      <aside class="settings-rail">
-        <div class="panel settings-form-card stack">
-          <div class="between">
-            <h3 class="rail-card-title">
-              {editingAgentTypeId
-                ? `Edit Agent Type: ${editingAgentTypeId}`
-                : "New Agent Type"}
-            </h3>
-            {#if editingAgentTypeId}
+      {#if showAgentTypeForm}
+        <aside class="settings-rail">
+          <div class="panel settings-form-card stack">
+            <div class="between">
+              <h3 class="rail-card-title">
+                {editingAgentTypeId
+                  ? `Edit Agent Type: ${editingAgentTypeId}`
+                  : "New Agent Type"}
+              </h3>
               <button
                 type="button"
                 class="small ghost"
-                onclick={resetAgentTypeForm}
+                onclick={closeAgentTypeForm}
               >
-                Cancel edit
+                {editingAgentTypeId ? "Cancel edit" : "Close"}
               </button>
-            {/if}
-          </div>
+            </div>
 
           <p class="meta" style="margin: 0;">
             Configure the CLI binary, subcommands, and flag templates mapped from profile permissions and sandbox settings.
@@ -1398,84 +1460,33 @@
                   Create agent type
                 {/if}
               </button>
-              {#if editingAgentTypeId || atId || atLabel || atBin}
-                <button
-                  type="button"
-                  class="small"
-                  disabled={savingAgentType}
-                  onclick={resetAgentTypeForm}
-                >
-                  {editingAgentTypeId ? "Cancel" : "Reset"}
-                </button>
-              {/if}
+              <button
+                type="button"
+                class="small"
+                disabled={savingAgentType}
+                onclick={closeAgentTypeForm}
+              >
+                Cancel
+              </button>
             </div>
           </form>
         </div>
       </aside>
+      {/if}
     </div>
   {:else}
     <!-- Runners / Plugins Section -->
-    <div class="settings-workspace">
+    <div class="settings-workspace single-col">
       <section class="stack" style="gap: 10px; min-width: 0;">
-        <div class="milestone-head" style="margin-bottom: 0;">
-          <div class="row" style="gap: 8px;">
-            <h3>Active Work</h3>
-            <span class={["pill num", { ok: activeRuns.length > 0 }]}>
-              {activeRuns.length} running
-            </span>
-            <span class="pill num">{queuedRuns.length} queued</span>
-          </div>
-          <span class="meta">
-            Runs currently claimed by workers or waiting in queue
-          </span>
+        <div class="worker-note">
+          {#if activeRuns.length > 0 || queuedRuns.length > 0}
+            <strong class="num">{activeRuns.length}</strong> running · <strong class="num">{queuedRuns.length}</strong> queued — view and manage active runs on the <strong>Worker</strong> tab.
+          {:else}
+            View and manage active and queued runs on the <strong>Worker</strong> tab.
+          {/if}
         </div>
 
-        {#if activeRuns.length === 0 && queuedRuns.length === 0}
-          <div class="empty-box">
-            <p class="empty-box-title">All quiet</p>
-            <p class="meta" style="margin: 0;">
-              No running or queued runs right now.
-            </p>
-          </div>
-        {:else}
-          <div class="stack" style="gap: 8px;">
-            {#each [...activeRuns, ...queuedRuns] as run (run.id)}
-              <div class="panel profile-card">
-                <div class="between" style="align-items: flex-start; gap: 10px;">
-                  <div style="min-width: 0;">
-                    <div class="row" style="gap: 6px; flex-wrap: wrap;">
-                      <span class={["pill", { ok: run.status === "running", info: run.status === "queued" }]}>
-                        {run.status}
-                      </span>
-                      <strong class="profile-label mono">{run.id}</strong>
-                      <span class="pill mono">{run.agent_name}</span>
-                      {#if run.issue_id}
-                        <span class="pill info mono">{run.issue_id}</span>
-                      {/if}
-                      {#if run.project_id}
-                        <span class="pill mono">{run.project_id}</span>
-                      {/if}
-                    </div>
-                    <div class="meta mono" style="margin-top: 3px;">
-                      {#if run.status === "running"}
-                        claimed by {run.claimed_by || "unknown"} · started {formatTime(run.started_at || run.created_at)}
-                      {:else}
-                        queued {formatTime(run.created_at)}
-                      {/if}
-                    </div>
-                  </div>
-                </div>
-                {#if run.prompt}
-                  <div class="meta" style="margin-top: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
-                    {run.prompt}
-                  </div>
-                {/if}
-              </div>
-            {/each}
-          </div>
-        {/if}
-
-        <div class="milestone-head" style="margin-bottom: 0; margin-top: 6px;">
+        <div class="milestone-head" style="margin-bottom: 0; margin-top: 4px;">
           <div class="row" style="gap: 8px;">
             <h3>Registered Workers</h3>
             <span class="pill num">{workers.length}</span>
@@ -1640,22 +1651,12 @@
             {/each}
           </div>
         {/if}
-      </section>
-
-      <aside class="settings-rail">
-        <div class="panel settings-form-card stack">
-          <div class="between">
-            <h3 class="rail-card-title">Runner Discovery</h3>
-            <span class={["pill", { ok: plugins.length > 0 }]}>
-              {plugins.length} active
-            </span>
-          </div>
-
-          <p class="meta" style="margin: 0;">
-            Runner plugins execute queued workflow steps and automated specification reviews.
-          </p>
-
-          <div class="stack" style="gap: 8px;">
+        <details class="panel discovery-details">
+          <summary class="discovery-summary">
+            <span class="rail-card-title">Runner Discovery</span>
+            <span class="meta">How to load plugins and connect workers</span>
+          </summary>
+          <div class="stack discovery-body" style="gap: 8px;">
             <div class="guide-card">
               <div class="guide-title">1. Embedded server plugins</div>
               <p class="meta" style="margin: 3px 0 6px;">
@@ -1679,26 +1680,8 @@
               </p>
             </div>
           </div>
-
-          <div class="row" style="margin-top: 2px;">
-            <button
-              type="button"
-              class="primary small"
-              onclick={() => usePluginInProfile(plugins[0]?.id ?? "")}
-            >
-              Create Profile →
-            </button>
-            <button
-              type="button"
-              class="small"
-              disabled={loading}
-              onclick={() => void loadAll()}
-            >
-              {loading ? "Refreshing…" : "Refresh"}
-            </button>
-          </div>
-        </div>
-      </aside>
+        </details>
+      </section>
     </div>
   {/if}
 </div>
@@ -1707,11 +1690,66 @@
   .settings-shell {
     padding: 14px 20px 32px;
   }
+  .conn-bar-wrap {
+    margin-bottom: 10px;
+  }
+  .conn-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 6px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--surface-muted);
+    font-size: 12.5px;
+  }
+  .conn-bar-label {
+    font-weight: 600;
+    color: var(--text);
+  }
+  .conn-bar-url {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .conn-bar-expand {
+    margin-top: 8px;
+  }
+  .worker-note {
+    padding: 9px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--surface-muted);
+    font-size: 12.5px;
+    color: var(--text-secondary);
+  }
+  .discovery-details {
+    margin-top: 6px;
+    padding: 10px 14px;
+  }
+  .discovery-summary {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    cursor: pointer;
+    list-style: none;
+  }
+  .discovery-summary::-webkit-details-marker {
+    display: none;
+  }
+  .discovery-body {
+    margin-top: 10px;
+  }
   .settings-workspace {
     display: grid;
     grid-template-columns: minmax(0, 1.32fr) minmax(336px, 0.92fr);
     gap: 16px;
     align-items: start;
+  }
+  .settings-workspace.single-col {
+    grid-template-columns: minmax(0, 1fr);
   }
   .settings-rail {
     position: sticky;

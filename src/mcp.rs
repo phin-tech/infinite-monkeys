@@ -505,15 +505,16 @@ fn handle_tools_list() -> Value {
         ),
         tool_def(
             "start_build",
-            "Explicitly enqueue a plan_build run for an approved project.",
+            "Start a build for an approved project. Runs the specified issue_id or next ready task through the project's workflow; only enqueues a single-shot plan_build when the project has 0 issues or when whole_spec=true (which instructs the agent to check off open sub-issues as it goes).",
             false,
             json!({
                 "type": "object",
                 "properties": {
                     "project": { "type": "string", "description": "Project id (e.g. PRJ-...)." },
                     "agent_name": { "type": "string", "description": "Optional agent profile override." },
-                    "issue_id": { "type": "string", "description": "Optional issue id to scope the build run to." },
+                    "issue_id": { "type": "string", "description": "Optional issue id to run through the workflow." },
                     "prompt": { "type": "string", "description": "Optional custom build prompt." },
+                    "whole_spec": { "type": "boolean", "description": "Explicitly run a direct single-shot plan_build for the entire spec even when issues exist (instructs the agent to check off open sub-issues as it goes). Cannot be combined with issue_id." },
                 },
                 "required": ["project"],
             }),
@@ -1004,6 +1005,27 @@ fn handle_tools_list() -> Value {
                     },
                 },
                 "required": ["run_id", "outcome"],
+            }),
+        ),
+        tool_def(
+            "flag_error",
+            "Flag a structured error or warning (e.g. missing tool/CLI, failed MCP server, or blocker) on a project, issue, or active run so it surfaces immediately in the UI. Optionally fails the active run when `fail_run=true`.",
+            false,
+            json!({
+                "type": "object",
+                "required": ["message"],
+                "properties": {
+                    "message": { "type": "string", "description": "Concise description of the error or warning." },
+                    "severity": {
+                        "type": "string",
+                        "enum": ["warning", "error"],
+                        "description": "Defaults to \"error\"."
+                    },
+                    "project": { "type": "string", "description": "Optional project id (e.g. PRJ-...)." },
+                    "issue": { "type": "string", "description": "Optional issue id (e.g. WORK-...). Posts a comment on the issue." },
+                    "run_id": { "type": "string", "description": "Optional active run id (e.g. RUN-...)." },
+                    "fail_run": { "type": "boolean", "description": "If true and run_id is set, finish the run with outcome=failed." }
+                }
             }),
         ),
     ];
@@ -1598,6 +1620,63 @@ fn dispatch_tool(
             let finished =
                 automation::finish_run(store, run_id, agent, &input, now).map_err(err_text)?;
             serde_json::to_value(finished).map_err(err_text)
+        }
+        "flag_error" => {
+            let message = req_str(args, "message")?.trim().to_string();
+            if message.is_empty() {
+                return Err("message must not be empty".to_string());
+            }
+            let severity = match opt_str(args, "severity")? {
+                Some("warning") => "warning",
+                Some("error") | None => "error",
+                Some(other) => {
+                    return Err(format!("invalid severity: {other} (use warning or error)"));
+                }
+            };
+            let project = opt_str(args, "project")?;
+            let issue = opt_str(args, "issue")?;
+            let run_id = opt_str(args, "run_id")?;
+            let fail_run = opt_bool(args, "fail_run")?.unwrap_or(false);
+
+            let label = if severity == "warning" { "FLAGGED WARNING" } else { "FLAGGED ERROR" };
+            let formatted = format!("[{label}] {message}");
+
+            let mut comment_id: Option<i64> = None;
+            if let Some(iss) = issue {
+                let c = store.comment(iss, agent, &formatted, now).map_err(err_text)?;
+                comment_id = Some(c.id);
+            }
+
+            let detail = json!({
+                "severity": severity,
+                "message": message,
+                "run_id": run_id,
+                "fail_run": fail_run,
+            });
+            store
+                .record_event(project, issue, agent, "agent_error_flagged", &detail, now)
+                .map_err(err_text)?;
+
+            let mut finished_run: Option<Value> = None;
+            if fail_run && let Some(rid) = run_id {
+                let finish = FinishRunInput {
+                    outcome: crate::state::RunOutcome::Failed,
+                    comment: Some(formatted.clone()),
+                    error: Some(message.clone()),
+                    usage: Default::default(),
+                };
+                let run =
+                    automation::finish_run(store, rid, agent, &finish, now).map_err(err_text)?;
+                finished_run = Some(serde_json::to_value(run).map_err(err_text)?);
+            }
+
+            Ok(json!({
+                "flagged": true,
+                "severity": severity,
+                "message": message,
+                "comment_id": comment_id,
+                "finished_run": finished_run,
+            }))
         }
         _ => Err(format!("unknown tool: {name}")),
     }
@@ -2438,10 +2517,11 @@ mod tests {
             "start_build",
             "list_agent_profiles",
             "list_agent_types",
+            "flag_error",
         ] {
             assert!(names.contains(expected), "missing tool {expected}");
         }
-        assert_eq!(tools.len(), 45);
+        assert_eq!(tools.len(), 46);
 
         // create_plan
         let (is_err, created) = call_tool(

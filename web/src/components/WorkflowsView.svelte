@@ -363,7 +363,7 @@
   let selectedStepKey = $state<string>("implement");
   let workflowSearch = $state("");
   let inspectorTab = $state<InspectorTab>("step");
-  let inspectorOpen = $state(true);
+  let inspectorOpen = $state(false);
   let startIssueId = $state("");
   let runScope = $state<"workflow" | "all">("all");
   let signalComment = $state("");
@@ -448,6 +448,47 @@
   let edgeMaxInputs: Record<number, HTMLInputElement | undefined> = {};
 
   const activeIssues = $derived(issues.filter((i) => !i.archived_at));
+
+  function isActiveWorkflowRunStatus(status: WorkflowRun["status"]): boolean {
+    return (
+      status === "running" ||
+      status === "waiting" ||
+      status === "paused_max_loops" ||
+      status === "paused_budget"
+    );
+  }
+
+  const activeRunIssueIds = $derived.by(() => {
+    const ids = new Set<string>();
+    for (const r of workflowRuns) {
+      if (isActiveWorkflowRunStatus(r.status)) {
+        ids.add(r.issue_id);
+      }
+    }
+    return ids;
+  });
+
+  function issueStartBlockReason(issue: Issue): string | null {
+    if (issue.state === "done" || issue.state === "canceled") {
+      return issue.state;
+    }
+    if (activeRunIssueIds.has(issue.id)) {
+      return "active run";
+    }
+    return null;
+  }
+
+  const startableIssues = $derived(
+    activeIssues.filter((i) => issueStartBlockReason(i) === null),
+  );
+
+  const selectedStartIssue = $derived(
+    activeIssues.find((i) => i.id === startIssueId) ?? null,
+  );
+
+  const selectedStartBlockReason = $derived(
+    selectedStartIssue ? issueStartBlockReason(selectedStartIssue) : null,
+  );
 
   const selectedStepIndex = $derived(
     draft.steps.findIndex((s) => s.step_key === selectedStepKey),
@@ -680,15 +721,17 @@
   }
 
   function handleStepDoubleClick(stepKey: string): void {
-    if (!showingReadOnlyRunPreview) {
+    if (!isReadOnlyCanvas) {
       void focusStepNameInput(stepKey);
     }
   }
 
   function handleEdgePillClick(edgeIndex: number): void {
     selectedEdgeIndex = edgeIndex;
-    if (!showingReadOnlyRunPreview) {
+    if (!isReadOnlyCanvas) {
       void focusEdgeMaxInput(edgeIndex);
+    } else {
+      openInspector("edges");
     }
   }
 
@@ -696,7 +739,7 @@
 
   $effect.pre(() => {
     const viewKey = canvasViewKey;
-    const readOnly = showingReadOnlyRunPreview;
+    const readOnly = isReadOnlyCanvas;
     const activeRun = activeRunForCanvas;
     const anyTraversed = hasAnyTraversedEdge;
     const colors = markerColors;
@@ -1071,6 +1114,7 @@
     }
     const found = findWorkflowDetail(id);
     if (found) {
+      editMode = false;
       applyDraft(detailToDraft(found));
       lastSyncedWfId = found.workflow.id;
       onSelectWorkflow?.(found.workflow.id);
@@ -1140,6 +1184,7 @@
     if (!workflows.some((w) => w.workflow.id === inspectedWorkflowDetail.workflow.id)) {
       workflows = [...workflows, inspectedWorkflowDetail];
     }
+    editMode = false;
     applyDraft(detailToDraft(inspectedWorkflowDetail));
     lastSyncedWfId = inspectedWorkflowDetail.workflow.id;
     confirmDelete = false;
@@ -1184,8 +1229,8 @@
         lastSyncedWfId = wfList[0].workflow.id;
         onSelectWorkflow?.(wfList[0].workflow.id, true);
       }
-      if (!startIssueId && activeIssues.length > 0) {
-        startIssueId = activeIssues[0].id;
+      if (!startIssueId && startableIssues.length > 0) {
+        startIssueId = startableIssues[0].id;
       }
     } catch (err) {
       toastError(err instanceof Error ? err.message : String(err));
@@ -1453,8 +1498,20 @@
       toastError("Save this workflow before starting it on a task.");
       return;
     }
+    if (dirty) {
+      toastError("Save or revert unsaved changes before starting this workflow.");
+      return;
+    }
     if (!startIssueId) {
       toastError("Choose a task to start this workflow on.");
+      return;
+    }
+    if (selectedStartBlockReason) {
+      toastError(
+        selectedStartBlockReason === "active run"
+          ? "Selected task already has an active workflow run."
+          : `Cannot start workflow on a ${selectedStartBlockReason} task.`,
+      );
       return;
     }
     try {
@@ -1516,6 +1573,13 @@
   }
 
   async function cancelWorkflowRun(runId: string): Promise<void> {
+    if (
+      !window.confirm(
+        `Cancel workflow run ${shortRunId(runId)}? Active or waiting step progress will stop.`,
+      )
+    ) {
+      return;
+    }
     try {
       const updated = await api<WorkflowRun>(
         "POST",
@@ -1533,6 +1597,7 @@
   // Step & edge editing helpers
   // ---------------------------------------------------------------------------
   function addStep(): void {
+    if (isReadOnlyCanvas) return;
     let n = draft.steps.length + 1;
     let key = `step_${n}`;
     const existing = new Set(draft.steps.map((s) => s.step_key));
@@ -1568,6 +1633,7 @@
   }
 
   function addCheckStep(): void {
+    if (isReadOnlyCanvas) return;
     let n = draft.steps.length + 1;
     let key = `check_${n}`;
     const existing = new Set(draft.steps.map((s) => s.step_key));
@@ -1603,6 +1669,7 @@
   }
 
   function removeStep(stepKey: string): void {
+    if (isReadOnlyCanvas) return;
     if (draft.steps.length <= 1) return;
     const removedWasEntry = stepByKey(stepKey)?.is_entry ?? false;
     draft.steps = draft.steps.filter((s) => s.step_key !== stepKey);
@@ -1616,12 +1683,14 @@
   }
 
   function setEntryStep(stepKey: string): void {
+    if (isReadOnlyCanvas) return;
     for (const s of draft.steps) {
       s.is_entry = s.step_key === stepKey;
     }
   }
 
   function setStepKind(stepKey: string, kind: StepKind): void {
+    if (isReadOnlyCanvas) return;
     const step = stepByKey(stepKey);
     if (!step) return;
     step.step_kind = kind;
@@ -1634,6 +1703,7 @@
   }
 
   function renameStepKey(index: number, nextRaw: string): void {
+    if (isReadOnlyCanvas) return;
     const step = draft.steps[index];
     if (!step) return;
     const oldKey = step.step_key;
@@ -1650,7 +1720,7 @@
 
   function addEdge(event: SubmitEvent): void {
     event.preventDefault();
-    if (!newEdgeFrom) return;
+    if (isReadOnlyCanvas || !newEdgeFrom) return;
     draft.edges.push({
       from_step: newEdgeFrom,
       to_step: newEdgeTo,
@@ -1664,6 +1734,7 @@
   }
 
   function removeEdge(index: number): void {
+    if (isReadOnlyCanvas) return;
     draft.edges = draft.edges.filter((_, idx) => idx !== index);
     if (selectedEdgeIndex === index) {
       selectedEdgeIndex = null;
@@ -1673,6 +1744,7 @@
   }
 
   function updateEdgeMax(index: number, raw: string): void {
+    if (isReadOnlyCanvas) return;
     const edge = draft.edges[index];
     if (!edge) return;
     edge.max_traversals = raw;
@@ -1709,7 +1781,7 @@
   }
 
   function openNodeMenu(event: MouseEvent, step: DraftStep): void {
-    if (showingReadOnlyRunPreview) return;
+    if (isReadOnlyCanvas) return;
     selectedStepKey = step.step_key;
     openContextMenu(event, step.name || step.step_key, [
       {
@@ -1763,7 +1835,7 @@
   // SvelteFlow interaction handlers
   // ---------------------------------------------------------------------------
   function commitNodePosition(nodeId: string, x: number, y: number): void {
-    if (showingReadOnlyRunPreview) return;
+    if (isReadOnlyCanvas) return;
     const rx = Math.round(x);
     const ry = Math.round(y);
     if (nodeId === FINISH_NODE_ID) {
@@ -1778,7 +1850,7 @@
   }
 
   function handleFlowNodesChange(changes: NodeChangeset<Node>): void {
-    if (showingReadOnlyRunPreview) return;
+    if (isReadOnlyCanvas) return;
     for (const change of changes.getByType("position")) {
       if (change.position && !change.dragging) {
         commitNodePosition(change.id, change.position.x, change.position.y);
@@ -1793,9 +1865,7 @@
     if (!step) return;
     if (!showingReadOnlyRunPreview) {
       selectedStepKey = step.step_key;
-      if (inspectorTab !== "step") {
-        inspectorTab = "step";
-      }
+      openInspector("step");
     }
   }
 
@@ -1804,7 +1874,7 @@
   }: {
     targetNode: Node | null;
   }): void {
-    if (showingReadOnlyRunPreview || !targetNode) return;
+    if (isReadOnlyCanvas || !targetNode) return;
     if (targetNode.id === FINISH_NODE_ID) return;
     const step = stepByUid(targetNode.id);
     if (step) {
@@ -1814,7 +1884,7 @@
   }
 
   function handleFlowNodeDragStop({ nodes }: { nodes: Node[] }): void {
-    if (showingReadOnlyRunPreview) return;
+    if (isReadOnlyCanvas) return;
     for (const n of nodes) {
       commitNodePosition(n.id, n.position.x, n.position.y);
     }
@@ -1827,7 +1897,7 @@
     node: Node;
     event: MouseEvent;
   }): void {
-    if (showingReadOnlyRunPreview || node.id === FINISH_NODE_ID) return;
+    if (isReadOnlyCanvas || node.id === FINISH_NODE_ID) return;
     const step = stepByUid(node.id);
     if (step) {
       openNodeMenu(event, step);
@@ -1838,8 +1908,10 @@
     const data = edge.data as WorkflowEdgeData | undefined;
     if (!data) return;
     selectedEdgeIndex = data.edgeIndex;
-    if (!showingReadOnlyRunPreview) {
+    if (!isReadOnlyCanvas) {
       void focusEdgeMaxInput(data.edgeIndex);
+    } else {
+      openInspector("edges");
     }
   }
 
@@ -1850,7 +1922,7 @@
     edge: Edge;
     event: MouseEvent;
   }): void {
-    if (showingReadOnlyRunPreview) return;
+    if (isReadOnlyCanvas) return;
     const data = edge.data as WorkflowEdgeData | undefined;
     if (!data) return;
     const idx = data.edgeIndex;
@@ -1879,7 +1951,7 @@
   }
 
   function handleBeforeConnect(connection: Connection): false {
-    if (showingReadOnlyRunPreview) return false;
+    if (isReadOnlyCanvas) return false;
     const fromStep = stepByUid(connection.source);
     if (!fromStep) return false;
 
@@ -2115,6 +2187,9 @@
               class="wf-scope-btn"
               class:active={runScope === "workflow"}
               disabled={!draft.id}
+              title={!draft.id
+                ? "Save this workflow to filter runs to it"
+                : "Show runs for the current workflow"}
               onclick={() => {
                 runScope = "workflow";
               }}
@@ -2221,11 +2296,21 @@
           class="wf-title-input"
           aria-label="Workflow name"
           bind:value={draft.name}
+          disabled={isReadOnlyCanvas}
           placeholder="Workflow name…"
         />
 
-        <label class="switch" title="Enable or disable automatic triggers">
-          <input type="checkbox" bind:checked={draft.enabled} />
+        <label
+          class="switch"
+          title={isReadOnlyCanvas
+            ? "Switch to edit mode to change workflow status"
+            : "Enable or disable automatic triggers"}
+        >
+          <input
+            type="checkbox"
+            bind:checked={draft.enabled}
+            disabled={isReadOnlyCanvas}
+          />
           <span class="switch-track"></span>
           <span>{draft.enabled ? "Enabled" : "Disabled"}</span>
         </label>
@@ -2265,8 +2350,14 @@
             {#if activeIssues.length === 0}
               <option value="">No active tasks</option>
             {:else}
+              {#if startableIssues.length === 0}
+                <option value="" disabled>No eligible tasks</option>
+              {/if}
               {#each activeIssues as issue (issue.id)}
-                <option value={issue.id}>{issue.id} · {issue.title}</option>
+                {@const blockReason = issueStartBlockReason(issue)}
+                <option value={issue.id} disabled={blockReason !== null}>
+                  {issue.id} · {issue.title}{blockReason ? ` (${blockReason})` : ""}
+                </option>
               {/each}
             {/if}
           </select>
@@ -2274,7 +2365,21 @@
             type="button"
             class="small ok"
             onclick={startOnIssue}
-            disabled={!draft.id || !startIssueId}
+            disabled={!draft.id ||
+              dirty ||
+              !startIssueId ||
+              selectedStartBlockReason !== null}
+            title={!draft.id
+              ? "Save this workflow before starting it on a task"
+              : dirty
+                ? "Save or revert unsaved changes before starting this workflow"
+                : !startIssueId
+                  ? "Select a task to start this workflow on"
+                  : selectedStartBlockReason === "active run"
+                    ? "Selected task already has an active workflow run"
+                    : selectedStartBlockReason
+                      ? `Selected task is ${selectedStartBlockReason}`
+                      : `Start "${draft.name}" on ${startIssueId}`}
           >
             Start on Task
           </button>
@@ -2543,14 +2648,6 @@
             Drag nodes · Right-click for actions
           </span>
         </div>
-      {:else if !showingReadOnlyRunPreview}
-        <div class="wf-canvas-floating-bar">
-          <span class="wf-canvas-hint meta">
-            {activeRunsForDraft > 0
-              ? `Read-only (${activeRunsForDraft} active) — click Edit as New Version to branch safely`
-              : "View mode — click Edit as New Version or Edit In Place"}
-          </span>
-        </div>
       {/if}
 
       <section
@@ -2669,7 +2766,12 @@
             <button
               type="button"
               class="small danger"
-              disabled={draft.steps.length <= 1}
+              disabled={isReadOnlyCanvas || draft.steps.length <= 1}
+              title={isReadOnlyCanvas
+                ? "Switch to edit mode to remove steps"
+                : draft.steps.length <= 1
+                  ? "Workflows must keep at least one step"
+                  : `Remove step "${selectedStep.step_key}"`}
               onclick={() => removeStep(selectedStep.step_key)}
             >
               Remove Step
@@ -2713,14 +2815,6 @@
                   </button>
                 {/each}
               </div>
-              <div class="row" style="gap: 6px;">
-                <button type="button" class="small" onclick={addStep}>
-                  + Add Step
-                </button>
-                <button type="button" class="small ok" onclick={addCheckStep}>
-                  + Add Check
-                </button>
-              </div>
             </div>
 
             {#if selectedStep}
@@ -2732,6 +2826,7 @@
                       <input
                         type="text"
                         class="mono"
+                        disabled={isReadOnlyCanvas}
                         value={selectedStep.step_key}
                         oninput={(e) =>
                           renameStepKey(
@@ -2744,6 +2839,7 @@
                       <span>Name</span>
                       <input
                         type="text"
+                        disabled={isReadOnlyCanvas}
                         bind:value={selectedStep.name}
                         bind:this={stepNameInput}
                       />
@@ -2751,6 +2847,7 @@
                     <label class="field">
                       <span>Step kind</span>
                       <select
+                        disabled={isReadOnlyCanvas}
                         value={selectedStep.step_kind}
                         onchange={(e) =>
                           setStepKind(
@@ -2770,6 +2867,7 @@
                     <label class="field">
                       <span>Check preset</span>
                       <select
+                        disabled={isReadOnlyCanvas}
                         value={selectedStep.check_kind ?? "has_pr"}
                         onchange={(e) => {
                           selectedStep.check_kind = e.currentTarget
@@ -2784,7 +2882,10 @@
                   {:else if selectedStep.step_kind === "sub_workflow"}
                     <label class="field">
                       <span>Target Workflow</span>
-                      <select bind:value={selectedStep.sub_workflow_id}>
+                      <select
+                        disabled={isReadOnlyCanvas}
+                        bind:value={selectedStep.sub_workflow_id}
+                      >
                         <option value="">Choose a workflow…</option>
                         {#each subWorkflowChoices as wf (wf.workflow.id)}
                           <option value={wf.workflow.id}>
@@ -2807,6 +2908,7 @@
                       <input
                         type="text"
                         class="mono"
+                        disabled={isReadOnlyCanvas}
                         bind:value={selectedStep.agent_name}
                         placeholder={selectedStep.step_kind === "check"
                           ? "Built-in ($0)"
@@ -2819,7 +2921,10 @@
                     </label>
                     <label class="field">
                       <span>Enter state</span>
-                      <select bind:value={selectedStep.enter_state}>
+                      <select
+                        disabled={isReadOnlyCanvas}
+                        bind:value={selectedStep.enter_state}
+                      >
                         <option value="">Keep state</option>
                         {#each ISSUE_STATES as st (st)}
                           <option value={st}>{st}</option>
@@ -2830,6 +2935,7 @@
                       <label class="switch" style="padding: 6px 0;">
                         <input
                           type="checkbox"
+                          disabled={isReadOnlyCanvas}
                           checked={selectedStep.is_entry}
                           onchange={() => setEntryStep(selectedStep.step_key)}
                         />
@@ -2845,6 +2951,7 @@
                     <span>Prompt template</span>
                     <textarea
                       rows="4"
+                      disabled={isReadOnlyCanvas}
                       bind:value={selectedStep.prompt_template}
                       placeholder={"Instructions for {{issue.id}}: {{issue.title}}"}
                     ></textarea>
@@ -2937,6 +3044,7 @@
                               min="1"
                               step="1"
                               placeholder="∞"
+                              disabled={isReadOnlyCanvas}
                               class:exhausted={exhausted}
                               value={edge.max_traversals}
                               oninput={(e) =>
@@ -2948,6 +3056,7 @@
                             type="button"
                             class="small ghost"
                             aria-label="Remove edge"
+                            disabled={isReadOnlyCanvas}
                             onclick={() => removeEdge(idx)}
                           >
                             ×
@@ -2964,7 +3073,7 @@
                 <div class="grid-3">
                   <label class="field">
                     <span>From step</span>
-                    <select bind:value={newEdgeFrom}>
+                    <select disabled={isReadOnlyCanvas} bind:value={newEdgeFrom}>
                       {#each draft.steps as s, idx (idx)}
                         <option value={s.step_key}>{s.step_key}</option>
                       {/each}
@@ -2972,7 +3081,11 @@
                   </label>
                   <label class="field">
                     <span>To step</span>
-                    <select bind:value={newEdgeTo} bind:this={newEdgeToSelect}>
+                    <select
+                      disabled={isReadOnlyCanvas}
+                      bind:value={newEdgeTo}
+                      bind:this={newEdgeToSelect}
+                    >
                       <option value="">Finish (complete)</option>
                       {#each draft.steps as s, idx (idx)}
                         <option value={s.step_key}>{s.step_key}</option>
@@ -2981,7 +3094,7 @@
                   </label>
                   <label class="field">
                     <span>On outcome</span>
-                    <select bind:value={newEdgeOutcome}>
+                    <select disabled={isReadOnlyCanvas} bind:value={newEdgeOutcome}>
                       {#each OUTCOMES as oc (oc)}
                         <option value={oc}>{oc}</option>
                       {/each}
@@ -2991,7 +3104,7 @@
                 <div class="grid-3">
                   <label class="field">
                     <span>Set state</span>
-                    <select bind:value={newEdgeSetState}>
+                    <select disabled={isReadOnlyCanvas} bind:value={newEdgeSetState}>
                       <option value="">Keep state</option>
                       {#each ISSUE_STATES as st (st)}
                         <option value={st}>{st}</option>
@@ -3004,6 +3117,7 @@
                       type="number"
                       min="1"
                       step="1"
+                      disabled={isReadOnlyCanvas}
                       bind:value={newEdgeMax}
                       placeholder="∞"
                     />
@@ -3012,37 +3126,40 @@
                     <span>Label (optional)</span>
                     <input
                       type="text"
+                      disabled={isReadOnlyCanvas}
                       bind:value={newEdgeLabel}
                       placeholder="retry"
                     />
                   </label>
                 </div>
                 <div class="row">
-                  <button type="submit" class="small">Add Edge</button>
+                  <button
+                    type="submit"
+                    class="small"
+                    disabled={isReadOnlyCanvas}
+                  >
+                    Add Edge
+                  </button>
                 </div>
               </form>
             </div>
           {:else if inspectorTab === "settings"}
             <div class="wf-settings-grid">
               <label class="field">
-                <span>Workflow name</span>
-                <input
-                  type="text"
-                  bind:value={draft.name}
-                  placeholder="Workflow name"
-                />
-              </label>
-              <label class="field">
                 <span>Description</span>
                 <input
                   type="text"
+                  disabled={isReadOnlyCanvas}
                   bind:value={draft.description}
                   placeholder="Optional summary of what this workflow automates"
                 />
               </label>
               <label class="field">
                 <span>Trigger state</span>
-                <select bind:value={draft.trigger_state}>
+                <select
+                  disabled={isReadOnlyCanvas}
+                  bind:value={draft.trigger_state}
+                >
                   <option value="">Manual / trigger only</option>
                   {#each ISSUE_STATES as st (st)}
                     <option value={st}>{st}</option>
@@ -3051,7 +3168,10 @@
               </label>
               <label class="field">
                 <span>Project scope</span>
-                <select bind:value={draft.project_id}>
+                <select
+                  disabled={isReadOnlyCanvas}
+                  bind:value={draft.project_id}
+                >
                   <option value="">Any project</option>
                   {#each projects as proj (proj.id)}
                     <option value={proj.id}>{proj.name}</option>
@@ -3064,6 +3184,7 @@
                   type="number"
                   min="1"
                   step="1"
+                  disabled={isReadOnlyCanvas}
                   bind:value={draft.max_loops}
                 />
               </label>
@@ -3073,43 +3194,15 @@
                   type="number"
                   min="0"
                   step="0.01"
+                  disabled={isReadOnlyCanvas}
                   bind:value={draft.budget_usd}
                   placeholder="unlimited"
                 />
               </label>
             </div>
           {:else if inspectorTab === "runs" && wfRunDetail}
-            {@const wr = wfRunDetail.workflow_run}
             <div>
-              <div class="between" style="margin-bottom: 8px;">
-                <div class="row" style="gap: 8px;">
-                  <h3 style="font-size: 13px;">
-                    Step Attempts for Run <span class="mono">{wr.id}</span>
-                  </h3>
-                  <span class="pill {wr.status}">{wr.status}</span>
-                  <button
-                    type="button"
-                    class="small ghost mono"
-                    style="padding: 1px 6px; color: var(--info-text);"
-                    onclick={() => onOpenIssue(wr.issue_id)}
-                  >
-                    {wr.issue_id}
-                  </button>
-                  <span class="meta mono">
-                    Loop {wr.loop_count} / {workflowMaxLoops(wr.workflow_id)} ·
-                    {formatTokens(
-                      wr.total_input_tokens + wr.total_output_tokens,
-                    )} tok · {formatCost(wr.total_cost_usd)}
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  class="small ghost"
-                  onclick={clearInspectedRun}
-                >
-                  Clear run
-                </button>
-              </div>
+              <h3 style="font-size: 13px; margin: 0 0 8px;">Step Attempts</h3>
 
               {#if wfRunDetail.steps_runs.length === 0}
                 <p class="meta" style="margin: 0;">

@@ -471,12 +471,14 @@ export interface AgentProfilePatch {
 export interface StartBuildRequest {
   issue_id?: string | null;
   agent_name?: string | null;
+  whole_spec?: boolean;
 }
 
 export interface StartBuildResponse {
   run: Run;
   already_queued: boolean;
   issue: Issue | null;
+  workflow_run?: { id: string } | null;
 }
 
 export interface AgentType {

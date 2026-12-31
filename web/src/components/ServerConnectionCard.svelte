@@ -1,5 +1,14 @@
 <script lang="ts">
-  import { getLocalServerUrl, getServerUrl, getToken, isTauri, setServerUrl, setToken } from "../lib/api";
+  import {
+    api,
+    getLocalServerUrl,
+    getServerUrl,
+    getToken,
+    isTauri,
+    setServerUrl,
+    setToken,
+  } from "../lib/api";
+  import type { Identity } from "../lib/types";
   import { toast, toastError } from "../lib/toasts.svelte";
 
   interface TauriInternals {
@@ -14,16 +23,31 @@
 
   const desktop = isTauri();
   const initialUrl = getServerUrl();
+  const localUrl = getLocalServerUrl();
   const isInitialRemote =
-    initialUrl !== "" &&
-    initialUrl !== "http://127.0.0.1:8088" &&
-    initialUrl !== "http://localhost:8088";
+    !desktop ||
+    (initialUrl !== "" &&
+      initialUrl !== localUrl &&
+      initialUrl !== "http://127.0.0.1:8088" &&
+      initialUrl !== "http://localhost:8088");
 
   let mode = $state<"local" | "remote">(isInitialRemote ? "remote" : "local");
-  let remoteUrl = $state(isInitialRemote ? initialUrl : "https://");
+  let remoteUrl = $state(isInitialRemote ? initialUrl : "");
   let tokenInput = $state(getToken());
   let busy = $state(false);
   let error = $state("");
+
+  function normalizeHttpUrl(raw: string): string | null {
+    const trimmed = raw.trim().replace(/\/+$/, "");
+    if (!trimmed) return null;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+      return trimmed;
+    } catch {
+      return null;
+    }
+  }
 
   function getInvoke(): TauriInternals["invoke"] | null {
     if (typeof window === "undefined") return null;
@@ -34,14 +58,20 @@
   async function useLocal() {
     error = "";
     busy = true;
+    const prevUrl = getServerUrl();
+    const prevToken = getToken();
     try {
       setServerUrl("");
       setToken("");
+      await api<Identity>("GET", "/me");
       mode = "local";
       await onConnected?.();
       toast(`Connected to local embedded server (${getLocalServerUrl()}).`);
     } catch (err) {
+      setServerUrl(prevUrl);
+      setToken(prevToken);
       error = err instanceof Error ? err.message : String(err);
+      toastError(error);
     } finally {
       busy = false;
     }
@@ -49,18 +79,23 @@
 
   async function connectWithToken() {
     error = "";
-    const url = remoteUrl.trim().replace(/\/+$/, "");
-    if (!url.startsWith("http://") && !url.startsWith("https://")) {
-      error = "Enter a valid server URL starting with http:// or https://";
+    const url = normalizeHttpUrl(remoteUrl);
+    if (!url) {
+      error = "Enter a valid server URL (e.g. https://monkeys.phin.tech).";
       return;
     }
     busy = true;
+    const prevUrl = getServerUrl();
+    const prevToken = getToken();
     try {
       setServerUrl(url);
       setToken(tokenInput.trim());
+      const identity = await api<Identity>("GET", "/me");
       await onConnected?.();
-      toast(`Connected to ${url}.`);
+      toast(`Connected to ${url} as ${identity.agent}.`);
     } catch (err) {
+      setServerUrl(prevUrl);
+      setToken(prevToken);
       error = err instanceof Error ? err.message : String(err);
       toastError(error);
     } finally {
@@ -70,8 +105,8 @@
 
   async function signInOAuth() {
     error = "";
-    const url = remoteUrl.trim().replace(/\/+$/, "");
-    if (!url.startsWith("http://") && !url.startsWith("https://")) {
+    const url = normalizeHttpUrl(remoteUrl);
+    if (!url) {
       error = "Enter your remote server URL first (e.g. https://monkeys.phin.tech).";
       return;
     }
@@ -102,28 +137,30 @@
 <div class="conn-card panel stack">
   <div class="between">
     <h3 class="conn-title">Server Connection</h3>
-    <div class="conn-seg" role="tablist" aria-label="Server mode">
-      <button
-        type="button"
-        class="conn-seg-btn"
-        role="tab"
-        aria-selected={mode === "local"}
-        class:active={mode === "local"}
-        onclick={() => (mode = "local")}
-      >
-        Local
-      </button>
-      <button
-        type="button"
-        class="conn-seg-btn"
-        role="tab"
-        aria-selected={mode === "remote"}
-        class:active={mode === "remote"}
-        onclick={() => (mode = "remote")}
-      >
-        Remote
-      </button>
-    </div>
+    {#if desktop}
+      <div class="conn-seg" role="tablist" aria-label="Server mode">
+        <button
+          type="button"
+          class="conn-seg-btn"
+          role="tab"
+          aria-selected={mode === "local"}
+          class:active={mode === "local"}
+          onclick={() => (mode = "local")}
+        >
+          Local
+        </button>
+        <button
+          type="button"
+          class="conn-seg-btn"
+          role="tab"
+          aria-selected={mode === "remote"}
+          class:active={mode === "remote"}
+          onclick={() => (mode = "remote")}
+        >
+          Remote
+        </button>
+      </div>
+    {/if}
   </div>
 
   {#if error}
@@ -132,7 +169,7 @@
 
   {#if mode === "local"}
     <p class="meta" style="margin: 0; font-size: 12.5px;">
-      Use the embedded server at <span class="mono">http://127.0.0.1:8088</span> with no sign-in required.
+      Use the embedded server at <span class="mono">{getLocalServerUrl()}</span> with no sign-in required.
     </p>
     <div class="row">
       <button type="button" class="primary small" disabled={busy} onclick={() => void useLocal()}>
@@ -158,7 +195,7 @@
     </div>
 
     <label class="conn-field">
-      <span class="conn-label">Bearer token (optional, e.g. for <span class="mono">dev-web</span>)</span>
+      <span class="conn-label">Bearer token (optional)</span>
       <div class="row" style="gap: 8px;">
         <input
           type="password"

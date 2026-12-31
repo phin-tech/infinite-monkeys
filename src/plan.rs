@@ -1845,6 +1845,10 @@ pub struct StartBuildRequest {
     pub issue_id: Option<String>,
     #[serde(default)]
     pub prompt: Option<String>,
+    /// Explicitly run a single-shot `plan_build` for the entire spec even when issues exist.
+    /// When open sub-issues exist, the prompt instructs the agent to check them off as it goes.
+    #[serde(default)]
+    pub whole_spec: bool,
 }
 
 /// Result returned when starting (or deduplicating) a project build Run.
@@ -2093,12 +2097,16 @@ pub fn maybe_auto_advance(
     }
 }
 
-/// Explicitly enqueues a `plan_build` Run for an approved project.
+/// Explicitly starts a build for an approved project.
 ///
 /// Refuses unapproved plans with `WorkError::Conflict` (HTTP 409). Resolves the target agent from
 /// `req.agent_name`, then `project.build_agent`, then the default `"build"` agent profile; returns
-/// `WorkError::Invalid` (HTTP 400) if none is configured. Idempotent while a `plan_build` run for
-/// the same project and issue is already queued or running.
+/// `WorkError::Invalid` (HTTP 400) if none is configured.
+///
+/// When `req.whole_spec` is false (default), runs `req.issue_id` or the next ready task through
+/// the plan's workflow (`WFR-...`). Single-shot `plan_build` is only used when the plan has 0
+/// issues or when `req.whole_spec` is explicitly true (in which case the prompt instructs the
+/// agent to check off and complete open sub-issues as it goes).
 pub fn start_build(
     store: &Store,
     project_id: &str,
@@ -2121,6 +2129,17 @@ pub fn start_build(
         return Err(WorkError::Invalid(format!(
             "project {project_id} must have a repo set before starting a build"
         )));
+    }
+
+    let explicit_issue_id = req
+        .issue_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if req.whole_spec && explicit_issue_id.is_some() {
+        return Err(WorkError::Invalid(
+            "cannot combine whole_spec=true with issue_id".to_string(),
+        ));
     }
 
     let agent_name = req
@@ -2150,22 +2169,27 @@ pub fn start_build(
             ))
         })?;
 
-    let issue = match req
-        .issue_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(issue_id) => {
-            let issue = store.issue(issue_id)?;
-            if issue.project.as_deref() != Some(project_id) {
-                return Err(WorkError::Invalid(format!(
-                    "issue {issue_id} does not belong to project {project_id}"
-                )));
+    let project_issues = store.project_issues(project_id)?;
+    let open_issues: Vec<&Issue> = project_issues
+        .iter()
+        .filter(|i| !matches!(i.state, IssueState::Done | IssueState::Canceled))
+        .collect();
+
+    let issue = if req.whole_spec {
+        None
+    } else {
+        match explicit_issue_id {
+            Some(issue_id) => {
+                let issue = store.issue(issue_id)?;
+                if issue.project.as_deref() != Some(project_id) {
+                    return Err(WorkError::Invalid(format!(
+                        "issue {issue_id} does not belong to project {project_id}"
+                    )));
+                }
+                Some(issue)
             }
-            Some(issue)
+            None => plan_status(store, project_id, now)?.ready.into_iter().next(),
         }
-        None => plan_status(store, project_id, now)?.ready.into_iter().next(),
     };
 
     let existing_id = match issue.as_ref() {
@@ -2200,6 +2224,19 @@ pub fn start_build(
         });
     }
 
+    if !req.whole_spec && issue.is_none() && !project_issues.is_empty() {
+        if !open_issues.is_empty() {
+            return Err(WorkError::Conflict(format!(
+                "no ready tasks for project {project_id} ({} open/in-progress/blocked); finish or unblock a task, pass issue_id, or pass whole_spec=true to build the entire spec directly",
+                open_issues.len()
+            )));
+        }
+        return Err(WorkError::Conflict(format!(
+            "all {} tasks for project {project_id} are already done or canceled; pass whole_spec=true to run a direct spec build",
+            project_issues.len()
+        )));
+    }
+
     if let Some(target_issue) = issue {
         let wf_id = ensure_default_milestone_workflow(store, project_id, &agent_name, actor, now)?;
         let (wf_run, entry_run) =
@@ -2226,23 +2263,44 @@ pub fn start_build(
         });
     }
 
+    let checklist_suffix = if req.whole_spec && !open_issues.is_empty() {
+        let mut lines = String::new();
+        for item in &open_issues {
+            lines.push_str(&format!(
+                "\n- {} ({}): {}",
+                item.id,
+                item.state.as_str(),
+                item.title
+            ));
+        }
+        format!(
+            "\n\nThis plan has {} open sub-issues. As you finish each piece, check off its acceptance criteria and mark the sub-issue done using the Infinite Monkeys MCP tools (`check_item` / `update_issue`):{lines}",
+            open_issues.len()
+        )
+    } else {
+        String::new()
+    };
+
     let prompt = match req
         .prompt
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(custom) => custom.to_string(),
-        None => match issue.as_ref() {
-            Some(issue) => format!(
-                "Build approved project {} ({}, spec v{}): start with issue {} ({}).",
-                project.name, project.id, project.spec_version, issue.id, issue.title
-            ),
-            None => format!(
-                "Build approved project {} ({}, spec v{}).",
-                project.name, project.id, project.spec_version
-            ),
-        },
+        Some(custom) => format!("{custom}{checklist_suffix}"),
+        None => {
+            if req.whole_spec {
+                format!(
+                    "Build the entire approved spec for project {} ({}, spec v{}) directly.{checklist_suffix}",
+                    project.name, project.id, project.spec_version
+                )
+            } else {
+                format!(
+                    "Build approved project {} ({}, spec v{}).",
+                    project.name, project.id, project.spec_version
+                )
+            }
+        }
     };
 
     let run = automation::enqueue_run(
@@ -2251,7 +2309,7 @@ pub fn start_build(
             trigger_kind: "plan_build",
             trigger_id: Some(project_id),
             project_id: Some(project_id),
-            issue_id: issue.as_ref().map(|i| i.id.as_str()),
+            issue_id: None,
             agent_name: &agent_name,
             prompt: &prompt,
             ..EnqueueRun::default()
@@ -2261,7 +2319,7 @@ pub fn start_build(
 
     store.record_event(
         Some(project_id),
-        issue.as_ref().map(|i| i.id.as_str()),
+        None,
         actor,
         "build_started",
         &json!({
@@ -2269,6 +2327,7 @@ pub fn start_build(
             "agent_name": run.agent_name,
             "issue_id": run.issue_id,
             "spec_version": project.spec_version,
+            "whole_spec": req.whole_spec,
         }),
         now,
     )?;
@@ -2276,7 +2335,7 @@ pub fn start_build(
     Ok(StartBuildResult {
         run,
         already_queued: false,
-        issue,
+        issue: None,
         workflow_run: None,
     })
 }
@@ -3277,6 +3336,131 @@ mod tests {
         // build_started event recorded.
         let events = store.events_for_project(&project.id).unwrap();
         assert!(events.iter().any(|e| e.kind == "build_started"));
+    }
+
+    #[test]
+    fn start_build_whole_spec_and_no_ready_issues_behavior() {
+        let store = Store::in_memory().unwrap();
+        let build_profile = store
+            .create_agent_profile(
+                &crate::store::NewAgentProfile {
+                    label: "Builder".to_string(),
+                    agent: "codex".to_string(),
+                    is_default_build: true,
+                    ..crate::store::NewAgentProfile::default()
+                },
+                1_000,
+            )
+            .unwrap();
+
+        // 1. Project with 0 issues allows single-shot plan_build by default.
+        let empty = store
+            .create_project("EmptyProj", "", "spec", "sam", 1_000)
+            .unwrap();
+        store
+            .update_project_by(
+                &empty.id,
+                &ProjectPatch {
+                    repo: Some("phin-tech/infinite-monkeys".to_string()),
+                    ..ProjectPatch::default()
+                },
+                "sam",
+                1_001,
+            )
+            .unwrap();
+        store
+            .set_project_approval(&empty.id, ApprovalStatus::Approved, "sam", None, 1_002)
+            .unwrap();
+        let empty_res =
+            start_build(&store, &empty.id, &StartBuildRequest::default(), "sam", 1_003).unwrap();
+        assert_eq!(empty_res.run.trigger_kind, "plan_build");
+        assert!(empty_res.workflow_run.is_none());
+        assert_eq!(empty_res.run.agent_name, build_profile.id);
+
+        // 2. Project with open (non-ready) issue rejects default start_build with Conflict.
+        let with_tasks = store
+            .create_project("TasksProj", "", "spec", "sam", 1_010)
+            .unwrap();
+        store
+            .update_project_by(
+                &with_tasks.id,
+                &ProjectPatch {
+                    repo: Some("phin-tech/infinite-monkeys".to_string()),
+                    ..ProjectPatch::default()
+                },
+                "sam",
+                1_011,
+            )
+            .unwrap();
+        store
+            .set_project_approval(&with_tasks.id, ApprovalStatus::Approved, "sam", None, 1_012)
+            .unwrap();
+        let task = store
+            .create_issue_in(
+                &IssueDraft {
+                    title: "Implement grid parser",
+                    project: Some(&with_tasks.id),
+                    ..IssueDraft::default()
+                },
+                1_013,
+            )
+            .unwrap();
+        store
+            .update_issue(
+                &task.id,
+                &crate::store::IssuePatch {
+                    state: Some(IssueState::InProgress),
+                    ..crate::store::IssuePatch::default()
+                },
+                1_014,
+            )
+            .unwrap();
+
+        assert!(matches!(
+            start_build(
+                &store,
+                &with_tasks.id,
+                &StartBuildRequest::default(),
+                "sam",
+                1_015
+            ),
+            Err(WorkError::Conflict(_))
+        ));
+
+        // 3. Cannot combine whole_spec=true with issue_id.
+        assert!(matches!(
+            start_build(
+                &store,
+                &with_tasks.id,
+                &StartBuildRequest {
+                    whole_spec: true,
+                    issue_id: Some(task.id.clone()),
+                    ..StartBuildRequest::default()
+                },
+                "sam",
+                1_016
+            ),
+            Err(WorkError::Invalid(_))
+        ));
+
+        // 4. Explicit whole_spec=true enqueues plan_build with sub-issue checklist instructions.
+        let whole_res = start_build(
+            &store,
+            &with_tasks.id,
+            &StartBuildRequest {
+                whole_spec: true,
+                ..StartBuildRequest::default()
+            },
+            "sam",
+            1_017,
+        )
+        .unwrap();
+        assert_eq!(whole_res.run.trigger_kind, "plan_build");
+        assert!(whole_res.issue.is_none());
+        assert!(whole_res.run.prompt.contains(&task.id));
+        assert!(whole_res.run.prompt.contains("Implement grid parser"));
+        assert!(whole_res.run.prompt.contains("check_item"));
+        assert!(whole_res.run.prompt.contains("update_issue"));
     }
 
     #[test]

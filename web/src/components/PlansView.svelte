@@ -117,28 +117,45 @@
     }
   }
 
-  function repoHref(raw: string): string | null {
-    const trimmed = raw.trim();
-    if (!trimmed) return null;
-    if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(trimmed)) {
-      const clean = trimmed.endsWith(".git") ? trimmed.slice(0, -4) : trimmed;
-      return `https://github.com/${clean}`;
-    }
-    try {
-      const parsed = new URL(trimmed);
-      if (parsed.protocol === "https:") {
-        return parsed.href;
-      }
-      return null;
-    } catch {
-      return null;
-    }
+  function repoBasename(raw: string): string {
+    const trimmed = raw.trim().replace(/\/+$/, "");
+    if (!trimmed) return raw;
+    return trimmed.split("/").pop() || trimmed;
   }
 
   let projectDetail = $state<ProjectDetail | null>(null);
   let projectStatus = $state<PlanStatus | null>(null);
   let loadingProject = $state(false);
-  let projectTab = $state<"issues" | "spec" | "ledger">("issues");
+  let projectTab = $state<"issues" | "spec" | "ledger" | "runs">("issues");
+  let cancelingRunId = $state<string | null>(null);
+
+  let projectRuns = $derived.by(() => {
+    if (!selectedProjectId) return [];
+    const issueIds = new Set(
+      (projectDetail?.issues ?? []).map((i) => i.id),
+    );
+    return queueRuns
+      .filter(
+        (r) =>
+          r.project_id === selectedProjectId ||
+          (r.issue_id != null && issueIds.has(r.issue_id)),
+      )
+      .sort((a, b) => (b.created_at ?? 0) - (a.created_at ?? 0));
+  });
+
+  async function cancelPlanRun(runId: string) {
+    if (!window.confirm(`Cancel run ${runId}?`)) return;
+    cancelingRunId = runId;
+    try {
+      await api("POST", `/runs/${encodeURIComponent(runId)}/cancel`);
+      toast(`Canceled ${runId}.`);
+      await loadQueueRuns();
+    } catch (err) {
+      toastError(err instanceof Error ? err.message : String(err));
+    } finally {
+      cancelingRunId = null;
+    }
+  }
   let specMode = $state<"read" | "edit" | "diff">("read");
   let openSpecCommentCount = $state(0);
   let loadedSpecVersion = $state<number | null>(null);
@@ -297,11 +314,65 @@
       ? (queueRuns.find(
           (r) =>
             r.project_id === selectedProjectId &&
-            r.trigger_kind === "plan_build" &&
+            (r.trigger_kind === "plan_build" || r.trigger_kind === "workflow") &&
             (r.status === "queued" || r.status === "running"),
         ) ?? null)
       : null,
   );
+
+  let selectedProjectIssues = $derived(
+    selectedProjectId
+      ? projectDetail && projectDetail.project.id === selectedProjectId
+        ? projectDetail.issues
+        : issues.filter((i) => i.project === selectedProjectId)
+      : [],
+  );
+
+  let selectedProjectReadyCount = $derived.by(() => {
+    const list = selectedProjectIssues;
+    const links =
+      projectDetail && projectDetail.project.id === selectedProjectId
+        ? projectDetail.links
+        : [];
+    const unfinishedIds = new Set(
+      list
+        .filter((i) => i.state !== "done" && i.state !== "canceled")
+        .map((i) => i.id),
+    );
+    const blockedIds = new Set(
+      links
+        .filter((l) => l.kind === "blocks" && unfinishedIds.has(l.issue))
+        .map((l) => l.other),
+    );
+    return list.filter((i) => i.state === "todo" && !blockedIds.has(i.id)).length;
+  });
+
+  function issueTitleById(id: string | null | undefined): string {
+    if (!id) return "";
+    return (
+      selectedProjectIssues.find((i) => i.id === id)?.title ??
+      issues.find((i) => i.id === id)?.title ??
+      ""
+    );
+  }
+
+  function formatTriggerLabel(kind: string): string {
+    switch (kind) {
+      case "plan_build":
+        return "Whole-spec build";
+      case "workflow":
+      case "workflow_step":
+        return "Workflow";
+      case "plan_review":
+        return "Plan review";
+      case "schedule":
+        return "Schedule";
+      case "webhook":
+        return "Webhook";
+      default:
+        return kind.replace(/_/g, " ");
+    }
+  }
 
   // Quick Add Issue form
   let newIssueTitle = $state("");
@@ -341,6 +412,210 @@
   let addingAttachment = $state(false);
   let busyAction = $state(false);
   let busyCheckIndex = $state<number | null>(null);
+  let detailTab = $state<"overview" | "comments" | "runs" | "links">("overview");
+  let showFullDescription = $state(false);
+  let expandedCommentIds = $state<Record<number, boolean>>({});
+
+  interface ParsedCriterion {
+    index: number;
+    ticked: boolean;
+    markdown: string;
+    depth: number;
+  }
+
+  function displayIssueId(id: string): string {
+    return id.length <= 16 ? id : id.slice(0, 13);
+  }
+
+  function matchCheckboxLine(line: string): {
+    indent: number;
+    ticked: boolean;
+    text: string;
+  } | null {
+    let indent = 0;
+    for (let i = 0; i < line.length; i++) {
+      if (line[i] === " ") indent += 1;
+      else if (line[i] === "\t") indent += 2;
+      else break;
+    }
+    const trimmed = line.replace(/^[ \t]+/, "");
+    const rest = trimmed.startsWith("- ")
+      ? trimmed.slice(2)
+      : trimmed.startsWith("* ")
+        ? trimmed.slice(2)
+        : null;
+    if (!rest || rest[0] !== "[") return null;
+    const mark = rest[1];
+    if (rest[2] !== "]") return null;
+    if (mark !== " " && mark !== "x" && mark !== "X") return null;
+    const after = rest.slice(3);
+    if (after.length > 0 && after[0] !== " " && after[0] !== "\t") return null;
+    return {
+      indent,
+      ticked: mark === "x" || mark === "X",
+      text: after.trim(),
+    };
+  }
+
+  function isChecklistOnlyHeading(line: string): boolean {
+    const t = line.trim();
+    if (/^#{1,6}\s+\S/.test(t)) return true;
+    return /^(?:\*\*|__)?(?:acceptance\s+criteria|criteria|checklist|definition\s+of\s+done)(?:\*\*|__)?:?$/i.test(
+      t,
+    );
+  }
+
+  function splitIssueBody(body: string | null | undefined): {
+    prose: string;
+    criteria: ParsedCriterion[];
+  } {
+    if (!body) return { prose: "", criteria: [] };
+    const lines = body.replace(/\r\n/g, "\n").split("\n");
+    const criteria: ParsedCriterion[] = [];
+    const kept: (string | null)[] = new Array(lines.length).fill(null);
+    const extractedAt: boolean[] = new Array(lines.length).fill(false);
+
+    let checkboxSeq = 0;
+    let fenceMarker: string | null = null;
+    let i = 0;
+
+    while (i < lines.length) {
+      const line = lines[i];
+      const trimmedStart = line.replace(/^[ \t]+/, "");
+      const fenceMatch = trimmedStart.match(/^(`{3,}|~{3,})/);
+      if (fenceMatch) {
+        const markerChar = fenceMatch[1][0];
+        const markerLen = fenceMatch[1].length;
+        if (!fenceMarker) {
+          fenceMarker = markerChar.repeat(markerLen);
+        } else if (
+          trimmedStart.startsWith(fenceMarker[0].repeat(fenceMarker.length)) &&
+          trimmedStart.slice(fenceMarker.length).trim() === ""
+        ) {
+          fenceMarker = null;
+        }
+        kept[i] = line;
+        i += 1;
+        continue;
+      }
+
+      const cb = matchCheckboxLine(line);
+      if (cb) {
+        checkboxSeq += 1;
+        const idx = checkboxSeq;
+        if (fenceMarker) {
+          kept[i] = line;
+          criteria.push({
+            index: idx,
+            ticked: cb.ticked,
+            markdown: cb.text || "(empty criterion)",
+            depth: 0,
+          });
+          i += 1;
+          continue;
+        }
+
+        extractedAt[i] = true;
+        const subLines: string[] = [];
+        let j = i + 1;
+        while (j < lines.length) {
+          const next = lines[j];
+          if (next.trim() === "") {
+            let k = j + 1;
+            while (k < lines.length && lines[k].trim() === "") k += 1;
+            if (k < lines.length) {
+              const look = lines[k];
+              if (!matchCheckboxLine(look)) {
+                let lookIndent = 0;
+                for (let c = 0; c < look.length; c++) {
+                  if (look[c] === " ") lookIndent += 1;
+                  else if (look[c] === "\t") lookIndent += 2;
+                  else break;
+                }
+                if (lookIndent > cb.indent && !/^[ \t]*(`{3,}|~{3,})/.test(look)) {
+                  subLines.push("");
+                  j += 1;
+                  continue;
+                }
+              }
+            }
+            break;
+          }
+          if (matchCheckboxLine(next)) break;
+          if (/^[ \t]*(`{3,}|~{3,})/.test(next)) break;
+          let nextIndent = 0;
+          for (let c = 0; c < next.length; c++) {
+            if (next[c] === " ") nextIndent += 1;
+            else if (next[c] === "\t") nextIndent += 2;
+            else break;
+          }
+          if (nextIndent > cb.indent) {
+            const stripCols = Math.min(cb.indent + 2, nextIndent);
+            let cols = 0;
+            let cut = 0;
+            while (cut < next.length && cols < stripCols) {
+              cols += next[cut] === "\t" ? 2 : 1;
+              cut += 1;
+            }
+            subLines.push(next.slice(cut));
+            extractedAt[j] = true;
+            j += 1;
+          } else {
+            break;
+          }
+        }
+
+        const md =
+          subLines.length > 0
+            ? `${cb.text}\n${subLines.join("\n")}`
+            : cb.text || "(empty criterion)";
+        criteria.push({
+          index: idx,
+          ticked: cb.ticked,
+          markdown: md,
+          depth: cb.indent >= 2 ? 1 : 0,
+        });
+        i = j;
+        continue;
+      }
+
+      kept[i] = line;
+      i += 1;
+    }
+
+    if (criteria.length === 0) {
+      return { prose: body.trim(), criteria: [] };
+    }
+
+    for (let h = 0; h < lines.length; h++) {
+      const hLine = kept[h];
+      if (hLine === null || !isChecklistOnlyHeading(hLine)) continue;
+      let hadExtracted = false;
+      let hasRemainingContent = false;
+      for (let m = h + 1; m < lines.length; m++) {
+        const mOrig = lines[m];
+        if (kept[m] !== null && /^#{1,6}\s+\S/.test(mOrig.trim())) {
+          break;
+        }
+        if (extractedAt[m]) hadExtracted = true;
+        if (kept[m] !== null && kept[m]!.trim() !== "") {
+          hasRemainingContent = true;
+          break;
+        }
+      }
+      if (hadExtracted && !hasRemainingContent) {
+        kept[h] = null;
+      }
+    }
+
+    const prose = kept
+      .filter((l): l is string => l !== null)
+      .join("\n")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+
+    return { prose, criteria };
+  }
 
   function workflowName(workflowId: string): string {
     return (
@@ -464,6 +739,17 @@
               ev.kind === "plan_reviewed" || ev.kind === "approval_changed",
           ).length
         : 0;
+      const recordedActivity = Array.isArray(projectEvents)
+        ? projectEvents.filter(
+            (ev) =>
+              ev.kind === "claimed" ||
+              ev.kind === "build_started" ||
+              ev.kind === "run_completed" ||
+              ev.kind === "run_canceled" ||
+              ev.kind === "completed" ||
+              ev.kind === "step_completed",
+          ).length
+        : 0;
       const fallbackReview =
         recordedReviews === 0 &&
         (proj.approval_status !== "draft" ||
@@ -471,7 +757,11 @@
           ? 1
           : 0;
       ledgerEntryCount =
-        recordedReviews + fallbackReview + revCount + commentCount;
+        recordedReviews +
+        recordedActivity +
+        fallbackReview +
+        revCount +
+        commentCount;
     } catch (err) {
       if (seq !== projectLoadSeq) return;
       toastError(err instanceof Error ? err.message : String(err));
@@ -518,7 +808,7 @@
     const id = selectedIssueId;
     if (id !== lastTrackedIssueId) {
       lastTrackedIssueId = id;
-      if (id && (projectTab === "spec" || projectTab === "ledger")) {
+      if (id && (projectTab === "spec" || projectTab === "ledger" || projectTab === "runs")) {
         projectTab = "issues";
       }
     }
@@ -557,11 +847,15 @@
     const id = selectedIssueId;
     lastStartedRun = null;
     selectedBlockerId = "";
+    detailTab = "overview";
+    showFullDescription = false;
+    expandedCommentIds = {};
     if (!id) {
       comments = [];
       attachments = [];
       issueLinks = [];
       issueWorkflowRuns = [];
+      issueStandaloneRuns = [];
       return;
     }
     void loadIssueDetail(id);
@@ -737,9 +1031,15 @@
     };
   });
 
-  let selectedIssueCheckboxes = $derived(
-    selectedIssue ? parseCheckboxes(selectedIssue.body) : [],
+  let selectedIssueBodySplit = $derived(
+    selectedIssue ? splitIssueBody(selectedIssue.body) : { prose: "", criteria: [] },
   );
+
+  let selectedIssueMilestones = $derived.by(() => {
+    if (!selectedIssue || !projectDetail) return [];
+    if (selectedIssue.project !== projectDetail.project.id) return [];
+    return [...projectDetail.milestones].sort((a, b) => a.position - b.position);
+  });
 
   function lookupIssue(id: string): Issue | null {
     return (
@@ -762,6 +1062,56 @@
       (l) => l.kind === "blocks" && l.issue === selectedIssue.id,
     );
   });
+
+  let activeBlockerLinks = $derived.by(() =>
+    blockedByLinks.filter((l) => {
+      const dep = lookupIssue(l.issue);
+      return !dep || (dep.state !== "done" && dep.state !== "canceled");
+    }),
+  );
+
+  let selectedIssueUsage = $derived(
+    selectedIssue ? taskUsageMap.get(selectedIssue.id) : undefined,
+  );
+  let selectedIssueProseLines = $derived(
+    selectedIssueBodySplit.prose ? selectedIssueBodySplit.prose.split("\n").length : 0,
+  );
+  let selectedIssueIsLongProse = $derived(
+    selectedIssueProseLines > 22 || selectedIssueBodySplit.prose.length > 1500,
+  );
+  let selectedIssueTickedCount = $derived(
+    selectedIssueBodySplit.criteria.filter((c) => c.ticked).length,
+  );
+  let totalIssueRunsCount = $derived(
+    issueWorkflowRuns.length + issueStandaloneRuns.length,
+  );
+  let totalIssueLinksCount = $derived(
+    blockedByLinks.length + blocksLinks.length + attachments.length,
+  );
+  let latestIssueWfRun = $derived(issueWorkflowRuns[0] ?? null);
+  let latestIssueComment = $derived(
+    comments.length > 0 ? comments[comments.length - 1] : null,
+  );
+
+  function isBlockerUnfinished(issueId: string): boolean {
+    const dep = lookupIssue(issueId);
+    return !dep || (dep.state !== "done" && dep.state !== "canceled");
+  }
+
+  function linkedIssueLabel(issueId: string): string {
+    return lookupIssue(issueId)?.title ?? displayIssueId(issueId);
+  }
+
+  function linkedIssueTooltip(issueId: string, prefix = ""): string {
+    const dep = lookupIssue(issueId);
+    const base = dep ? `${dep.title} (${dep.id})` : issueId;
+    return prefix ? `${prefix}: ${base}` : base;
+  }
+
+  function isVerboseOlderComment(comment: Comment, idx: number, total: number): boolean {
+    if (total <= 1 || idx === total - 1) return false;
+    return comment.body.length > 560 || comment.body.split("\n").length > 11;
+  }
 
   let eligibleBlockers = $derived.by(() => {
     if (!selectedIssue) return [];
@@ -890,15 +1240,6 @@
     showChangesBox = false;
   }
 
-  function toggleChangesBox() {
-    const next = !showChangesBox;
-    showChangesBox = next;
-    if (next) {
-      showEditRepo = false;
-      showEditBuilder = false;
-    }
-  }
-
   async function saveProjectBuilder(event: SubmitEvent, projectId: string) {
     event.preventDefault();
     savingBuilder = true;
@@ -916,19 +1257,22 @@
     savingBuilder = false;
   }
 
-  async function startBuild(projectId: string) {
+  async function startBuild(projectId: string, wholeSpec = false) {
     startingBuild = true;
     await runAction(async () => {
       const res = await api<StartBuildResponse>(
         "POST",
         `/projects/${encodeURIComponent(projectId)}/build`,
-        {},
+        wholeSpec ? { whole_spec: true } : {},
       );
       const issuePart = res.issue ? ` for ${res.issue.id}` : "";
+      const wfPart = res.workflow_run ? ` (${res.workflow_run.id} · ${res.run.id}${issuePart})` : ` (${res.run.id}${issuePart})`;
       if (res.already_queued) {
-        toast(`Build already queued (${res.run.id}${issuePart}).`);
+        toast(`Build already queued${wfPart}.`);
+      } else if (wholeSpec) {
+        toast(`Started whole-spec build${wfPart}.`);
       } else {
-        toast(`Started build (${res.run.id}${issuePart}).`);
+        toast(`Started build${wfPart}.`);
       }
       await refreshAll();
     });
@@ -1038,13 +1382,20 @@
     addingIssue = false;
   }
 
-  async function setIssueState(issueId: string, state: IssueState) {
+  async function patchIssue(
+    issueId: string,
+    patch: { state?: IssueState; priority?: number; milestone?: string | null },
+  ) {
     busyAction = true;
     await runAction(async () => {
-      await api("PATCH", `/issues/${encodeURIComponent(issueId)}`, { state });
+      await api("PATCH", `/issues/${encodeURIComponent(issueId)}`, patch);
       await refreshAll();
     }, selectedIssueId === issueId);
     busyAction = false;
+  }
+
+  async function setIssueState(issueId: string, state: IssueState) {
+    await patchIssue(issueId, { state });
   }
 
   async function toggleIssueArchived(issue: Issue) {
@@ -1162,10 +1513,17 @@
 
   // Context menus
   function openProjectMenu(event: MouseEvent, project: ProjectSummary) {
+    const menuSpecVer =
+      project.id === selectedProjectId
+        ? (loadedSpecVersion ?? project.spec_version ?? 1)
+        : (project.spec_version ?? 1);
+    const hasDiff =
+      menuSpecVer > 1 ||
+      (project.id === selectedProjectId && loadedRevisionCount > 1);
     openContextMenu(event, project.name, [
       {
         label: "Review Spec",
-        hint: `v${project.spec_version ?? 1}`,
+        hint: `v${menuSpecVer}`,
         action: () => {
           selectProject(project.id);
           openPlanSpec("read");
@@ -1173,6 +1531,8 @@
       },
       {
         label: "View Spec Diff",
+        hint: hasDiff ? undefined : "v1 only",
+        disabled: !hasDiff,
         action: () => {
           selectProject(project.id);
           openPlanSpec("diff");
@@ -1201,6 +1561,14 @@
       { sep: true },
       {
         label: "Claim next ready step",
+        hint:
+          project.approval_status !== "approved"
+            ? "needs approval"
+            : project.counts.ready === 0
+              ? "none ready"
+              : String(project.counts.ready),
+        disabled:
+          project.approval_status !== "approved" || project.counts.ready === 0,
         action: () => claimNextReadyStep(project.id),
       },
       {
@@ -1269,7 +1637,8 @@
           },
       {
         label: "Complete step",
-        hint: "check all",
+        hint: issue.state === "done" ? "done" : "check all",
+        disabled: issue.state === "done",
         action: () => completeStep(issue.id),
       },
       { sep: true },
@@ -1349,9 +1718,13 @@
 {/snippet}
 
 <div
-  class="plans-layout"
-  class:spec-focus={Boolean(selectedProjectId) &&
-    (projectTab === "spec" || projectTab === "ledger")}
+  class={[
+    "plans-layout",
+    Boolean(selectedIssue) && "has-detail",
+    Boolean(selectedProjectId) &&
+      (projectTab === "spec" || projectTab === "ledger" || projectTab === "runs") &&
+      "spec-focus",
+  ]}
 >
   <!-- Left Rail -->
   <aside class="plans-rail">
@@ -1501,7 +1874,7 @@
           checked={showArchived}
           onchange={(e) => onToggleShowArchived((e.currentTarget as HTMLInputElement).checked)}
         />
-        Show archived plans
+        Show archived plans &amp; tasks
       </label>
     </div>
   </aside>
@@ -1532,21 +1905,16 @@
                 {approvalLabel(proj.approval_status)}
               </span>
               {#if proj.repo}
-                {@const href = repoHref(proj.repo)}
-                {@const label = `${proj.repo} · ${proj.default_branch || "main"}`}
-                {#if href}
-                  <a
-                    class="pill repo-badge mono"
-                    {href}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    title="Open repository"
-                  >
-                    {label}
-                  </a>
-                {:else}
-                  <span class="pill repo-badge mono">{label}</span>
-                {/if}
+                {@const label = `${repoBasename(proj.repo)} · ${proj.default_branch || "main"}`}
+                <button
+                  type="button"
+                  class="pill repo-badge repo-pill-btn mono"
+                  aria-expanded={showEditRepo}
+                  title={`${proj.repo} · ${proj.default_branch || "main"} (click to edit repository)`}
+                  onclick={() => openEditRepo(proj.repo, proj.default_branch)}
+                >
+                  {label}
+                </button>
               {/if}
               {#if proj.archived_at}
                 <span class="pill archived">archived</span>
@@ -1555,7 +1923,7 @@
 
             <div class="plan-util-actions">
               {#if proj.approval_status !== "approved"}
-                {#if specVer > 1 || loadedRevisionCount > 1}
+                {#if projectTab !== "spec" && (specVer > 1 || loadedRevisionCount > 1)}
                   <button
                     type="button"
                     class="small"
@@ -1591,15 +1959,6 @@
                   >
                     {specVer > 1 || loadedRevisionCount > 1 ? "View Diff" : "View Spec"}
                   </button>
-                {:else}
-                  <button
-                    type="button"
-                    class="small"
-                    onclick={() =>
-                      (specMode = specMode === "diff" ? "read" : "diff")}
-                  >
-                    {specMode === "diff" ? "Read & Comment" : "View Diff"}
-                  </button>
                 {/if}
                 <button
                   type="button"
@@ -1607,17 +1966,22 @@
                   disabled={startingBuild ||
                     Boolean(activeBuildRun) ||
                     !proj.repo?.trim() ||
-                    !builderInfo.isConfigured}
+                    !builderInfo.isConfigured ||
+                    (selectedProjectIssues.length > 0 && selectedProjectReadyCount === 0)}
                   title={activeBuildRun
                     ? `Build run ${activeBuildRun.id} is already ${activeBuildRun.status}`
                     : !proj.repo?.trim()
                       ? "Set a repository (+ Repo) on this plan before starting a build."
                       : !builderInfo.isConfigured
                         ? "Assign a builder profile on this plan or mark a default build profile in Settings."
-                        : builderInfo.label
-                          ? `Start build with ${builderInfo.label}`
-                          : "Start build"}
-                  onclick={() => void startBuild(proj.id)}
+                        : selectedProjectIssues.length > 0 && selectedProjectReadyCount === 0
+                          ? "No ready tasks left (tasks are in progress, blocked, or done). Use 'Build entire spec' to run a direct spec build."
+                          : builderInfo.label
+                            ? selectedProjectIssues.length > 0
+                              ? `Start next ready task with ${builderInfo.label}`
+                              : `Start build with ${builderInfo.label}`
+                            : "Start build"}
+                  onclick={() => void startBuild(proj.id, false)}
                 >
                   {startingBuild
                     ? "Starting…"
@@ -1625,17 +1989,47 @@
                       ? activeBuildRun.status === "running"
                         ? "Building…"
                         : "Build queued"
-                      : "Start build"}
+                      : selectedProjectIssues.length > 0
+                        ? "Start next task"
+                        : "Start build"}
                 </button>
+                {#if selectedProjectIssues.length > 0 && !activeBuildRun}
+                  <button
+                    type="button"
+                    class="small"
+                    disabled={startingBuild ||
+                      !proj.repo?.trim() ||
+                      !builderInfo.isConfigured}
+                    title={!proj.repo?.trim()
+                      ? "Set a repository (+ Repo) on this plan before building."
+                      : !builderInfo.isConfigured
+                        ? "Assign a builder profile on this plan or mark a default build profile in Settings."
+                        : "Run a single-shot build for the entire spec directly (instructs the agent to check off open sub-issues as it goes)."}
+                    onclick={() => {
+                      const openCount = selectedProjectIssues.filter(
+                        (i) => i.state !== "done" && i.state !== "canceled",
+                      ).length;
+                      const msg =
+                        openCount > 0
+                          ? `Build the entire spec for "${proj.name}" directly?\n\nThis skips per-task workflow gates and runs a single-shot build that instructs the agent to check off ${openCount} open sub-issue${openCount === 1 ? "" : "s"} as it goes.`
+                          : `Run a direct whole-spec build for "${proj.name}"?`;
+                      if (window.confirm(msg)) {
+                        void startBuild(proj.id, true);
+                      }
+                    }}
+                  >
+                    Build entire spec
+                  </button>
+                {/if}
               {/if}
             </div>
           </div>
 
-          {#if proj.summary}
+          {#if proj.summary && projectTab === "issues"}
             <p class="plan-summary" style="margin-top: 6px;">{proj.summary}</p>
           {/if}
 
-          {#if planCostRollup}
+          {#if planCostRollup && (planCostRollup.totalTokens > 0 || planCostRollup.totalCost > 0)}
             <div class="plan-cost-rollup" aria-label="Plan token and cost rollup">
               <div class="cost-rollup-totals">
                 <span class="cost-rollup-label">Tokens</span>
@@ -1898,6 +2292,27 @@
                 </span>
               {/if}
             </button>
+
+            <button
+              type="button"
+              class={["plan-tab", projectTab === "runs" && "active"]}
+              role="tab"
+              aria-selected={projectTab === "runs"}
+              onclick={() => {
+                projectTab = "runs";
+                void loadQueueRuns();
+              }}
+            >
+              <svg class="plan-tab-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polygon points="5 3 19 12 5 21 5 3" />
+              </svg>
+              <span>Runs</span>
+              {#if projectRuns.length > 0}
+                <span class="tab-badge mono" title="{projectRuns.length} plan & task runs">
+                  {projectRuns.length}
+                </span>
+              {/if}
+            </button>
           </div>
 
           <div class="plan-subnav-actions">
@@ -1909,22 +2324,14 @@
             >
               {builderInfo.label ? `Builder: ${builderInfo.label}` : "+ Builder"}
             </button>
-            <button
-              type="button"
-              class="ghost small"
-              aria-expanded={showEditRepo}
-              onclick={() => openEditRepo(proj.repo, proj.default_branch)}
-            >
-              {proj.repo ? "Repo" : "+ Repo"}
-            </button>
-            {#if proj.approval_status === "approved"}
+            {#if !proj.repo}
               <button
                 type="button"
                 class="ghost small"
-                disabled={submittingApproval}
-                onclick={toggleChangesBox}
+                aria-expanded={showEditRepo}
+                onclick={() => openEditRepo(proj.repo, proj.default_branch)}
               >
-                Request changes
+                + Repo
               </button>
             {/if}
             <button
@@ -1968,6 +2375,85 @@
             loadedRevisionCount = meta.revisionCount;
           }}
         />
+      {:else if projectTab === "runs"}
+        <div class="panel stack" style="gap: 10px;">
+          <div class="between">
+            <div>
+              <h3 style="margin: 0; font-size: 14.5px;">Plan &amp; Task Runs</h3>
+              <p class="meta" style="margin: 2px 0 0; font-size: 12px;">
+                All queued, running, and completed runs for {proj.id} — both plan-level and task-level.
+              </p>
+            </div>
+            <button type="button" class="small" onclick={() => void loadQueueRuns()}>
+              Refresh
+            </button>
+          </div>
+
+          {#if projectRuns.length === 0}
+            <p class="meta" style="margin: 6px 0;">No runs recorded for this plan yet.</p>
+          {:else}
+            <div class="plan-runs-list">
+              {#each projectRuns as run (run.id)}
+                <div class="plan-run-row">
+                  <div class="plan-run-main">
+                    <div class="row" style="gap: 8px; flex-wrap: wrap; align-items: center;">
+                      <strong class="mono" style="font-size: 12px;">{run.id}</strong>
+                      <span class={["pill", run.status === "completed" ? "ok" : run.status === "failed" ? "bad" : run.status === "running" ? "info" : run.status === "canceled" ? "canceled" : ""]}>
+                        {run.status}
+                      </span>
+                      {#if run.outcome && run.outcome !== run.status}
+                        <span class="pill">{run.outcome}</span>
+                      {/if}
+                      {#if run.issue_id}
+                        <button
+                          type="button"
+                          class="ghost small"
+                          style="padding: 1px 6px; font-size: 11px;"
+                          title={`Open ${run.issue_id}`}
+                          onclick={() => {
+                            projectTab = "issues";
+                            onSelectIssue(run.issue_id!);
+                          }}
+                        >
+                          <span class="mono">{run.issue_id}</span>{issueTitleById(run.issue_id) ? ` · ${issueTitleById(run.issue_id)}` : ""}
+                        </button>
+                      {:else}
+                        <span class="pill" style="font-size: 10.5px;">Plan · {formatTriggerLabel(run.trigger_kind)}</span>
+                      {/if}
+                      {#if run.workflow_run_id}
+                        <button
+                          type="button"
+                          class="ghost small mono"
+                          style="padding: 1px 6px; font-size: 11px;"
+                          onclick={() => onOpenWorkflowRun(run.workflow_run_id!)}
+                        >
+                          View DAG →
+                        </button>
+                      {/if}
+                      <span class="meta mono" style="font-size: 11px;">{run.agent_name}</span>
+                      <span class="meta" style="font-size: 11px;">{formatTime(run.started_at ?? run.created_at)}</span>
+                    </div>
+                    {#if run.error}
+                      <div class="plan-run-err mono">{run.error}</div>
+                    {:else if run.prompt}
+                      <div class="plan-run-prompt">{run.prompt.split("\n")[0]}</div>
+                    {/if}
+                  </div>
+                  {#if run.status === "queued" || run.status === "running"}
+                    <button
+                      type="button"
+                      class="danger small"
+                      disabled={cancelingRunId === run.id}
+                      onclick={() => void cancelPlanRun(run.id)}
+                    >
+                      {cancelingRunId === run.id ? "Canceling…" : "Cancel"}
+                    </button>
+                  {/if}
+                </div>
+              {/each}
+            </div>
+          {/if}
+        </div>
       {:else}
       <!-- Quick Add Issue in Project -->
       <div class="between" style="margin: 0 0 12px;">
@@ -2112,6 +2598,9 @@
           type="button"
           class="small"
           disabled={doneCountInScope === 0}
+          title={doneCountInScope === 0
+            ? "No done tasks to archive"
+            : `Archive ${doneCountInScope} done task${doneCountInScope === 1 ? "" : "s"}`}
           onclick={() => archiveDoneIssues(null)}
         >
           Archive done ({doneCountInScope})
@@ -2191,407 +2680,931 @@
   </main>
 
   <!-- Sticky Detail Column (Issues mode only) -->
-  {#if !(selectedProjectId && (projectTab === "spec" || projectTab === "ledger"))}
+  {#if !(selectedProjectId && (projectTab === "spec" || projectTab === "ledger" || projectTab === "runs"))}
   <aside class="plans-detail-col">
     <div class="detail-sticky">
       {#if selectedIssue}
-        {@const u = taskUsageMap.get(selectedIssue.id)}
-        <div class="panel detail-clean-card">
-          <div class="detail-meta-bar">
-            <div class="row" style="gap: 8px;">
-              <span class="meta mono" style="font-weight: 600;">{selectedIssue.id.slice(0, 8)}</span>
-              <span class="pill {selectedIssue.state}">{stateLabel(selectedIssue.state)}</span>
-              {#if selectedIssue.archived_at}
-                <span class="pill archived">archived</span>
-              {/if}
+        <div class="panel task-detail-card">
+          <!-- Tight Header -->
+          <div class="task-detail-header">
+            <div class="task-detail-eyebrow">
+              <div class="task-eyebrow-left">
+                <button
+                  type="button"
+                  class="task-id-btn mono"
+                  title="Click to copy Task ID ({selectedIssue.id})"
+                  onclick={() => void copyText(selectedIssue!.id, "Task ID")}
+                >
+                  {displayIssueId(selectedIssue.id)}
+                </button>
+                {#if activeBlockerLinks.length > 0}
+                  <button
+                    type="button"
+                    class="pill blocked task-pill-btn"
+                    title="View blocking dependencies"
+                    onclick={() => (detailTab = "links")}
+                  >
+                    Blocked ({activeBlockerLinks.length})
+                  </button>
+                {/if}
+                {#if hasActiveIssueRun}
+                  <button
+                    type="button"
+                    class="pill running task-pill-btn"
+                    title="View active run"
+                    onclick={() => (detailTab = "runs")}
+                  >
+                    Running
+                  </button>
+                {/if}
+                {#if selectedIssue.archived_at}
+                  <span class="pill archived">archived</span>
+                {/if}
+              </div>
+
+              <div class="task-eyebrow-right">
+                {#if selectedIssueUsage && (selectedIssueUsage.tokens > 0 || selectedIssueUsage.cost > 0)}
+                  <span
+                    class="meta mono"
+                    title="{selectedIssueUsage.runs} run{selectedIssueUsage.runs === 1 ? '' : 's'}"
+                  >
+                    {formatTokens(selectedIssueUsage.tokens)} tok · {formatCost(selectedIssueUsage.cost)}
+                  </span>
+                {/if}
+                <button
+                  type="button"
+                  class="ghost small task-icon-btn"
+                  title="Copy task link"
+                  aria-label="Copy task link"
+                  onclick={() =>
+                    void copyText(
+                      routeUrl({
+                        tab: "plans",
+                        projectId: selectedIssue!.project ?? null,
+                        issueId: selectedIssue!.id,
+                        workflowId: null,
+                        workflowRunId: null,
+                      }),
+                      "link",
+                    )}
+                >
+                  <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+                    <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+                  </svg>
+                </button>
+                <button
+                  type="button"
+                  class="ghost small task-icon-btn"
+                  aria-label="Close task detail"
+                  title="Close"
+                  onclick={() => onSelectIssue(null)}
+                >
+                  ×
+                </button>
+              </div>
             </div>
-            <div class="row" style="gap: 8px;">
-              {#if u && (u.tokens > 0 || u.cost > 0)}
-                <span class="meta mono">{formatTokens(u.tokens)} tok · {formatCost(u.cost)}</span>
-              {/if}
-              <span class="meta mono">{leaseText(selectedIssue, nowSec)}</span>
-              <button
-                type="button"
-                class="ghost small"
-                aria-label="Close task detail"
-                style="padding: 2px 6px;"
-                onclick={() => onSelectIssue(null)}
+
+            <h3 class="detail-title">{selectedIssue.title}</h3>
+
+            <div class="task-controls-row">
+              <div class="task-select-wrap" title="Task status">
+                <span class="issue-dot {selectedIssue.state}" aria-hidden="true"></span>
+                <select
+                  class="task-compact-select state"
+                  aria-label="Task status"
+                  value={selectedIssue.state}
+                  disabled={busyAction}
+                  onchange={(e) =>
+                    void setIssueState(
+                      selectedIssue!.id,
+                      (e.currentTarget as HTMLSelectElement).value as IssueState,
+                    )}
+                >
+                  {#each ALL_STATES as st (st)}
+                    <option value={st}>{stateLabel(st)}</option>
+                  {/each}
+                </select>
+              </div>
+
+              <select
+                class="task-compact-select mono"
+                aria-label="Task priority"
+                title="Priority"
+                value={String(selectedIssue.priority)}
+                disabled={busyAction}
+                onchange={(e) => {
+                  const next = Number.parseInt(
+                    (e.currentTarget as HTMLSelectElement).value,
+                    10,
+                  );
+                  if (Number.isFinite(next)) {
+                    void patchIssue(selectedIssue!.id, { priority: next });
+                  }
+                }}
               >
-                ×
-              </button>
+                {#if ![0, 1, 2, 3].includes(selectedIssue.priority)}
+                  <option value={String(selectedIssue.priority)}>P{selectedIssue.priority}</option>
+                {/if}
+                <option value="0">P0</option>
+                <option value="1">P1</option>
+                <option value="2">P2</option>
+                <option value="3">P3</option>
+              </select>
+
+              {#if selectedIssueMilestones.length > 0}
+                <select
+                  class="task-compact-select milestone"
+                  aria-label="Task milestone"
+                  title="Milestone"
+                  value={selectedIssue.milestone ?? ""}
+                  disabled={busyAction}
+                  onchange={(e) => {
+                    const raw = (e.currentTarget as HTMLSelectElement).value;
+                    void patchIssue(selectedIssue!.id, {
+                      milestone: raw || null,
+                    });
+                  }}
+                >
+                  <option value="">No milestone</option>
+                  {#each selectedIssueMilestones as ms (ms.id)}
+                    <option value={ms.id}>{ms.name}</option>
+                  {/each}
+                </select>
+              {/if}
+
+              <span class="spacer"></span>
+
+              {#if selectedIssue.state !== "done"}
+                <button
+                  type="button"
+                  class="ok small task-primary-btn"
+                  disabled={busyAction}
+                  title="Check all criteria and mark step complete"
+                  onclick={() => void completeStep(selectedIssue!.id)}
+                >
+                  ✓ Mark done
+                </button>
+              {:else}
+                <button
+                  type="button"
+                  class="small"
+                  disabled={busyAction}
+                  onclick={() => void setIssueState(selectedIssue!.id, "todo")}
+                >
+                  Reopen
+                </button>
+              {/if}
             </div>
           </div>
 
-          <h3 class="detail-title">{selectedIssue.title}</h3>
+          <!-- Compact Section Tabs -->
+          <div class="task-subnav" role="tablist" aria-label="Task sections">
+            <button
+              type="button"
+              role="tab"
+              class={["task-tab", detailTab === "overview" && "active"]}
+              aria-selected={detailTab === "overview"}
+              onclick={() => (detailTab = "overview")}
+            >
+              <span>Overview</span>
+              {#if selectedIssueBodySplit.criteria.length > 0}
+                <span
+                  class={[
+                    "tab-badge",
+                    "mono",
+                    selectedIssueTickedCount === selectedIssueBodySplit.criteria.length && "ok",
+                  ]}
+                >
+                  {selectedIssueTickedCount}/{selectedIssueBodySplit.criteria.length}
+                </span>
+              {/if}
+            </button>
 
-          {#if selectedIssue.body}
-            <div class="detail-body"><MarkdownBody source={selectedIssue.body} /></div>
-          {/if}
+            <button
+              type="button"
+              role="tab"
+              class={["task-tab", detailTab === "comments" && "active"]}
+              aria-selected={detailTab === "comments"}
+              onclick={() => (detailTab = "comments")}
+            >
+              <span>Activity</span>
+              {#if comments.length > 0}
+                <span class="tab-badge mono">{comments.length}</span>
+              {/if}
+            </button>
 
-          <details class="fold detail-controls-fold">
-            <summary>Actions &amp; Lease</summary>
-            <div class="row" style="gap: 8px; margin-top: 8px;">
-              <select
-                aria-label="Task state"
-                value={selectedIssue.state}
-                disabled={busyAction}
-                onchange={(e) =>
-                  setIssueState(
-                    selectedIssue!.id,
-                    (e.currentTarget as HTMLSelectElement).value as IssueState,
-                  )}
-              >
-                {#each ALL_STATES as st (st)}
-                  <option value={st}>{stateLabel(st)}</option>
-                {/each}
-              </select>
-              <button
-                type="button"
-                class="small"
-                disabled={busyAction}
-                onclick={() => leaseAction(selectedIssue!.id, "claim")}
-              >
-                Claim
-              </button>
-              <button
-                type="button"
-                class="small"
-                disabled={busyAction || !selectedIssue.claimed_by}
-                onclick={() => leaseAction(selectedIssue!.id, "renew")}
-              >
-                Renew
-              </button>
-              <button
-                type="button"
-                class="small"
-                disabled={busyAction}
-                onclick={() => toggleIssueArchived(selectedIssue!)}
-              >
-                {selectedIssue.archived_at ? "Unarchive" : "Archive"}
-              </button>
-              <button
-                type="button"
-                class="small danger"
-                disabled={busyAction || !selectedIssue.claimed_by}
-                onclick={() => leaseAction(selectedIssue!.id, "release")}
-              >
-                Release
-              </button>
-              <button
-                type="button"
-                class="ok small"
-                disabled={busyAction}
-                onclick={() => completeStep(selectedIssue!.id)}
-              >
-                Mark done
-              </button>
-            </div>
-          </details>
+            <button
+              type="button"
+              role="tab"
+              class={["task-tab", detailTab === "runs" && "active"]}
+              aria-selected={detailTab === "runs"}
+              onclick={() => (detailTab = "runs")}
+            >
+              <span>Runs</span>
+              {#if hasActiveIssueRun}
+                <span class="task-live-dot" aria-hidden="true"></span>
+              {/if}
+              {#if totalIssueRunsCount > 0}
+                <span class="tab-badge mono">{totalIssueRunsCount}</span>
+              {/if}
+            </button>
 
-          <!-- Runs & Workflows -->
-          <div class="section-divider">
-            <h2>Runs ({issueWorkflowRuns.length + issueStandaloneRuns.length})</h2>
-            {#if loadingDetail && issueWorkflowRuns.length === 0 && issueStandaloneRuns.length === 0}
-              <p class="meta">Loading…</p>
-            {:else if issueWorkflowRuns.length === 0 && issueStandaloneRuns.length === 0}
-              <p class="meta" style="margin: 0 0 8px;">No runs on this task yet.</p>
-            {:else}
-              <div class="stack" style="gap: 6px; margin-bottom: 8px;">
-                {#each issueWorkflowRuns as run (run.id)}
-                  <div
-                    class="run-item between"
-                    style="margin-bottom: 0; padding: 7px 10px; gap: 8px;"
-                  >
-                    <div class="row" style="gap: 6px; min-width: 0; flex: 1;">
-                      <span class="pill {run.status}">{run.status}</span>
-                      <span style="font-weight: 600; font-size: 12.5px;">
-                        {workflowName(run.workflow_id)}
-                      </span>
-                      <span class="meta mono">Loop {run.loop_count}</span>
-                      <span class="meta mono">{formatCost(run.total_cost_usd)}</span>
+            <button
+              type="button"
+              role="tab"
+              class={["task-tab", detailTab === "links" && "active"]}
+              aria-selected={detailTab === "links"}
+              onclick={() => (detailTab = "links")}
+            >
+              <span>Links</span>
+              {#if totalIssueLinksCount > 0}
+                <span
+                  class={[
+                    "tab-badge",
+                    "mono",
+                    activeBlockerLinks.length > 0 && "warn",
+                  ]}
+                >
+                  {totalIssueLinksCount}
+                </span>
+              {/if}
+            </button>
+          </div>
+
+          <!-- Tab Content -->
+          <div class="task-tab-panel">
+            {#if detailTab === "overview"}
+              <div class="task-overview-grid">
+                <!-- Primary Content: Description & Acceptance Criteria -->
+                <div class="task-overview-main">
+                  {#if selectedIssueBodySplit.prose}
+                    <div
+                      class={[
+                        "task-prose-wrap",
+                        selectedIssueIsLongProse && !showFullDescription && "clamped",
+                      ]}
+                    >
+                      <div class="detail-body">
+                        <MarkdownBody source={selectedIssueBodySplit.prose} />
+                      </div>
                     </div>
+                    {#if selectedIssueIsLongProse}
+                      <button
+                        type="button"
+                        class="ghost small task-expand-btn"
+                        onclick={() => (showFullDescription = !showFullDescription)}
+                      >
+                        {showFullDescription
+                          ? "Collapse description"
+                          : `Show full description (${selectedIssueProseLines} lines)`}
+                      </button>
+                    {/if}
+                  {:else if selectedIssueBodySplit.criteria.length === 0}
+                    <p class="meta" style="margin: 0;">
+                      No description or acceptance criteria yet.
+                    </p>
+                  {/if}
+
+                  {#if selectedIssueBodySplit.criteria.length > 0}
+                    <section
+                      class={[
+                        "task-criteria-section",
+                        Boolean(selectedIssueBodySplit.prose) && "with-top-gap",
+                      ]}
+                    >
+                      <div class="task-criteria-head">
+                        <h2>Acceptance Criteria</h2>
+                        <div class="task-criteria-progress">
+                          <div class="task-criteria-bar" aria-hidden="true">
+                            <div
+                              class="task-criteria-fill"
+                              style:width="{Math.round((selectedIssueTickedCount / selectedIssueBodySplit.criteria.length) * 100)}%"
+                            ></div>
+                          </div>
+                          <span
+                            class={[
+                              "mono",
+                              "task-criteria-count",
+                              selectedIssueTickedCount === selectedIssueBodySplit.criteria.length &&
+                                "complete",
+                            ]}
+                          >
+                            {selectedIssueTickedCount}/{selectedIssueBodySplit.criteria.length}
+                          </span>
+                        </div>
+                      </div>
+                      <div class="criteria-group">
+                        {#each selectedIssueBodySplit.criteria as item (item.index)}
+                          <div
+                            class={[
+                              "criteria-row",
+                              item.ticked && "ticked",
+                              item.depth > 0 && "nested",
+                              busyCheckIndex === item.index && "busy",
+                            ]}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={item.ticked}
+                              disabled={busyCheckIndex === item.index}
+                              aria-label="Criterion {item.index}"
+                              onchange={() =>
+                                void toggleCheckbox(
+                                  selectedIssue!,
+                                  item.index,
+                                  item.ticked,
+                                )}
+                            />
+                            <!-- svelte-ignore a11y_click_events_have_key_events -->
+                            <!-- svelte-ignore a11y_no_static_element_interactions -->
+                            <div
+                              class="criteria-body"
+                              onclick={(e) => {
+                                if (busyCheckIndex === item.index) return;
+                                if ((e.target as HTMLElement).closest("a")) return;
+                                void toggleCheckbox(
+                                  selectedIssue!,
+                                  item.index,
+                                  item.ticked,
+                                );
+                              }}
+                            >
+                              <MarkdownBody source={item.markdown} />
+                            </div>
+                          </div>
+                        {/each}
+                      </div>
+                    </section>
+                  {/if}
+
+                  {#if selectedIssue.verification}
+                    <div class="task-verification-strip">
+                      <span class="task-prop-label">Verification</span>
+                      <span class="mono">{selectedIssue.verification}</span>
+                    </div>
+                  {/if}
+
+                  {#if latestIssueComment}
+                    <button
+                      type="button"
+                      class="task-latest-comment"
+                      onclick={() => (detailTab = "comments")}
+                    >
+                      <span class="task-latest-who">{latestIssueComment.agent}:</span>
+                      <span class="task-latest-preview">
+                        {compactNotePreview(latestIssueComment.body)}
+                      </span>
+                      <span class="task-latest-more">
+                        {comments.length > 1 ? `All ${comments.length} →` : "View →"}
+                      </span>
+                    </button>
+                  {/if}
+                </div>
+
+                <!-- Compact Properties & Actions Sidebar -->
+                <aside class="task-overview-rail" aria-label="Task properties">
+                  <!-- Lease -->
+                  <div class="task-prop-block">
+                    <div class="between" style="gap: 4px;">
+                      <span class="task-prop-label">Lease</span>
+                      <div class="row" style="gap: 4px;">
+                        {#if !selectedIssue.claimed_by}
+                          <button
+                            type="button"
+                            class="task-micro-btn"
+                            disabled={busyAction || Boolean(selectedIssue.claimed_by)}
+                            title={busyAction
+                              ? "Action in progress…"
+                              : "Claim lease on this task"}
+                            onclick={() => void leaseAction(selectedIssue!.id, "claim")}
+                          >
+                            Claim
+                          </button>
+                        {:else}
+                          <button
+                            type="button"
+                            class="task-micro-btn"
+                            disabled={busyAction}
+                            title={busyAction
+                              ? "Action in progress…"
+                              : "Renew lease on this task"}
+                            onclick={() => void leaseAction(selectedIssue!.id, "renew")}
+                          >
+                            Renew
+                          </button>
+                          <button
+                            type="button"
+                            class="task-micro-btn danger"
+                            disabled={busyAction}
+                            title={busyAction
+                              ? "Action in progress…"
+                              : "Release lease on this task"}
+                            onclick={() => void leaseAction(selectedIssue!.id, "release")}
+                          >
+                            Release
+                          </button>
+                        {/if}
+                      </div>
+                    </div>
+                    <div class="meta mono task-prop-val">
+                      {leaseText(selectedIssue, nowSec)}
+                    </div>
+                  </div>
+
+                  <!-- Workflow / Run quick launcher -->
+                  {#if workflows.length > 0 || latestIssueWfRun}
+                    <div class="task-prop-block">
+                      <div class="between" style="gap: 4px;">
+                        <span class="task-prop-label">Workflow</span>
+                        {#if totalIssueRunsCount > 0}
+                          <button
+                            type="button"
+                            class="task-link-btn"
+                            onclick={() => (detailTab = "runs")}
+                          >
+                            {totalIssueRunsCount} run{totalIssueRunsCount === 1 ? "" : "s"} →
+                          </button>
+                        {/if}
+                      </div>
+                      {#if latestIssueWfRun}
+                        <div class="between" style="gap: 6px;">
+                          <span class="pill {latestIssueWfRun.status}">{latestIssueWfRun.status}</span>
+                          <button
+                            type="button"
+                            class="pill info dag-jump-pill"
+                            onclick={() => onOpenWorkflowRun(latestIssueWfRun!.id)}
+                          >
+                            DAG →
+                          </button>
+                        </div>
+                      {/if}
+                      {#if workflows.length > 0 && !hasActiveIssueRun}
+                        <form
+                          class="task-mini-wf-form"
+                          onsubmit={(e) => {
+                            e.preventDefault();
+                            void startWorkflowOnIssue(selectedIssue!.id);
+                          }}
+                        >
+                          <select
+                            aria-label="Run workflow"
+                            class="task-compact-select"
+                            bind:value={selectedWorkflowId}
+                            disabled={startingWorkflow}
+                          >
+                            {#each workflows as wf (wf.workflow.id)}
+                              <option value={wf.workflow.id}>{wf.workflow.name}</option>
+                            {/each}
+                          </select>
+                          <button
+                            type="submit"
+                            class="small"
+                            disabled={startingWorkflow || !selectedWorkflowId}
+                          >
+                            {startingWorkflow ? "…" : "Run"}
+                          </button>
+                        </form>
+                      {/if}
+                    </div>
+                  {/if}
+
+                  <!-- Dependencies glance -->
+                  <div class="task-prop-block">
+                    <div class="between" style="gap: 4px;">
+                      <span class="task-prop-label">Dependencies</span>
+                      <button
+                        type="button"
+                        class="task-link-btn"
+                        onclick={() => (detailTab = "links")}
+                      >
+                        {blockedByLinks.length + blocksLinks.length > 0 ? "Edit" : "+ Add"}
+                      </button>
+                    </div>
+                    {#if blockedByLinks.length === 0 && blocksLinks.length === 0}
+                      <span class="meta">None</span>
+                    {:else}
+                      <div class="dep-chips">
+                        {#each blockedByLinks as link (`${link.issue}:${link.other}`)}
+                          <span
+                            class={[
+                              "dep-chip",
+                              isBlockerUnfinished(link.issue) && "blocked",
+                            ]}
+                          >
+                            <button
+                              type="button"
+                              class="dep-chip-link"
+                              title={linkedIssueTooltip(link.issue, "Blocked by")}
+                              onclick={() => onSelectIssue(link.issue)}
+                            >
+                              ← {linkedIssueLabel(link.issue)}
+                            </button>
+                          </span>
+                        {/each}
+                        {#each blocksLinks as link (`${link.issue}:${link.other}`)}
+                          <span class="dep-chip">
+                            <button
+                              type="button"
+                              class="dep-chip-link"
+                              title={linkedIssueTooltip(link.other, "Blocks")}
+                              onclick={() => onSelectIssue(link.other)}
+                            >
+                              → {linkedIssueLabel(link.other)}
+                            </button>
+                          </span>
+                        {/each}
+                      </div>
+                    {/if}
+                  </div>
+
+                  {#if selectedIssue.labels.length > 0}
+                    <div class="task-prop-block">
+                      <span class="task-prop-label">Labels</span>
+                      <div class="row" style="gap: 4px;">
+                        {#each selectedIssue.labels as lbl (lbl)}
+                          <span class="pill">{lbl}</span>
+                        {/each}
+                      </div>
+                    </div>
+                  {/if}
+
+                  {#if attachments.length > 0}
+                    <div class="task-prop-block">
+                      <div class="between">
+                        <span class="task-prop-label">Attachments</span>
+                        <button
+                          type="button"
+                          class="task-link-btn"
+                          onclick={() => (detailTab = "links")}
+                        >
+                          {attachments.length} linked →
+                        </button>
+                      </div>
+                    </div>
+                  {/if}
+
+                  <div class="task-prop-footer">
+                    <span class="meta" title="Last updated">
+                      {formatTime(selectedIssue.updated_at)}
+                    </span>
+                    <button
+                      type="button"
+                      class="task-micro-btn"
+                      disabled={busyAction}
+                      onclick={() => void toggleIssueArchived(selectedIssue!)}
+                    >
+                      {selectedIssue.archived_at ? "Unarchive" : "Archive"}
+                    </button>
+                  </div>
+                </aside>
+              </div>
+
+            {:else if detailTab === "comments"}
+              <!-- Activity / Comments Tab -->
+              <div class="stack" style="gap: 10px;">
+                {#if loadingDetail && comments.length === 0}
+                  <p class="meta" style="margin: 0;">Loading comments…</p>
+                {:else if comments.length === 0}
+                  <p class="meta" style="margin: 0;">No comments on this task yet.</p>
+                {:else}
+                  <div class="task-comment-list">
+                    {#each comments as comment, idx (comment.id)}
+                      <div class="task-comment-item">
+                        <div class="task-comment-head">
+                          <strong class="task-comment-author">{comment.agent}</strong>
+                          <span class="meta">{formatTime(comment.created_at)}</span>
+                        </div>
+                        <div
+                          class={[
+                            "task-comment-body",
+                            isVerboseOlderComment(comment, idx, comments.length) &&
+                              !expandedCommentIds[comment.id] &&
+                              "clamped",
+                          ]}
+                        >
+                          <MarkdownBody source={comment.body} />
+                        </div>
+                        {#if isVerboseOlderComment(comment, idx, comments.length)}
+                          <button
+                            type="button"
+                            class="ghost small task-expand-btn"
+                            onclick={() =>
+                              (expandedCommentIds = {
+                                ...expandedCommentIds,
+                                [comment.id]: !expandedCommentIds[comment.id],
+                              })}
+                          >
+                            {expandedCommentIds[comment.id] ? "Show less" : "Show full comment"}
+                          </button>
+                        {/if}
+                      </div>
+                    {/each}
+                  </div>
+                {/if}
+
+                <form class="task-comment-form" onsubmit={postComment}>
+                  <textarea
+                    placeholder="Leave a comment or handoff note…"
+                    bind:value={newComment}
+                    rows="2"
+                  ></textarea>
+                  <div class="between">
+                    <span class="meta">Markdown supported</span>
+                    <button
+                      type="submit"
+                      class="primary small"
+                      disabled={postingComment || !newComment.trim()}
+                      title={postingComment
+                        ? "Posting comment…"
+                        : !newComment.trim()
+                          ? "Write a comment first"
+                          : "Post comment"}
+                    >
+                      {postingComment ? "Posting…" : "Post comment"}
+                    </button>
+                  </div>
+                </form>
+              </div>
+
+            {:else if detailTab === "runs"}
+              <!-- Runs & Workflows Tab -->
+              <div class="stack" style="gap: 10px;">
+                {#if workflows.length > 0 && !hasActiveIssueRun}
+                  <form
+                    class="row"
+                    style="gap: 6px;"
+                    onsubmit={(e) => {
+                      e.preventDefault();
+                      void startWorkflowOnIssue(selectedIssue!.id);
+                    }}
+                  >
+                    <select
+                      aria-label="Run workflow"
+                      bind:value={selectedWorkflowId}
+                      disabled={startingWorkflow}
+                      style="flex: 1; min-width: 140px;"
+                    >
+                      {#each workflows as wf (wf.workflow.id)}
+                        <option value={wf.workflow.id}>{wf.workflow.name}</option>
+                      {/each}
+                    </select>
+                    <button
+                      type="submit"
+                      class="ok small"
+                      disabled={startingWorkflow || !selectedWorkflowId}
+                    >
+                      {startingWorkflow ? "Starting…" : "Start workflow"}
+                    </button>
+                  </form>
+                {/if}
+
+                {#if lastStartedRun && lastStartedRun.issue_id === selectedIssue.id}
+                  <div class="row meta" style="gap: 6px;">
+                    <span>
+                      Started
+                      <strong style="color: var(--text);">
+                        {workflowName(lastStartedRun.workflow_id)}
+                      </strong>
+                    </span>
                     <button
                       type="button"
                       class="pill info dag-jump-pill"
-                      onclick={() => onOpenWorkflowRun(run.id)}
+                      onclick={() => onOpenWorkflowRun(lastStartedRun!.id)}
                     >
                       View DAG →
                     </button>
                   </div>
-                {/each}
-                {#each issueStandaloneRuns as run (run.id)}
-                  <div
-                    class="run-item between"
-                    style="margin-bottom: 0; padding: 7px 10px; gap: 8px;"
-                  >
-                    <div class="row" style="gap: 6px; min-width: 0; flex: 1;">
-                      <span class="pill {run.status}">{run.outcome || run.status}</span>
-                      <span class="mono" style="font-weight: 600; font-size: 12.5px;">
-                        {run.id}
-                      </span>
-                      <span class="meta mono">{run.trigger_kind}</span>
-                      <span class="meta mono">{run.agent_name}</span>
-                    </div>
-                    <span class="meta mono">{formatTime(run.finished_at || run.started_at || run.created_at)}</span>
+                {/if}
+
+                {#if loadingDetail && totalIssueRunsCount === 0}
+                  <p class="meta" style="margin: 0;">Loading runs…</p>
+                {:else if totalIssueRunsCount === 0}
+                  <p class="meta" style="margin: 0;">No runs recorded on this task yet.</p>
+                {:else}
+                  <div class="task-runs-group">
+                    {#each issueWorkflowRuns as run (run.id)}
+                      <div class="task-run-row">
+                        <div class="row" style="gap: 6px; min-width: 0; flex: 1;">
+                          <span class="pill {run.status}">{run.status}</span>
+                          <span style="font-weight: 600; font-size: 12.5px;">
+                            {workflowName(run.workflow_id)}
+                          </span>
+                          <span class="meta mono">Loop {run.loop_count}</span>
+                          <span class="meta mono">{formatCost(run.total_cost_usd)}</span>
+                          <span class="meta">{formatTime(run.started_at)}</span>
+                        </div>
+                        <button
+                          type="button"
+                          class="pill info dag-jump-pill"
+                          onclick={() => onOpenWorkflowRun(run.id)}
+                        >
+                          View DAG →
+                        </button>
+                      </div>
+                    {/each}
+                    {#each issueStandaloneRuns as run (run.id)}
+                      <div class="task-run-row">
+                        <div class="row" style="gap: 6px; min-width: 0; flex: 1;">
+                          <span class="pill {run.status}">{run.status}</span>
+                          {#if run.outcome && run.outcome !== run.status}
+                            <span class="pill">{run.outcome}</span>
+                          {/if}
+                          <span class="mono" style="font-weight: 600; font-size: 12px;">
+                            {run.id}
+                          </span>
+                          <span class="meta">{formatTriggerLabel(run.trigger_kind)}</span>
+                          <span class="meta mono">{run.agent_name}</span>
+                          {#if (run.cost_usd ?? 0) > 0}
+                            <span class="meta mono">{formatCost(run.cost_usd)}</span>
+                          {/if}
+                        </div>
+                        <div class="row" style="gap: 6px;">
+                          <span class="meta mono">
+                            {formatTime(run.finished_at || run.started_at || run.created_at)}
+                          </span>
+                          {#if run.status === "queued" || run.status === "running"}
+                            <button
+                              type="button"
+                              class="danger small"
+                              disabled={cancelingRunId === run.id}
+                              onclick={() => void cancelPlanRun(run.id)}
+                            >
+                              {cancelingRunId === run.id ? "…" : "Cancel"}
+                            </button>
+                          {/if}
+                        </div>
+                      </div>
+                    {/each}
                   </div>
-                {/each}
+                {/if}
               </div>
-            {/if}
 
-            {#if workflows.length > 0 && !hasActiveIssueRun}
-              <form
-                class="row"
-                style="gap: 6px; margin-top: 6px;"
-                onsubmit={(e) => {
-                  e.preventDefault();
-                  void startWorkflowOnIssue(selectedIssue!.id);
-                }}
-              >
-                <select
-                  aria-label="Run workflow"
-                  bind:value={selectedWorkflowId}
-                  disabled={startingWorkflow}
-                  style="flex: 1; min-width: 140px;"
-                >
-                  {#each workflows as wf (wf.workflow.id)}
-                    <option value={wf.workflow.id}>{wf.workflow.name}</option>
-                  {/each}
-                </select>
-                <button
-                  type="submit"
-                  class="ok small"
-                  disabled={startingWorkflow || !selectedWorkflowId}
-                >
-                  {startingWorkflow ? "Starting…" : "Start"}
-                </button>
-              </form>
-            {/if}
+            {:else if detailTab === "links"}
+              <!-- Dependencies & Attachments Tab -->
+              <div class="stack" style="gap: 14px;">
+                <section class="stack" style="gap: 8px;">
+                  <h2 style="margin: 0;">
+                    Dependencies ({blockedByLinks.length + blocksLinks.length})
+                  </h2>
+                  {#if loadingDetail && issueLinks.length === 0}
+                    <p class="meta" style="margin: 0;">Loading…</p>
+                  {:else}
+                    <div class="grid-2" style="align-items: start;">
+                      <div class="dep-group">
+                        <div class="dep-label">Blocked by</div>
+                        {#if blockedByLinks.length === 0}
+                          <span class="meta">None</span>
+                        {:else}
+                          <div class="dep-chips">
+                            {#each blockedByLinks as link (`${link.issue}:${link.other}`)}
+                              <span
+                                class={[
+                                  "dep-chip",
+                                  isBlockerUnfinished(link.issue) && "blocked",
+                                ]}
+                              >
+                                <button
+                                  type="button"
+                                  class="dep-chip-link"
+                                  title={linkedIssueTooltip(link.issue)}
+                                  onclick={() => onSelectIssue(link.issue)}
+                                >
+                                  {linkedIssueLabel(link.issue)}
+                                </button>
+                                <button
+                                  type="button"
+                                  class="dep-chip-remove"
+                                  aria-label="Remove blocker {linkedIssueLabel(link.issue)}"
+                                  disabled={busyLink}
+                                  onclick={() =>
+                                    void removeBlocksLink(link.issue, selectedIssue!.id)}
+                                >
+                                  ×
+                                </button>
+                              </span>
+                            {/each}
+                          </div>
+                        {/if}
+                      </div>
 
-            {#if lastStartedRun && lastStartedRun.issue_id === selectedIssue.id}
-              <div class="row meta" style="gap: 6px; margin-top: 6px;">
-                <span>
-                  Started
-                  <strong style="color: var(--text);">
-                    {workflowName(lastStartedRun.workflow_id)}
-                  </strong>
-                </span>
-                <button
-                  type="button"
-                  class="pill info dag-jump-pill"
-                  onclick={() => onOpenWorkflowRun(lastStartedRun!.id)}
-                >
-                  View DAG →
-                </button>
-              </div>
-            {/if}
-          </div>
+                      <div class="dep-group">
+                        <div class="dep-label">Blocks</div>
+                        {#if blocksLinks.length === 0}
+                          <span class="meta">None</span>
+                        {:else}
+                          <div class="dep-chips">
+                            {#each blocksLinks as link (`${link.issue}:${link.other}`)}
+                              <span class="dep-chip">
+                                <button
+                                  type="button"
+                                  class="dep-chip-link"
+                                  title={linkedIssueTooltip(link.other)}
+                                  onclick={() => onSelectIssue(link.other)}
+                                >
+                                  {linkedIssueLabel(link.other)}
+                                </button>
+                                <button
+                                  type="button"
+                                  class="dep-chip-remove"
+                                  aria-label="Remove dependent {linkedIssueLabel(link.other)}"
+                                  disabled={busyLink}
+                                  onclick={() =>
+                                    void removeBlocksLink(selectedIssue!.id, link.other)}
+                                >
+                                  ×
+                                </button>
+                              </span>
+                            {/each}
+                          </div>
+                        {/if}
+                      </div>
+                    </div>
+                  {/if}
 
-          <!-- Acceptance Criteria -->
-          {#if selectedIssueCheckboxes.length > 0}
-            <div class="section-divider">
-              <h2>
-                Acceptance Criteria ({selectedIssueCheckboxes.filter((b) => b.ticked).length}/{selectedIssueCheckboxes.length})
-              </h2>
-              <div class="checklist">
-                {#each selectedIssueCheckboxes as box (box.index)}
-                  <label class="check-item" class:ticked={box.ticked}>
+                  <form class="row" style="gap: 6px;" onsubmit={addBlocker}>
+                    <select
+                      aria-label="Add blocker task"
+                      bind:value={selectedBlockerId}
+                      disabled={busyLink || eligibleBlockers.length === 0}
+                      title={busyLink
+                        ? "Updating dependencies…"
+                        : eligibleBlockers.length === 0
+                          ? "No eligible tasks to add as blocker"
+                          : "Choose a blocking task"}
+                      style="flex: 1; min-width: 140px;"
+                    >
+                      <option value="">+ Add blocker…</option>
+                      {#each eligibleBlockers as candidate (candidate.id)}
+                        <option value={candidate.id}>
+                          {candidate.title} ({displayIssueId(candidate.id)})
+                        </option>
+                      {/each}
+                    </select>
+                    <button
+                      type="submit"
+                      class="small"
+                      disabled={busyLink || !selectedBlockerId}
+                      title={busyLink
+                        ? "Updating dependencies…"
+                        : !selectedBlockerId
+                          ? "Select a blocking task first"
+                          : "Add selected task as a blocker"}
+                    >
+                      Add
+                    </button>
+                  </form>
+                </section>
+
+                <section class="task-links-divider stack" style="gap: 8px;">
+                  <h2 style="margin: 0;">Attachments ({attachments.length})</h2>
+                  {#if loadingDetail && attachments.length === 0}
+                    <p class="meta" style="margin: 0;">Loading…</p>
+                  {:else if attachments.length > 0}
+                    <div class="stack" style="gap: 5px;">
+                      {#each attachments as att (att.id)}
+                        <div class="attachment-item">
+                          {#if safeUrl(att.url)}
+                            <a href={safeUrl(att.url)} target="_blank" rel="noopener noreferrer">
+                              {att.label || att.url}
+                            </a>
+                          {:else}
+                            <span class="meta" title="Unsafe URL scheme blocked">
+                              {att.label || att.url}
+                            </span>
+                          {/if}
+                          <span class="meta">{att.added_by}</span>
+                        </div>
+                      {/each}
+                    </div>
+                  {/if}
+                  <form class="row" style="gap: 6px;" onsubmit={addAttachment}>
                     <input
-                      type="checkbox"
-                      checked={box.ticked}
-                      disabled={busyCheckIndex === box.index}
-                      onchange={() =>
-                        toggleCheckbox(selectedIssue!, box.index, box.ticked)}
+                      type="url"
+                      required
+                      placeholder="https://..."
+                      bind:value={newAttachUrl}
+                      style="flex: 1.4; min-width: 130px;"
                     />
-                    <span>{box.text}</span>
-                  </label>
-                {/each}
-              </div>
-            </div>
-          {/if}
-
-          <!-- Dependencies (Blocked by / Blocks) -->
-          <div class="section-divider">
-            <h2>
-              Dependencies ({blockedByLinks.length + blocksLinks.length})
-            </h2>
-            {#if loadingDetail && issueLinks.length === 0}
-              <p class="meta">Loading…</p>
-            {:else}
-              <div class="stack" style="gap: 8px; margin-bottom: 8px;">
-                <div class="dep-group">
-                  <div class="dep-label">Blocked by</div>
-                  {#if blockedByLinks.length === 0}
-                    <span class="meta">None</span>
-                  {:else}
-                    <div class="dep-chips">
-                      {#each blockedByLinks as link (`${link.issue}:${link.other}`)}
-                        {@const dep = lookupIssue(link.issue)}
-                        <span class="dep-chip blocked">
-                          <button
-                            type="button"
-                            class="dep-chip-link"
-                            title={dep ? `${dep.title} (${dep.id})` : link.issue}
-                            onclick={() => onSelectIssue(link.issue)}
-                          >
-                            {dep ? dep.title : link.issue.slice(0, 8)}
-                          </button>
-                          <button
-                            type="button"
-                            class="dep-chip-remove"
-                            aria-label="Remove blocker {dep ? dep.title : link.issue}"
-                            disabled={busyLink}
-                            onclick={() =>
-                              void removeBlocksLink(link.issue, selectedIssue!.id)}
-                          >
-                            ×
-                          </button>
-                        </span>
-                      {/each}
-                    </div>
-                  {/if}
-                </div>
-
-                <div class="dep-group">
-                  <div class="dep-label">Blocks</div>
-                  {#if blocksLinks.length === 0}
-                    <span class="meta">None</span>
-                  {:else}
-                    <div class="dep-chips">
-                      {#each blocksLinks as link (`${link.issue}:${link.other}`)}
-                        {@const dep = lookupIssue(link.other)}
-                        <span class="dep-chip">
-                          <button
-                            type="button"
-                            class="dep-chip-link"
-                            title={dep ? `${dep.title} (${dep.id})` : link.other}
-                            onclick={() => onSelectIssue(link.other)}
-                          >
-                            {dep ? dep.title : link.other.slice(0, 8)}
-                          </button>
-                          <button
-                            type="button"
-                            class="dep-chip-remove"
-                            aria-label="Remove dependent {dep ? dep.title : link.other}"
-                            disabled={busyLink}
-                            onclick={() =>
-                              void removeBlocksLink(selectedIssue!.id, link.other)}
-                          >
-                            ×
-                          </button>
-                        </span>
-                      {/each}
-                    </div>
-                  {/if}
-                </div>
+                    <input
+                      type="text"
+                      placeholder="Label"
+                      bind:value={newAttachLabel}
+                      style="flex: 1; min-width: 80px;"
+                    />
+                    <button type="submit" class="small" disabled={addingAttachment}>
+                      Attach
+                    </button>
+                  </form>
+                </section>
               </div>
             {/if}
-
-            <form class="row" style="gap: 6px;" onsubmit={addBlocker}>
-              <select
-                aria-label="Add blocker task"
-                bind:value={selectedBlockerId}
-                disabled={busyLink || eligibleBlockers.length === 0}
-                style="flex: 1; min-width: 140px;"
-              >
-                <option value="">+ Add blocker…</option>
-                {#each eligibleBlockers as candidate (candidate.id)}
-                  <option value={candidate.id}>
-                    {candidate.title} ({candidate.id.slice(0, 8)})
-                  </option>
-                {/each}
-              </select>
-              <button
-                type="submit"
-                class="small"
-                disabled={busyLink || !selectedBlockerId}
-              >
-                Add
-              </button>
-            </form>
-          </div>
-
-          <!-- Attachments -->
-          <div class="section-divider">
-            <h2>Attachments ({attachments.length})</h2>
-            {#if loadingDetail && attachments.length === 0}
-              <p class="meta">Loading…</p>
-            {:else if attachments.length > 0}
-              <div class="stack" style="gap: 5px; margin-bottom: 8px;">
-                {#each attachments as att (att.id)}
-                  {@const href = safeUrl(att.url)}
-                  <div class="attachment-item">
-                    {#if href}
-                      <a {href} target="_blank" rel="noopener noreferrer">
-                        {att.label || att.url}
-                      </a>
-                    {:else}
-                      <span class="meta" title="Unsafe URL scheme blocked">
-                        {att.label || att.url}
-                      </span>
-                    {/if}
-                    <span class="meta">{att.added_by}</span>
-                  </div>
-                {/each}
-              </div>
-            {/if}
-            <form class="stack" style="gap: 6px;" onsubmit={addAttachment}>
-              <div class="row" style="gap: 6px;">
-                <input
-                  type="url"
-                  required
-                  placeholder="https://..."
-                  bind:value={newAttachUrl}
-                  style="flex: 1.4; min-width: 140px;"
-                />
-                <input
-                  type="text"
-                  placeholder="Label"
-                  bind:value={newAttachLabel}
-                  style="flex: 1; min-width: 90px;"
-                />
-                <button type="submit" class="small" disabled={addingAttachment}>
-                  Attach
-                </button>
-              </div>
-            </form>
-          </div>
-
-          <!-- Comments -->
-          <div class="section-divider">
-            <h2>Comments ({comments.length})</h2>
-            {#if loadingDetail && comments.length === 0}
-              <p class="meta">Loading…</p>
-            {:else if comments.length === 0}
-              <p class="meta">No comments yet.</p>
-            {:else}
-              {#each comments as comment (comment.id)}
-                <div class="comment">
-                  <div class="between">
-                    <strong style="font-size: 12.5px;">{comment.agent}</strong>
-                    <span class="meta">{formatTime(comment.created_at)}</span>
-                  </div>
-                  <div class="comment-body"><MarkdownBody source={comment.body} /></div>
-                </div>
-              {/each}
-            {/if}
-            <form class="stack" style="margin-top: 8px; gap: 6px;" onsubmit={postComment}>
-              <textarea
-                placeholder="Leave a comment…"
-                bind:value={newComment}
-                style="min-height: 60px;"
-              ></textarea>
-              <div class="row">
-                <button type="submit" class="primary small" disabled={postingComment}>
-                  {postingComment ? "Posting…" : "Post comment"}
-                </button>
-              </div>
-            </form>
           </div>
         </div>
       {:else}
         <div class="panel">
           <p class="meta" style="margin: 0;">
-            Select a task to view details, acceptance criteria, leases, attachments, and comments.
+            Select a task to view its description, acceptance criteria, runs, links, and activity.
           </p>
         </div>
       {/if}
@@ -2601,6 +3614,15 @@
 </div>
 
 <style>
+  button.repo-pill-btn {
+    cursor: pointer;
+    box-shadow: none;
+    font-weight: 500;
+  }
+  button.repo-pill-btn:hover:not(:disabled) {
+    border-color: var(--border-strong);
+    background: var(--surface-hover);
+  }
   .plan-note-compact {
     display: flex;
     align-items: center;
@@ -2687,9 +3709,9 @@
     line-height: 1.4;
   }
   .dep-chip.blocked {
-    background: var(--bad-bg);
-    border-color: var(--bad-border);
-    color: var(--bad-text);
+    background: var(--danger-bg);
+    border-color: var(--danger-border);
+    color: var(--danger-text);
   }
   .dep-chip-link {
     border: 0;
@@ -2725,5 +3747,590 @@
     opacity: 1;
     background: var(--surface-hover);
     border-color: transparent;
+  }
+  .plan-runs-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .plan-run-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 9px 12px;
+    border-radius: 8px;
+    background: var(--surface-muted, #f1efe9);
+    border: 1px solid var(--border, rgba(23, 23, 26, 0.09));
+  }
+  .plan-run-main {
+    min-width: 0;
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .plan-run-prompt {
+    font-size: 12px;
+    color: var(--text-secondary, #484951);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .plan-run-err {
+    font-size: 11.5px;
+    color: var(--danger-text, #b8221e);
+    word-break: break-word;
+  }
+
+  /* Compact Task Detail Layout */
+  @media (min-width: 1240px) {
+    .plans-layout.has-detail:not(.spec-focus) {
+      grid-template-columns: 256px minmax(290px, 0.88fr) minmax(420px, 1.28fr);
+    }
+  }
+
+  .task-detail-card {
+    padding: 0;
+    overflow: hidden;
+    border-color: var(--border-strong);
+    container-type: inline-size;
+  }
+  .task-detail-header {
+    padding: 11px 14px 10px;
+  }
+  .task-detail-eyebrow {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 5px;
+  }
+  .task-eyebrow-left,
+  .task-eyebrow-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  button.task-id-btn {
+    padding: 1px 6px;
+    border-radius: 5px;
+    border: 1px solid var(--border);
+    background: var(--surface-muted);
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 600;
+    box-shadow: none;
+  }
+  button.task-id-btn:hover:not(:disabled) {
+    color: var(--text);
+    background: var(--surface-hover);
+    border-color: var(--border-strong);
+  }
+  button.task-pill-btn {
+    cursor: pointer;
+    box-shadow: none;
+  }
+  button.task-icon-btn {
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    font-size: 15px;
+    line-height: 1;
+    border-radius: 6px;
+  }
+  .task-detail-header .detail-title {
+    font-size: 15.5px;
+    line-height: 1.28;
+    margin: 0 0 9px;
+  }
+  .task-controls-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .task-select-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding-left: 8px;
+    background: var(--surface-muted);
+    border: 1px solid var(--border-strong);
+    border-radius: 6px;
+    transition: border-color 140ms var(--ease-out), background-color 140ms var(--ease-out);
+  }
+  .task-select-wrap:focus-within {
+    border-color: var(--running-border);
+    box-shadow: 0 0 0 2px var(--running-glow);
+  }
+  select.task-compact-select {
+    height: 26px;
+    padding: 2px 7px;
+    border-radius: 6px;
+    font-size: 12px;
+    font-weight: 500;
+    background: var(--surface-muted);
+    border: 1px solid var(--border-strong);
+    color: var(--text);
+  }
+  select.task-compact-select.state {
+    border: 0;
+    background: transparent;
+    padding-left: 0;
+    font-weight: 600;
+  }
+  select.task-compact-select.state:focus {
+    box-shadow: none;
+  }
+  select.task-compact-select.milestone {
+    max-width: 170px;
+    text-overflow: ellipsis;
+  }
+  button.task-primary-btn {
+    height: 26px;
+    padding: 2px 10px;
+    font-weight: 600;
+  }
+
+  /* Task Subnav Tabs */
+  .task-subnav {
+    display: flex;
+    align-items: stretch;
+    gap: 2px;
+    padding: 0 10px;
+    background: var(--subnav-bg);
+    border-top: 1px solid var(--border);
+    border-bottom: 1px solid var(--border);
+    overflow-x: auto;
+  }
+  button.task-tab {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 7px 11px;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+    color: var(--text-secondary);
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  button.task-tab:hover:not(:disabled) {
+    color: var(--text);
+    background: var(--surface-hover);
+  }
+  button.task-tab:active:not(:disabled) {
+    transform: none;
+  }
+  button.task-tab::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 2.5px;
+    background: transparent;
+    transition: background-color 140ms var(--ease-out);
+  }
+  button.task-tab.active {
+    color: var(--text);
+    background: var(--surface);
+  }
+  button.task-tab.active::after {
+    background: var(--brand);
+  }
+  button.task-tab.active .tab-badge {
+    background: var(--tab-badge-active-bg);
+    color: var(--tab-badge-active-fg);
+  }
+  .tab-badge.ok,
+  button.task-tab.active .tab-badge.ok {
+    background: var(--ok-bg);
+    color: var(--ok-text);
+  }
+  .tab-badge.warn,
+  button.task-tab.active .tab-badge.warn {
+    background: var(--warn-bg);
+    color: var(--warn-text);
+  }
+  .task-live-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--info-text);
+    box-shadow: 0 0 0 2px var(--info-bg);
+    flex: none;
+  }
+
+  .task-tab-panel {
+    padding: 13px 14px 14px;
+  }
+
+  /* Responsive Overview Two-Column Grid */
+  .task-overview-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+    align-items: start;
+  }
+  @container (min-width: 600px) {
+    .task-overview-grid {
+      grid-template-columns: minmax(0, 1fr) 196px;
+      gap: 16px;
+    }
+  }
+
+  .task-overview-main {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .task-overview-main .detail-body {
+    margin: 0;
+  }
+  .task-overview-main .detail-body :global(.md-pre) {
+    max-height: 220px;
+    overflow: auto;
+  }
+  .task-prose-wrap.clamped {
+    position: relative;
+    max-height: 250px;
+    overflow: hidden;
+  }
+  .task-prose-wrap.clamped::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 44px;
+    background: linear-gradient(to bottom, transparent, var(--surface));
+    pointer-events: none;
+  }
+  button.task-expand-btn {
+    align-self: flex-start;
+    margin-top: 4px;
+    padding: 2px 7px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--info-text);
+  }
+
+  /* Compact Acceptance Criteria Group */
+  .task-criteria-section.with-top-gap {
+    margin-top: 12px;
+    padding-top: 11px;
+    border-top: 1px solid var(--border);
+  }
+  .task-criteria-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 7px;
+  }
+  .task-criteria-head h2 {
+    margin: 0;
+  }
+  .task-criteria-progress {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .task-criteria-bar {
+    width: 64px;
+    height: 5px;
+    border-radius: 999px;
+    background: var(--surface-pill);
+    overflow: hidden;
+  }
+  .task-criteria-fill {
+    height: 100%;
+    background: var(--ok-text);
+    border-radius: 999px;
+    transition: width 180ms var(--ease-out);
+  }
+  .task-criteria-count {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-muted);
+  }
+  .task-criteria-count.complete {
+    color: var(--ok-text);
+  }
+  .criteria-group {
+    border: 1px solid var(--border-strong);
+    border-radius: 8px;
+    background: var(--surface);
+    overflow: hidden;
+  }
+  .criteria-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--border);
+    transition: background-color 120ms var(--ease-out);
+  }
+  .criteria-row:last-child {
+    border-bottom: 0;
+  }
+  .criteria-row:hover {
+    background: var(--surface-muted);
+  }
+  .criteria-row.nested {
+    padding-left: 24px;
+  }
+  .criteria-row.busy {
+    opacity: 0.6;
+  }
+  .criteria-row > input[type="checkbox"] {
+    margin-top: 2.5px;
+    flex: none;
+  }
+  .criteria-body {
+    flex: 1;
+    min-width: 0;
+    cursor: pointer;
+  }
+  .criteria-body :global(.md-flow) {
+    gap: 3px;
+    font-size: 12.5px;
+    line-height: 1.42;
+  }
+  .criteria-row.ticked .criteria-body :global(.md-flow) {
+    color: var(--text-muted);
+    text-decoration: line-through;
+  }
+
+  .task-verification-strip {
+    margin-top: 10px;
+    padding: 6px 9px;
+    border-radius: 7px;
+    background: var(--surface-muted);
+    border: 1px solid var(--border);
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 12px;
+  }
+
+  button.task-latest-comment {
+    margin-top: 10px;
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 9px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--subnav-bg);
+    box-shadow: none;
+    font-size: 12px;
+    text-align: left;
+    min-width: 0;
+  }
+  button.task-latest-comment:hover:not(:disabled) {
+    background: var(--surface-hover);
+    border-color: var(--border-strong);
+  }
+  .task-latest-who {
+    font-weight: 600;
+    color: var(--text);
+    flex: none;
+  }
+  .task-latest-preview {
+    flex: 1;
+    min-width: 0;
+    color: var(--text-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .task-latest-more {
+    flex: none;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--info-text);
+  }
+
+  /* Overview Properties Sidebar */
+  .task-overview-rail {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+    gap: 8px;
+    padding: 9px 10px;
+    border-radius: 8px;
+    background: var(--subnav-bg);
+    border: 1px solid var(--border);
+  }
+  @container (min-width: 600px) {
+    .task-overview-rail {
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+  }
+  .task-prop-block {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+  @container (min-width: 600px) {
+    .task-prop-block + .task-prop-block {
+      padding-top: 8px;
+      border-top: 1px solid var(--border);
+    }
+  }
+  .task-prop-label {
+    font-size: 10.5px;
+    font-weight: 650;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-muted);
+  }
+  .task-prop-val {
+    font-size: 11.5px;
+    line-height: 1.35;
+    word-break: break-word;
+  }
+  button.task-micro-btn {
+    padding: 1.5px 6px;
+    font-size: 11px;
+    border-radius: 5px;
+    box-shadow: none;
+    background: var(--surface);
+  }
+  button.task-micro-btn.danger {
+    color: var(--danger-text);
+    border-color: var(--danger-border);
+  }
+  button.task-link-btn {
+    padding: 0 3px;
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--info-text);
+  }
+  button.task-link-btn:hover:not(:disabled) {
+    text-decoration: underline;
+    background: transparent;
+  }
+  .task-mini-wf-form {
+    display: flex;
+    gap: 4px;
+    align-items: center;
+    margin-top: 2px;
+  }
+  .task-mini-wf-form select {
+    flex: 1;
+    min-width: 0;
+    background: var(--surface);
+  }
+  .task-prop-footer {
+    grid-column: 1 / -1;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding-top: 7px;
+    border-top: 1px solid var(--border);
+  }
+
+  /* Activity / Comments Tab */
+  .task-comment-list {
+    display: flex;
+    flex-direction: column;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--surface);
+    overflow: hidden;
+  }
+  .task-comment-item {
+    padding: 9px 11px;
+    border-bottom: 1px solid var(--border);
+  }
+  .task-comment-item:last-child {
+    border-bottom: 0;
+  }
+  .task-comment-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 4px;
+  }
+  .task-comment-author {
+    font-size: 12px;
+    font-weight: 650;
+    color: var(--text);
+  }
+  .task-comment-body :global(.md-flow) {
+    gap: 6px;
+    font-size: 12.5px;
+    line-height: 1.48;
+  }
+  .task-comment-body :global(.md-pre) {
+    max-height: 200px;
+    overflow: auto;
+  }
+  .task-comment-body.clamped {
+    position: relative;
+    max-height: 128px;
+    overflow: hidden;
+  }
+  .task-comment-body.clamped::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 36px;
+    background: linear-gradient(to bottom, transparent, var(--surface));
+    pointer-events: none;
+  }
+  .task-comment-form {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .task-comment-form textarea {
+    min-height: 52px;
+    font-size: 12.5px;
+  }
+
+  /* Runs Tab & Links Tab */
+  .task-runs-group {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--surface);
+    overflow: hidden;
+  }
+  .task-run-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 10px;
+    border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
+  }
+  .task-run-row:last-child {
+    border-bottom: 0;
+  }
+  .task-links-divider {
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
   }
 </style>

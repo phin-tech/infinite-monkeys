@@ -20,6 +20,7 @@ export type InlineNode =
   | { type: "code"; text: string }
   | { type: "bold"; children: InlineNode[] }
   | { type: "italic"; children: InlineNode[] }
+  | { type: "strike"; children: InlineNode[] }
   | { type: "link"; text: InlineNode[]; href: string };
 
 export interface ListItemNode {
@@ -32,6 +33,7 @@ export interface ListItemNode {
 interface BlockMeta {
   id: string;
   lineStart: number;
+  lineEnd: number;
   heading: string | null;
   rawText: string;
 }
@@ -165,8 +167,7 @@ function convertPhrasing(nodes: PhrasingContent[]): InlineNode[] {
         out.push({ type: "italic", children: convertPhrasing(node.children) });
         break;
       case "delete":
-        // Preserve deleted text visibly until dedicated strikethrough styling is added.
-        out.push({ type: "text", text: `~~${plainText(convertPhrasing(node.children))}~~` });
+        out.push({ type: "strike", children: convertPhrasing(node.children) });
         break;
       case "link": {
         const href = sanitizeLinkHref(node.url);
@@ -256,6 +257,7 @@ export function parseMarkdown(source: string): BlockNode[] {
 
   for (const node of tree.children as RootContent[]) {
     const lineStart = node.position?.start.line ?? 1;
+    const lineEnd = node.position?.end.line ?? lineStart;
 
     switch (node.type) {
       case "heading": {
@@ -266,6 +268,7 @@ export function parseMarkdown(source: string): BlockNode[] {
           type: "heading",
           id: nextId(lineStart),
           lineStart,
+          lineEnd,
           heading: raw,
           level: node.depth,
           children,
@@ -283,6 +286,7 @@ export function parseMarkdown(source: string): BlockNode[] {
               type: "image",
               id: nextId(lineStart),
               lineStart,
+              lineEnd,
               heading: currentHeading,
               alt: (img.alt ?? "").trim(),
               src: safeSrc,
@@ -296,6 +300,7 @@ export function parseMarkdown(source: string): BlockNode[] {
           type: "paragraph",
           id: nextId(lineStart),
           lineStart,
+          lineEnd,
           heading: currentHeading,
           children,
           rawText: truncateQuote(plainText(children)),
@@ -307,6 +312,7 @@ export function parseMarkdown(source: string): BlockNode[] {
           type: "code",
           id: nextId(lineStart),
           lineStart,
+          lineEnd,
           heading: currentHeading,
           lang: node.lang ?? "",
           code: node.value,
@@ -320,6 +326,7 @@ export function parseMarkdown(source: string): BlockNode[] {
           type: "blockquote",
           id: nextId(lineStart),
           lineStart,
+          lineEnd,
           heading: currentHeading,
           children,
           rawText: truncateQuote(plainText(children)),
@@ -331,6 +338,7 @@ export function parseMarkdown(source: string): BlockNode[] {
           type: "hr",
           id: nextId(lineStart),
           lineStart,
+          lineEnd,
           heading: currentHeading,
           rawText: "---",
         });
@@ -343,6 +351,7 @@ export function parseMarkdown(source: string): BlockNode[] {
           ordered: Boolean(node.ordered),
           id: nextId(lineStart),
           lineStart,
+          lineEnd,
           heading: currentHeading,
           items,
           rawText: truncateQuote(items.map((it) => it.rawText).join("; ")),
@@ -361,6 +370,7 @@ export function parseMarkdown(source: string): BlockNode[] {
           type: "table",
           id: nextId(lineStart),
           lineStart,
+          lineEnd,
           heading: currentHeading,
           headers,
           rows,
@@ -374,6 +384,7 @@ export function parseMarkdown(source: string): BlockNode[] {
           type: "paragraph",
           id: nextId(lineStart),
           lineStart,
+          lineEnd,
           heading: currentHeading,
           children: [{ type: "text", text: node.value }],
           rawText: truncateQuote(node.value),

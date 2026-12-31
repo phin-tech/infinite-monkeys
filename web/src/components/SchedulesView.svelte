@@ -118,16 +118,17 @@
     schedules.filter((s) => s.enabled).length,
   );
   let enabledWebhooksCount = $derived(webhooks.filter((w) => w.enabled).length);
-  let totalTriggersCount = $derived(schedules.length + webhooks.length);
+  let totalTriggersCount = $derived(
+    isLocal ? schedules.length : schedules.length + webhooks.length,
+  );
   let enabledTriggersCount = $derived(
-    enabledSchedulesCount + enabledWebhooksCount,
+    isLocal
+      ? enabledSchedulesCount
+      : enabledSchedulesCount + enabledWebhooksCount,
   );
 
   let activeRunsCount = $derived(
     runs.filter((r) => r.status === "queued" || r.status === "running").length,
-  );
-  let completedRunsCount = $derived(
-    runs.filter((r) => r.status === "completed").length,
   );
   let failedRunsCount = $derived(
     runs.filter((r) => r.status === "failed").length,
@@ -203,16 +204,6 @@
     }
   }
 
-  function openComposer(kind: "schedule" | "webhook"): void {
-    if (kind === "schedule") {
-      if (activeSection === "webhooks") activeSection = "schedules";
-      showNewSchedule = true;
-    } else {
-      if (activeSection === "schedules") activeSection = "webhooks";
-      showNewWebhook = true;
-    }
-  }
-
   function toggleComposer(kind: "schedule" | "webhook"): void {
     if (kind === "schedule") {
       if (!showNewSchedule && activeSection === "webhooks") {
@@ -220,6 +211,7 @@
       }
       showNewSchedule = !showNewSchedule;
     } else {
+      if (isLocal) return;
       if (!showNewWebhook && activeSection === "schedules") {
         activeSection = "webhooks";
       }
@@ -522,21 +514,13 @@
         <span class="pill num">{totalTriggersCount}</span>
       </div>
       <div class="meta" style="margin-top: 2px;">
-        {schedules.length} schedule{schedules.length === 1 ? "" : "s"} · {webhooks.length} webhook{webhooks.length === 1 ? "" : "s"}
+        {schedules.length} schedule{schedules.length === 1 ? "" : "s"}{#if !isLocal} · {webhooks.length} webhook{webhooks.length === 1 ? "" : "s"}{/if}
       </div>
     </button>
 
     <div class="section-divider">
       <div class="between" style="margin-bottom: 8px;">
         <h2 style="margin: 0;">Schedules ({schedules.length})</h2>
-        <button
-          type="button"
-          class="ghost small"
-          style="padding: 2px 7px; font-size: 11.5px;"
-          onclick={() => openComposer("schedule")}
-        >
-          + New
-        </button>
       </div>
 
       {#if schedules.length === 0}
@@ -598,18 +582,14 @@
 
     <div class="section-divider">
       <div class="between" style="margin-bottom: 8px;">
-        <h2 style="margin: 0;">Webhooks ({webhooks.length})</h2>
-        <button
-          type="button"
-          class="ghost small"
-          style="padding: 2px 7px; font-size: 11.5px;"
-          onclick={() => openComposer("webhook")}
-        >
-          + New
-        </button>
+        <h2 style="margin: 0;">Webhooks ({isLocal ? "local" : webhooks.length})</h2>
       </div>
 
-      {#if webhooks.length === 0}
+      {#if isLocal}
+        <p class="meta" style="margin: 4px 2px 6px; font-size: 11.5px;">
+          Disabled in local mode — external services cannot reach localhost.
+        </p>
+      {:else if webhooks.length === 0}
         <p class="meta" style="margin: 4px 2px 6px; font-size: 11.5px;">
           No webhooks configured
         </p>
@@ -652,28 +632,6 @@
       {/if}
     </div>
 
-    <div class="section-divider stack" style="gap: 6px;">
-      <button
-        type="button"
-        class="small"
-        style="width: 100%;"
-        onclick={() => toggleComposer("schedule")}
-      >
-        {showNewSchedule ? "Close New Schedule" : "+ New Schedule"}
-      </button>
-      <button
-        type="button"
-        class="small"
-        style="width: 100%;"
-        disabled={isLocal}
-        title={isLocal
-          ? "Disabled when running locally — external services cannot reach localhost."
-          : undefined}
-        onclick={() => toggleComposer("webhook")}
-      >
-        {showNewWebhook ? "Close New Webhook" : "+ New Webhook"}
-      </button>
-    </div>
   </aside>
 
   <!-- Main Workspace Column -->
@@ -683,7 +641,8 @@
       <div class="plan-header-body">
         <div class="plan-title-row">
           <div class="plan-title-group">
-            <h3 class="plan-title">Schedules &amp; Webhooks</h3>
+            <h3 class="plan-title">Triggers</h3>
+            <span class="meta" style="font-size: 12px;">Schedules &amp; webhooks</span>
             <span class={["pill", { ok: enabledTriggersCount > 0 }]}>
               {enabledTriggersCount} active
             </span>
@@ -713,20 +672,6 @@
           <p class="plan-summary">
             Cron schedules, state transitions, lifecycle events, and signed inbound webhooks that enqueue runs or start workflows.
           </p>
-          <div class="stat-strip compact" aria-label="Trigger and run counts">
-            <span class="stat-chip">
-              schedules <strong>{enabledSchedulesCount}/{schedules.length}</strong>
-            </span>
-            <span class="stat-chip">
-              webhooks <strong>{enabledWebhooksCount}/{webhooks.length}</strong>
-            </span>
-            <span class="stat-chip">
-              runs <strong>{runs.length}</strong>
-            </span>
-            <span class="stat-chip">
-              completed <strong>{completedRunsCount}</strong>
-            </span>
-          </div>
         </div>
       </div>
 
@@ -871,28 +816,23 @@
                   {enabledSchedulesCount}/{schedules.length} enabled
                 </span>
               </div>
-              <button
-                type="button"
-                class="ghost small"
-                onclick={() => toggleComposer("schedule")}
-              >
-                {showNewSchedule ? "Close" : "+ New Schedule"}
-              </button>
             </div>
 
-            <details
-              class="fold panel"
-              bind:open={showNewSchedule}
-              style={showNewSchedule
-                ? "border-color: var(--border-strong); border-top: 3px solid var(--brand);"
-                : "padding: 10px 14px; border-color: var(--border-strong);"}
-            >
-              <summary>New Schedule</summary>
-              <form
-                class="stack"
-                onsubmit={createSchedule}
-                style="margin-top: 10px; gap: 10px;"
+            {#if showNewSchedule}
+              <div
+                class="panel"
+                style="border-color: var(--border-strong); border-top: 3px solid var(--brand);"
               >
+                <div class="between" style="margin-bottom: 10px;">
+                  <h4 style="margin: 0; font-size: 13.5px; font-weight: 650;">
+                    New Schedule
+                  </h4>
+                </div>
+                <form
+                  class="stack"
+                  onsubmit={createSchedule}
+                  style="gap: 10px;"
+                >
                 <div class="grid-3">
                   <label class="field">
                     <span>Name</span>
@@ -1078,8 +1018,9 @@
                     Cancel
                   </button>
                 </div>
-              </form>
-            </details>
+                </form>
+              </div>
+            {/if}
 
             {#if schedules.length === 0}
               <div
@@ -1088,16 +1029,9 @@
                 <p style="margin: 0 0 4px; font-size: 13.5px; font-weight: 600; color: var(--text);">
                   No schedules configured yet
                 </p>
-                <p class="meta" style="margin: 0 0 12px;">
+                <p class="meta" style="margin: 0;">
                   Create a cron timer, task state transition, or lifecycle event trigger.
                 </p>
-                <button
-                  type="button"
-                  class="primary small"
-                  onclick={() => (showNewSchedule = true)}
-                >
-                  + New Schedule
-                </button>
               </div>
             {:else}
               <div class="stack" style="gap: 8px;">
@@ -1263,13 +1197,6 @@
                   {enabledWebhooksCount}/{webhooks.length} enabled
                 </span>
               </div>
-              <button
-                type="button"
-                class="ghost small"
-                onclick={() => toggleComposer("webhook")}
-              >
-                {showNewWebhook ? "Close" : "+ New Webhook"}
-              </button>
             </div>
 
             {#if createdWebhook}
@@ -1326,19 +1253,21 @@
               </div>
             {/if}
 
-            <details
-              class="fold panel"
-              bind:open={showNewWebhook}
-              style={showNewWebhook
-                ? "border-color: var(--border-strong); border-top: 3px solid var(--brand);"
-                : "padding: 10px 14px; border-color: var(--border-strong);"}
-            >
-              <summary>New Webhook</summary>
-              <form
-                class="stack"
-                onsubmit={createWebhook}
-                style="margin-top: 10px; gap: 10px;"
+            {#if showNewWebhook}
+              <div
+                class="panel"
+                style="border-color: var(--border-strong); border-top: 3px solid var(--brand);"
               >
+                <div class="between" style="margin-bottom: 10px;">
+                  <h4 style="margin: 0; font-size: 13.5px; font-weight: 650;">
+                    New Webhook
+                  </h4>
+                </div>
+                <form
+                  class="stack"
+                  onsubmit={createWebhook}
+                  style="gap: 10px;"
+                >
                 <div class="grid-3">
                   <label class="field">
                     <span>Name</span>
@@ -1425,8 +1354,9 @@
                     Cancel
                   </button>
                 </div>
-              </form>
-            </details>
+                </form>
+              </div>
+            {/if}
 
             {#if webhooks.length === 0}
               <div
@@ -1435,16 +1365,9 @@
                 <p style="margin: 0 0 4px; font-size: 13.5px; font-weight: 600; color: var(--text);">
                   No inbound webhooks configured yet
                 </p>
-                <p class="meta" style="margin: 0 0 12px;">
+                <p class="meta" style="margin: 0;">
                   Accept signed events from GitHub, Linear, or generic JSON endpoints.
                 </p>
-                <button
-                  type="button"
-                  class="primary small"
-                  onclick={() => (showNewWebhook = true)}
-                >
-                  + New Webhook
-                </button>
               </div>
             {:else}
               <div class="stack" style="gap: 8px;">
@@ -1609,29 +1532,31 @@
             </div>
           {/if}
 
-          <div
-            class="filter-pills"
-            role="group"
-            aria-label="Filter runs by status"
-            style="margin-bottom: 2px;"
-          >
-            <button
-              type="button"
-              class={["filter-pill", { active: runStatusFilter === "" }]}
-              onclick={() => (runStatusFilter = "")}
+          {#if scopedRuns.length > 0}
+            <div
+              class="filter-pills"
+              role="group"
+              aria-label="Filter runs by status"
+              style="margin-bottom: 2px;"
             >
-              All
-            </button>
-            {#each RUN_STATUSES as st (st.value)}
               <button
                 type="button"
-                class={["filter-pill", { active: runStatusFilter === st.value }]}
-                onclick={() => (runStatusFilter = st.value)}
+                class={["filter-pill", { active: runStatusFilter === "" }]}
+                onclick={() => (runStatusFilter = "")}
               >
-                {st.label}
+                All
               </button>
-            {/each}
-          </div>
+              {#each RUN_STATUSES as st (st.value)}
+                <button
+                  type="button"
+                  class={["filter-pill", { active: runStatusFilter === st.value }]}
+                  onclick={() => (runStatusFilter = st.value)}
+                >
+                  {st.label}
+                </button>
+              {/each}
+            </div>
+          {/if}
 
           {#if filteredRuns.length === 0}
             <div
@@ -1640,6 +1565,8 @@
               <p class="meta" style="margin: 0;">
                 {#if selectedTrigger}
                   No {runStatusFilter ? `${runStatusFilter} ` : ""}runs recorded for “{selectedTriggerName}”.
+                {:else if scopedRuns.length === 0}
+                  No runs recorded yet.
                 {:else}
                   No runs match the current filter.
                 {/if}

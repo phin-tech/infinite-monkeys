@@ -20,6 +20,8 @@
       <strong>{@render renderInlines(node.children)}</strong>
     {:else if node.type === "italic"}
       <em>{@render renderInlines(node.children)}</em>
+    {:else if node.type === "strike"}
+      <del>{@render renderInlines(node.children)}</del>
     {:else if node.type === "link"}
       <a
         class="md-link"
@@ -134,7 +136,7 @@
     gap: 8px;
     font-size: 13px;
     line-height: 1.55;
-    color: var(--ink);
+    color: var(--text);
     word-break: break-word;
   }
 

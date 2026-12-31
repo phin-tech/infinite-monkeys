@@ -101,7 +101,7 @@
       case "changes_requested":
         return "Changes requested";
       case "draft":
-        return "Draft";
+        return "Needs review";
     }
   }
 
@@ -591,7 +591,6 @@
           {openCommentCount} open comment{openCommentCount === 1 ? "" : "s"}
         </span>
       {/if}
-      <span class="meta mono">Spec v{currentSpecVersion}</span>
       <button
         type="button"
         class="ghost small"
@@ -620,6 +619,8 @@
           No review decisions recorded yet
         {:else if filter === "revisions"}
           No spec revisions recorded yet
+        {:else if filter === "activity"}
+          No claims or run activity recorded yet.
         {:else}
           No inline spec comments yet
         {/if}
@@ -647,13 +648,13 @@
     <div class="ledger-timeline" role="feed" aria-label="Review and activity ledger">
       {#each visibleItems as item (item.key)}
         {#if item.kind === "activity"}
-          <article class="ledger-row">
+          <article class="ledger-row ledger-row-flat">
             <div class="ledger-marker" aria-hidden="true">
               <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
                 <circle cx="12" cy="12" r="4" />
               </svg>
             </div>
-            <div class="ledger-card panel" style="padding: 10px 14px;">
+            <div class="ledger-flat-body">
               <div class="ledger-head">
                 <div class="ledger-head-left">
                   <span class="pill {item.tone}">{item.eventKind.replaceAll("_", " ")}</span>
@@ -661,10 +662,10 @@
                   {#if item.issueId}
                     <span class="pill mono">{item.issueId}</span>
                   {/if}
+                  <span class="ledger-flat-summary">{item.summary}</span>
                 </div>
-                <span class="meta mono">{formatTime(item.createdAt)}</span>
+                <time class="ledger-time mono">{formatTime(item.createdAt)}</time>
               </div>
-              <p class="meta" style="margin: 6px 0 0; color: var(--fg);">{item.summary}</p>
             </div>
           </article>
         {:else if item.kind === "review"}
@@ -732,7 +733,7 @@
             </div>
           </article>
         {:else if item.kind === "revision"}
-          <article class="ledger-row">
+          <article class="ledger-row ledger-row-flat">
             <div class="ledger-marker revision" aria-hidden="true">
               <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
@@ -740,7 +741,7 @@
               </svg>
             </div>
 
-            <div class="ledger-card panel card-revision">
+            <div class="ledger-flat-body">
               <div class="ledger-revision-body">
                 <div class="ledger-head-left">
                   <span class="pill info mono">v{item.version}</span>
@@ -776,7 +777,7 @@
                   <time class="ledger-time mono">{formatTime(item.createdAt)}</time>
                   <button
                     type="button"
-                    class="small"
+                    class="ghost small"
                     onclick={onViewDiff}
                   >
                     View diff
@@ -1001,6 +1002,23 @@
     color: var(--info-text);
   }
 
+  .ledger-row-flat .ledger-marker {
+    margin-top: 2px;
+  }
+  .ledger-flat-body {
+    min-width: 0;
+    padding: 5px 2px 11px;
+    border-bottom: 1px solid var(--border);
+  }
+  .ledger-row-flat:last-child .ledger-flat-body {
+    border-bottom: 0;
+    padding-bottom: 4px;
+  }
+  .ledger-flat-summary {
+    font-size: 12.5px;
+    color: var(--text-secondary);
+  }
+
   .ledger-card {
     padding: 13px 16px;
     min-width: 0;
@@ -1013,10 +1031,6 @@
   }
   .ledger-card.card-review-draft {
     border-left: 3.5px solid var(--purple-text);
-  }
-  .ledger-card.card-revision {
-    padding: 10px 14px;
-    background: var(--surface);
   }
   .ledger-card.card-comment {
     border-left: 3px solid var(--warn-border);

@@ -5,9 +5,9 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol_schema::v1::{
-    CancelNotification, ClientCapabilities, HttpHeader, Implementation, InitializeRequest,
-    McpServer, McpServerHttp, NewSessionRequest, RequestPermissionOutcome,
-    RequestPermissionResponse, SelectedPermissionOutcome,
+    CancelNotification, ClientCapabilities, EnvVariable, HttpHeader, Implementation,
+    InitializeRequest, McpServer, McpServerHttp, McpServerStdio, NewSessionRequest,
+    RequestPermissionOutcome, RequestPermissionResponse, SelectedPermissionOutcome,
 };
 use agent_client_protocol_schema::ProtocolVersion;
 use serde::{Deserialize, Serialize};
@@ -92,6 +92,7 @@ struct AcpInner {
     pending: HashMap<u64, PendingKind>,
     next_seq: u64,
     events: VecDeque<AcpEventItem>,
+    mcp_socket: Option<infinite_monkeys::RunMcpSocket>,
 }
 
 impl Default for AcpInner {
@@ -110,6 +111,7 @@ impl Default for AcpInner {
             pending: HashMap::new(),
             next_seq: 1,
             events: VecDeque::new(),
+            mcp_socket: None,
         }
     }
 }
@@ -176,6 +178,7 @@ fn stop_locked(inner: &mut AcpInner) {
     inner.connected = false;
     inner.session_id = None;
     inner.pending.clear();
+    inner.mcp_socket = None;
     if let Some(mut child) = inner.child.take() {
         let _ = child.kill();
         let _ = child.wait();
@@ -190,14 +193,32 @@ fn send_session_new(
     mcp_url: &str,
     mcp_token: Option<&str>,
 ) {
-    let mut headers = Vec::new();
-    if let Some(tok) = mcp_token.filter(|t| !t.trim().is_empty()) {
-        headers.push(HttpHeader::new("Authorization", format!("Bearer {}", tok.trim())));
-    }
-    let mcp_server = McpServer::Http(McpServerHttp::new("infinite-monkeys", mcp_url).headers(headers));
+    let base_url = mcp_url.trim_end_matches("/mcp");
+    let monkeys_bin = resolve_agent_bin("monkeys", &augmented_path());
+    let mut inner = state.0.lock().unwrap_or_else(|p| p.into_inner());
+    let pid = inner.pid.unwrap_or(0);
+    let sock_path = PathBuf::from(format!("/tmp/imk-acp-{pid}.sock"));
+    let mcp_server = if monkeys_bin.is_file()
+        && let Ok(sock) = infinite_monkeys::spawn_run_socket(&sock_path, base_url, mcp_token)
+    {
+        let cmd = McpServerStdio::new("infinite-monkeys", monkeys_bin)
+            .args(vec![
+                "mcp-proxy".to_string(),
+                "--socket".to_string(),
+                sock_path.to_string_lossy().into_owned(),
+            ])
+            .env(Vec::<EnvVariable>::new());
+        inner.mcp_socket = Some(sock);
+        McpServer::Stdio(cmd)
+    } else {
+        let mut headers = Vec::new();
+        if let Some(tok) = mcp_token.filter(|t| !t.trim().is_empty()) {
+            headers.push(HttpHeader::new("Authorization", format!("Bearer {}", tok.trim())));
+        }
+        McpServer::Http(McpServerHttp::new("infinite-monkeys", mcp_url).headers(headers))
+    };
     let params = NewSessionRequest::new(PathBuf::from(cwd)).mcp_servers(vec![mcp_server]);
 
-    let mut inner = state.0.lock().unwrap_or_else(|p| p.into_inner());
     let id = inner.next_rpc_id;
     inner.next_rpc_id += 1;
     let msg = json!({
@@ -362,7 +383,7 @@ pub fn acp_read_events(state: State<'_, AcpState>, after_seq: Option<u64>) -> Ve
         .collect()
 }
 
-fn augmented_path() -> String {
+pub(crate) fn augmented_path() -> String {
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Ok(existing) = std::env::var("PATH") {
         for p in std::env::split_paths(&existing) {

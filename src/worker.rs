@@ -9,8 +9,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -38,6 +40,7 @@ struct ActiveJob {
     child: Child,
     started_at: Instant,
     log_path: PathBuf,
+    _mcp_socket: Option<crate::mcp_proxy::RunMcpSocket>,
 }
 
 /// Match a run's `agent_name` to a server `agent_profile` by `label`, `id`, then `agent`.
@@ -175,10 +178,19 @@ pub fn with_checkin_instructions(
     issue_id: Option<&str>,
     run_id: &str,
 ) -> String {
+    let base = server_url.trim_end_matches('/');
+    let mcp_url = format!("{base}/mcp");
+    let flag_section = format!(
+        "## Error & Warning Reporting ({run_id})\n\
+         MCP server: `{mcp_url}` (`infinite-monkeys`).\n\
+         If you hit a blocker, missing tool/CLI, failed MCP server, or warning that needs human attention, \
+         call the `flag_error` MCP tool with `run_id: \"{run_id}\"`, `message`, `severity` (`\"warning\"` or `\"error\"`), \
+         and optional `fail_run: true` to fail this run cleanly."
+    );
     let Some(issue_id) = issue_id.filter(|s| !s.is_empty()) else {
-        return prompt.to_string();
+        return format!("{prompt}\n\n{flag_section}");
     };
-    let url = format!("{}/issues/{issue_id}/comments", server_url.trim_end_matches('/'));
+    let url = format!("{base}/issues/{issue_id}/comments");
     format!(
         "{prompt}\n\n\
          ## Progress Check-ins ({run_id})\n\
@@ -186,7 +198,8 @@ pub fn with_checkin_instructions(
          ```bash\n\
          curl -s -X POST {url} -H 'Content-Type: application/json' \
          -d '{{\"body\": \"[progress] <one-line update>\"}}'\n\
-         ```"
+         ```\n\n\
+         {flag_section}"
     )
 }
 
@@ -557,8 +570,19 @@ fn spawn_job(
 
     fs::create_dir_all(&cfg.log_dir)?;
     let log_path = cfg.log_dir.join(format!("{run_id}.log"));
-    let log_file = File::create(&log_path)?;
-    let stderr_file = log_file.try_clone()?;
+    let log_file = Arc::new(Mutex::new(File::create(&log_path)?));
+    let mcp_socket_path = cfg.log_dir.join(format!("{run_id}.mcp.sock"));
+    let mcp_socket = match crate::mcp_proxy::spawn_run_socket(
+        &mcp_socket_path,
+        base,
+        cfg.token.as_deref(),
+    ) {
+        Ok(sock) => Some(sock),
+        Err(err) => {
+            eprintln!("[worker] warning: could not start MCP socket for {run_id}: {err}");
+            None
+        }
+    };
 
     if let Some(iss) = issue_id.as_deref() {
         let label = opt_str_field(profile, "label").unwrap_or(agent_name);
@@ -590,20 +614,49 @@ fn spawn_job(
         .env("MONKEYS_SERVER", base)
         .env("MONKEYS_WORKER_NAME", &cfg.name)
         .env("MONKEYS_RUN_ID", &run_id)
-        .stdout(Stdio::from(log_file))
-        .stderr(Stdio::from(stderr_file));
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(sock) = mcp_socket.as_ref() {
+        cmd.env("MONKEYS_MCP_SOCKET", sock.path());
+    }
     if let Some(iss) = issue_id.as_deref() {
         cmd.env("MONKEYS_ISSUE_ID", iss);
     }
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("failed to spawn {}", argv[0]))?;
+
+    if let Some(stdout) = child.stdout.take() {
+        let log_out = Arc::clone(&log_file);
+        let id_out = run_id.clone();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if let Ok(mut f) = log_out.lock() {
+                    let _ = writeln!(f, "{line}");
+                }
+                eprintln!("[{id_out}] {line}");
+            }
+        });
+    }
+    if let Some(stderr) = child.stderr.take() {
+        let log_err = Arc::clone(&log_file);
+        let id_err = run_id.clone();
+        thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if let Ok(mut f) = log_err.lock() {
+                    let _ = writeln!(f, "{line}");
+                }
+                eprintln!("[{id_err}:err] {line}");
+            }
+        });
+    }
 
     Ok(Some(ActiveJob {
         run_id,
         child,
         started_at: Instant::now(),
         log_path,
+        _mcp_socket: mcp_socket,
     }))
 }
 
@@ -819,9 +872,9 @@ mod tests {
         let out = with_checkin_instructions("Work", "http://127.0.0.1:8088", Some("WORK-1"), "RUN-2");
         assert!(out.contains("/issues/WORK-1/comments"));
         assert!(out.contains("RUN-2"));
-        assert_eq!(
-            with_checkin_instructions("Solo", "http://127.0.0.1:8088", None, "RUN-1"),
-            "Solo"
-        );
+        let solo = with_checkin_instructions("Solo", "http://127.0.0.1:8088", None, "RUN-1");
+        assert!(solo.starts_with("Solo"));
+        assert!(solo.contains("flag_error"));
+        assert!(solo.contains("http://127.0.0.1:8088/mcp"));
     }
 }

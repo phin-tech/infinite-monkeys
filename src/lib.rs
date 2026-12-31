@@ -26,7 +26,10 @@ mod db;
 mod github;
 mod http;
 mod mcp;
+mod mcp_proxy;
 mod oidc;
+
+pub use mcp_proxy::{RunMcpSocket, spawn_run_socket};
 mod plan;
 mod plugins;
 mod state;
@@ -62,6 +65,11 @@ pub fn cli_main() -> anyhow::Result<()> {
         ["acp-bridge", rest @ ..] => {
             let listen = option(rest, "--listen").unwrap_or_else(|_| "127.0.0.1:8089".to_string());
             acp_bridge::serve_bridge(&listen)
+        }
+        ["mcp-proxy", rest @ ..] => {
+            let sock = option(rest, "--socket")
+                .or_else(|_| std::env::var("MONKEYS_MCP_SOCKET").map_err(anyhow::Error::from))?;
+            mcp_proxy::run_stdio_proxy(Path::new(&sock))
         }
         ["agent", "add", name, rest @ ..] => {
             let store = open_store(rest)?;

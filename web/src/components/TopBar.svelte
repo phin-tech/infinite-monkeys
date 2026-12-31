@@ -65,10 +65,19 @@
     theme = theme === "dark" ? "light" : "dark";
   }
 
+  function handleTokenToggle() {
+    if (tokenDetails?.open) {
+      serverUrlInput = getServerUrl();
+      tokenInput = getToken();
+      tokenError = "";
+    }
+  }
+
   async function submitToken(event: SubmitEvent) {
     event.preventDefault();
     tokenError = "";
     connecting = true;
+    const prevUrl = getServerUrl();
     try {
       if (inTauri) {
         setServerUrl(serverUrlInput);
@@ -76,10 +85,18 @@
       }
       const err = await onConnectToken(tokenInput.trim());
       if (err) {
+        if (inTauri) {
+          setServerUrl(prevUrl);
+        }
         tokenError = err;
       } else if (tokenDetails) {
         tokenDetails.open = false;
       }
+    } catch (e) {
+      if (inTauri) {
+        setServerUrl(prevUrl);
+      }
+      tokenError = e instanceof Error ? e.message : String(e);
     } finally {
       connecting = false;
     }
@@ -193,13 +210,17 @@
 
     <span id="who" class="meta">
       {#if me}
-        {me.agent} <span class="mono">({me.via})</span>
+        {#if me.agent === "local" && me.via === "local"}
+          local
+        {:else}
+          {me.agent} <span class="mono">({me.via})</span>
+        {/if}
       {:else}
         Signed out
       {/if}
     </span>
 
-    {#if me}
+    {#if me && !(me.agent === "local" && me.via === "local")}
       <button
         type="button"
         class="small"
@@ -208,11 +229,11 @@
       >
         Sign out
       </button>
-    {:else}
+    {:else if !me && !inTauri}
       <a class="button primary small" href="/login">Sign in</a>
     {/if}
 
-    <details id="tokenbox" bind:this={tokenDetails}>
+    <details id="tokenbox" bind:this={tokenDetails} ontoggle={handleTokenToggle}>
       <summary>Token</summary>
       <div class="token-popover">
         <form class="stack" onsubmit={submitToken}>

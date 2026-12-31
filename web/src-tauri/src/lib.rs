@@ -300,6 +300,7 @@ fn start_local_worker(
     let bin = resolve_monkeys_binary();
 
     let mut child = Command::new(&bin)
+        .env("PATH", acp::augmented_path())
         .args([
             "worker",
             "--url",

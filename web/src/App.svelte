@@ -73,6 +73,13 @@
     }
   }
 
+  async function handleConnected() {
+    await checkMe();
+    if (me) {
+      await refreshAll();
+    }
+  }
+
   async function checkMe() {
     try {
       me = await api<Identity>("GET", "/me");
@@ -245,7 +252,7 @@
 {:else if !me}
   <div class="view">
     <div class="signed-out-card" style="max-width: 440px; width: 100%;">
-      <ServerConnectionCard onConnected={refreshAll} />
+      <ServerConnectionCard onConnected={handleConnected} />
     </div>
   </div>
 {:else if activeTab === "plans"}

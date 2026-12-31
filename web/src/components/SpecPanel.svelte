@@ -81,10 +81,15 @@
 
   // Review submission bar
   let reviewNote = $state("");
+  let showApprovedReviewForm = $state(false);
+  let hasReviewChanges = $derived(
+    isDirty || pendingComments.length > 0 || Boolean(reviewNote.trim()),
+  );
   let submitting = $state(false);
   let conflictMessage = $state("");
   let resolvingCommentId = $state<string | null>(null);
   let rightTab = $state<"chat" | "review">(isTauri() ? "chat" : "review");
+  let chatConnected = $state(false);
   let specImageInputEl = $state<HTMLInputElement | null>(null);
   let queuedChatComments = $state<QueuedCommentRef[]>([]);
 
@@ -134,17 +139,6 @@
     };
   });
 
-  function approvalLabel(status: ApprovalStatus): string {
-    switch (status) {
-      case "draft":
-        return "Needs review";
-      case "approved":
-        return "Approved";
-      case "changes_requested":
-        return "Changes requested";
-    }
-  }
-
   let openCommentCount = $derived(
     comments.filter((c) => c.status === "open").length,
   );
@@ -164,11 +158,6 @@
   });
 
   let parsedBlocks = $derived(parseMarkdown(isDirty ? draftSpec : serverSpec));
-
-  let lineCount = $derived.by(() => {
-    const src = isDirty ? draftSpec : serverSpec;
-    return src ? src.split(/\r?\n/).length : 0;
-  });
 
   let diffLines = $derived(specDiff ? specDiff.split(/\r?\n/) : []);
 
@@ -192,7 +181,13 @@
     return comments.filter((c) => {
       if (c.status !== "open" && commentFilter === "open") return false;
       if (c.status !== "resolved" && commentFilter === "resolved") return false;
-      if (c.line_start != null && c.line_start === block.lineStart) return true;
+      if (
+        c.line_start != null &&
+        c.line_start >= block.lineStart &&
+        c.line_start <= block.lineEnd
+      ) {
+        return true;
+      }
       if (
         c.heading &&
         block.type === "heading" &&
@@ -460,13 +455,34 @@
     }
     const rect = range.getBoundingClientRect();
     const docRect = mdDocEl.getBoundingClientRect();
+    const aboveTop = rect.top - docRect.top - 36;
     selectionPill = {
       block,
       quote: quote.length > 240 ? quote.slice(0, 239).trimEnd() + "…" : quote,
-      top: Math.max(0, rect.top - docRect.top - 36),
+      top: aboveTop >= 8 ? aboveTop : rect.bottom - docRect.top + 8,
       left: Math.max(8, Math.min(docRect.width - 140, rect.left - docRect.left + rect.width / 2 - 56)),
     };
   }
+
+  $effect(() => {
+    if (!selectionPill) return;
+    const dismiss = (ev: Event) => {
+      if (ev.type === "keydown" && (ev as KeyboardEvent).key !== "Escape") return;
+      if (ev.type === "mousedown") {
+        const target = ev.target as HTMLElement | null;
+        if (target?.closest(".selection-comment-pill")) return;
+      }
+      selectionPill = null;
+    };
+    window.addEventListener("keydown", dismiss);
+    window.addEventListener("mousedown", dismiss);
+    window.addEventListener("scroll", dismiss, true);
+    return () => {
+      window.removeEventListener("keydown", dismiss);
+      window.removeEventListener("mousedown", dismiss);
+      window.removeEventListener("scroll", dismiss, true);
+    };
+  });
 
   function addDraftComment(event: SubmitEvent) {
     event.preventDefault();
@@ -536,6 +552,15 @@
   }
 
   async function submitReview(status: ApprovalStatus) {
+    if (
+      status === "draft" &&
+      project.approval_status === "approved" &&
+      !window.confirm(
+        "Saving a draft will reset this plan's approval status from Approved back to Needs review. Continue?",
+      )
+    ) {
+      return;
+    }
     submitting = true;
     conflictMessage = "";
     try {
@@ -610,6 +635,8 @@
       <strong>{@render renderInlines(node.children)}</strong>
     {:else if node.type === "italic"}
       <em>{@render renderInlines(node.children)}</em>
+    {:else if node.type === "strike"}
+      <del>{@render renderInlines(node.children)}</del>
     {:else if node.type === "link"}
       <a
         class="md-link"
@@ -743,11 +770,7 @@
       </div>
 
       <span class="spec-toolbar-meta mono">
-        v{serverVersion} · {openCommentCount} comment{openCommentCount === 1 ? "" : "s"}
-      </span>
-
-      <span class="pill {project.approval_status}">
-        {approvalLabel(project.approval_status)}
+        v{serverVersion} · {openCommentCount} open comment{openCommentCount === 1 ? "" : "s"}
       </span>
 
       {#if isDirty}
@@ -756,24 +779,26 @@
     </div>
 
     <div class="spec-toolbar-right">
-      <input
-        bind:this={specImageInputEl}
-        type="file"
-        accept="image/png,image/jpeg,image/gif,image/webp"
-        hidden
-        onchange={(e) => {
-          const input = e.currentTarget as HTMLInputElement;
-          void insertSpecImage(input.files);
-          input.value = "";
-        }}
-      />
-      <button
-        type="button"
-        class="small spec-tool-btn"
-        onclick={() => specImageInputEl?.click()}
-      >
-        + Image
-      </button>
+      {#if mode === "edit"}
+        <input
+          bind:this={specImageInputEl}
+          type="file"
+          accept="image/png,image/jpeg,image/gif,image/webp"
+          hidden
+          onchange={(e) => {
+            const input = e.currentTarget as HTMLInputElement;
+            void insertSpecImage(input.files);
+            input.value = "";
+          }}
+        />
+        <button
+          type="button"
+          class="small spec-tool-btn"
+          onclick={() => specImageInputEl?.click()}
+        >
+          + Image
+        </button>
+      {/if}
       <button
         type="button"
         class="small spec-tool-btn"
@@ -785,15 +810,6 @@
         disabled={loadingReviews || loadingDiff}
       >
         Refresh
-      </button>
-      <button
-        type="button"
-        class="small chat-toggle-btn"
-        class:active={rightTab === "chat"}
-        onclick={() => (rightTab = rightTab === "chat" ? "review" : "chat")}
-      >
-        <span class="chat-live-dot" aria-hidden="true"></span>
-        Chat
       </button>
     </div>
   </div>
@@ -834,18 +850,6 @@
             </button>
           </div>
         {:else}
-          <div class="spec-doc-head between">
-            <span class="meta">
-              Highlight any text to comment on a quote, or click a line badge (<span class="mono">L# +</span>).
-            </span>
-            <div class="row" style="gap: 6px;">
-              <span class="meta mono">{lineCount} lines</span>
-              <button type="button" class="ghost small" onclick={() => (mode = "edit")}>
-                Edit Markdown
-              </button>
-            </div>
-          </div>
-
           <!-- svelte-ignore a11y_no_static_element_interactions -->
           <div class="md-doc" bind:this={mdDocEl} onmouseup={handleDocMouseUp}>
             {#if selectionPill}
@@ -966,6 +970,9 @@
                           </span>
                           <span class="mono md-bubble-meta">L{bc.line_start ?? block.lineStart}</span>
                         </div>
+                        {#if bc.quote}
+                          <blockquote class="md-bubble-quote">{bc.quote}</blockquote>
+                        {/if}
                         <p class="md-bubble-body">{bc.body}</p>
                         <div class="md-bubble-actions">
                           <button
@@ -1011,9 +1018,6 @@
               </span>
             </div>
             <div class="row" style="gap: 6px;">
-              <button type="button" class="small" onclick={() => (mode = "read")}>
-                Preview
-              </button>
               {#if isDirty}
                 <button type="button" class="ghost small" onclick={revertDraft}>
                   Revert edits
@@ -1110,8 +1114,10 @@
           role="tab"
           aria-selected={rightTab === "chat"}
           class:active={rightTab === "chat"}
+          title={chatConnected ? "Chat (agent connected)" : "Chat (agent disconnected)"}
           onclick={() => (rightTab = "chat")}
         >
+          <span class="chat-live-dot" class:connected={chatConnected} aria-hidden="true"></span>
           Chat
           {#if queuedChatComments.length > 0}
             <span class="rail-tab-badge mono">{queuedChatComments.length}</span>
@@ -1132,7 +1138,7 @@
         </button>
       </div>
 
-      {#if rightTab === "chat"}
+      <div style={rightTab === "chat" ? "display: flex; flex: 1; min-height: 0; flex-direction: column;" : "display: none;"}>
         <AcpChatDrawer
           {project}
           queuedComments={queuedChatComments}
@@ -1149,38 +1155,64 @@
             );
             await onProjectUpdated();
           }}
-          onClose={() => (rightTab = "review")}
+          onConnectionChange={(connected) => (chatConnected = connected)}
         />
-      {:else}
-      <!-- Review agent assignment (moved neatly into Review tab) -->
-      <div class="panel stack" style="gap: 8px;">
-        <label class="review-agent-field" style="width: 100%; justify-content: space-between;">
-          <span class="review-agent-label">Review agent</span>
-          <input
-            type="text"
-            class="review-agent-input"
-            list="imk-plugin-agents"
-            placeholder="Unassigned"
-            bind:value={reviewAgentInput}
-            disabled={savingReviewAgent}
-            onchange={() => void saveReviewAgent(reviewAgentInput)}
-          />
-          <datalist id="imk-plugin-agents">
-            {#each agentProfiles as profile (profile.id)}
-              <option value={profile.id}>{profileOptionSummary(profile)}</option>
-            {/each}
-            {#each plugins as p (p.id)}
-              <option value={p.id}>{p.name}</option>
-            {/each}
-          </datalist>
-        </label>
       </div>
+      {#if rightTab !== "chat"}
+      <!-- Review agent assignment (inline flat row) -->
+      <label class="review-agent-row">
+        <span class="review-agent-label">Review agent</span>
+        <input
+          type="text"
+          class="review-agent-input"
+          list="imk-plugin-agents"
+          placeholder="Unassigned"
+          bind:value={reviewAgentInput}
+          disabled={savingReviewAgent}
+          onchange={() => void saveReviewAgent(reviewAgentInput)}
+        />
+        <datalist id="imk-plugin-agents">
+          {#each agentProfiles as profile (profile.id)}
+            <option value={profile.id}>{profileOptionSummary(profile)}</option>
+          {/each}
+          {#each plugins as p (p.id)}
+            <option value={p.id}>{p.name}</option>
+          {/each}
+        </datalist>
+      </label>
 
       <!-- Atomic Submit Review Card -->
+      {#if project.approval_status === "approved" && !hasReviewChanges && !showApprovedReviewForm}
+        <div class="spec-submit-card spec-approved-row panel">
+          <span class="spec-approved-label">
+            <span class="pill approved">Approved</span>
+            <span class="mono meta" style="font-size: 11.5px;">· v{baseSpecVersion}</span>
+          </span>
+          <button
+            type="button"
+            class="small"
+            onclick={() => (showApprovedReviewForm = true)}
+          >
+            Reopen review
+          </button>
+        </div>
+      {:else}
       <div class="spec-submit-card panel stack">
         <div class="between">
           <h3 class="rail-card-title">Submit Review</h3>
-          <span class="pill mono">base v{baseSpecVersion}</span>
+          <div class="row" style="gap: 6px; align-items: center;">
+            <span class="pill mono">base v{baseSpecVersion}</span>
+            {#if project.approval_status === "approved" && !hasReviewChanges}
+              <button
+                type="button"
+                class="ghost small"
+                style="padding: 1px 6px; font-size: 11px;"
+                onclick={() => (showApprovedReviewForm = false)}
+              >
+                Collapse
+              </button>
+            {/if}
+          </div>
         </div>
 
         {#if isDirty || pendingComments.length > 0}
@@ -1211,15 +1243,24 @@
           <button
             type="button"
             class="ok small submit-btn"
-            disabled={submitting}
+            disabled={submitting || (project.approval_status === "approved" && !isDirty && pendingComments.length === 0)}
+            title={project.approval_status === "approved" && !isDirty && pendingComments.length === 0
+              ? `Version v${project.spec_version} is already approved. Edit the spec or add comments to re-approve.`
+              : "Approve this spec version"}
             onclick={() => void submitReview("approved")}
           >
-            Approve
+            {project.approval_status === "approved" && !isDirty && pendingComments.length === 0
+              ? "Approved"
+              : "Approve"}
           </button>
           <button
             type="button"
             class="warn small submit-btn"
-            disabled={submitting}
+            disabled={submitting ||
+              (project.approval_status === "changes_requested" && !hasReviewChanges)}
+            title={project.approval_status === "changes_requested" && !hasReviewChanges
+              ? "Changes are already requested on this spec. Edit the spec, add comments, or write a note to submit another request."
+              : "Request changes on this spec"}
             onclick={() => void submitReview("changes_requested")}
           >
             Request changes
@@ -1227,13 +1268,19 @@
           <button
             type="button"
             class="small submit-btn"
-            disabled={submitting}
+            disabled={submitting || !hasReviewChanges}
+            title={!hasReviewChanges
+              ? "Edit the spec, add comments, or write a note before saving a draft."
+              : project.approval_status === "approved"
+                ? "Save edits or comments as a draft (resets approval status back to Needs review)"
+                : "Save edits, comments, or note as a draft"}
             onclick={() => void submitReview("draft")}
           >
             Save draft
           </button>
         </div>
       </div>
+      {/if}
 
       <!-- Pending Draft Comments Tray -->
       {#if pendingComments.length > 0}
@@ -1293,36 +1340,42 @@
           <h2 style="margin: 0;">
             Comments ({openCommentCount} open / {comments.length})
           </h2>
-          <div class="filter-pills" role="group" aria-label="Filter spec comments" style="margin-bottom: 0;">
-            <button
-              type="button"
-              class="filter-pill"
-              class:active={commentFilter === "open"}
-              onclick={() => (commentFilter = "open")}
-            >
-              Open
-            </button>
-            <button
-              type="button"
-              class="filter-pill"
-              class:active={commentFilter === "resolved"}
-              onclick={() => (commentFilter = "resolved")}
-            >
-              Resolved
-            </button>
-            <button
-              type="button"
-              class="filter-pill"
-              class:active={commentFilter === "all"}
-              onclick={() => (commentFilter = "all")}
-            >
-              All
-            </button>
-          </div>
+          {#if comments.length > 0}
+            <div class="filter-pills" role="group" aria-label="Filter spec comments" style="margin-bottom: 0;">
+              <button
+                type="button"
+                class="filter-pill"
+                class:active={commentFilter === "open"}
+                onclick={() => (commentFilter = "open")}
+              >
+                Open
+              </button>
+              <button
+                type="button"
+                class="filter-pill"
+                class:active={commentFilter === "resolved"}
+                onclick={() => (commentFilter = "resolved")}
+              >
+                Resolved
+              </button>
+              <button
+                type="button"
+                class="filter-pill"
+                class:active={commentFilter === "all"}
+                onclick={() => (commentFilter = "all")}
+              >
+                All
+              </button>
+            </div>
+          {/if}
         </div>
 
         {#if loadingReviews && comments.length === 0}
           <p class="meta" style="margin: 0;">Loading comments…</p>
+        {:else if comments.length === 0}
+          <p class="meta" style="margin: 0;">
+            No comments yet — highlight text to comment.
+          </p>
         {:else if filteredComments.length === 0}
           <p class="meta" style="margin: 0;">
             No {commentFilter === "all" ? "" : `${commentFilter} `}comments on this spec.
@@ -1393,6 +1446,7 @@
 
   .spec-toolbar {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
@@ -1450,16 +1504,13 @@
     width: 6px;
     height: 6px;
     border-radius: 999px;
-    background: var(--ok-text, #157539);
+    background: var(--text-muted, #565862);
+    opacity: 0.45;
     display: inline-block;
   }
-  .chat-toggle-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 12px;
-    font-weight: 600;
-    padding: 4px 11px;
+  .chat-live-dot.connected {
+    background: var(--ok-text, #157539);
+    opacity: 1;
   }
 
   .rail-tabs {
@@ -1533,14 +1584,12 @@
     background: var(--tab-badge-bg);
     color: var(--text-secondary);
   }
-  .review-agent-field {
-    display: inline-flex;
+  .review-agent-row {
+    display: flex;
     align-items: center;
-    gap: 6px;
-    background: var(--surface-muted);
-    border: 1px solid var(--border-strong);
-    border-radius: 7px;
-    padding: 2px 3px 2px 9px;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 0 2px;
   }
   .review-agent-label {
     font-size: 11.5px;
@@ -1549,11 +1598,13 @@
     white-space: nowrap;
   }
   .review-agent-input {
-    width: 136px;
-    padding: 3.5px 7px;
+    flex: 1 1 auto;
+    max-width: 220px;
+    min-width: 110px;
+    padding: 4px 8px;
     font-size: 12px;
-    border-radius: 5px;
-    border-color: var(--border);
+    border-radius: 6px;
+    border: 1px solid var(--border);
     background: var(--surface);
   }
 
@@ -1605,12 +1656,6 @@
     grid-template-columns: minmax(0, 1fr) 368px;
     gap: 14px;
     align-items: start;
-  }
-
-  .chat-toggle-btn.active {
-    background: var(--brand-soft, rgba(197, 51, 40, 0.1));
-    border-color: var(--brand-border, rgba(197, 51, 40, 0.28));
-    color: var(--tab-badge-active-fg, #a9261c);
   }
 
   .md-row {
@@ -1783,6 +1828,18 @@
     border-top: 3px solid var(--brand);
     gap: 9px;
   }
+  .spec-approved-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 12px;
+  }
+  .spec-approved-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
   .staged-summary {
     display: flex;
     flex-wrap: wrap;
@@ -1953,14 +2010,30 @@
     flex: 1;
     min-width: 0;
   }
-  .md-comment-hint {
-    opacity: 0.42;
+  .md-bubble-quote {
+    margin: 0 0 6px;
+    padding: 3px 7px;
+    border-left: 2px solid var(--warn-border, #c46a0c);
+    background: var(--warn-bg, rgba(196, 106, 12, 0.08));
+    border-radius: 3px;
     font-size: 11px;
-    color: var(--text-muted);
+    color: var(--text-secondary);
+    line-height: 1.35;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .md-comment-hint {
+    opacity: 0;
+    font-size: 11px;
+    color: var(--text-secondary);
     white-space: nowrap;
     flex: none;
-    padding: 2px 6px;
-    border: 0;
+    padding: 4px 8px;
+    min-height: 24px;
+    border: 1px solid transparent;
     background: transparent;
     box-shadow: none;
     border-radius: 5px;
@@ -1968,15 +2041,17 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    transition: opacity 120ms var(--ease-out), color 120ms var(--ease-out), background-color 120ms var(--ease-out);
+    transition: opacity 120ms var(--ease-out), color 120ms var(--ease-out), background-color 120ms var(--ease-out), border-color 120ms var(--ease-out);
   }
   .md-comment-hint:hover {
     background: var(--surface-hover, #e9e6de);
+    border-color: var(--border-strong);
   }
   .md-block-hit:hover .md-comment-hint,
+  .md-block-hit:focus-within .md-comment-hint,
   .md-block.has-comments .md-comment-hint,
   .md-block.commenting .md-comment-hint {
-    opacity: 1;
+    opacity: 0.9;
     color: var(--text-secondary);
   }
   .md-comment-popover {
