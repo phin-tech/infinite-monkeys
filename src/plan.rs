@@ -1781,8 +1781,14 @@ pub fn submit_review(
                     .map(|n| format!("\n\nReview note:\n{n}"))
                     .unwrap_or_default();
                 let prompt = format!(
-                    "Review feedback requested changes on project {project_id} (spec v{}).{note_part}",
-                    project.spec_version
+                    "Review feedback requested changes on project `{project_id}` (spec v{}).{note_part}\n\n\
+                     ## Instructions\n\
+                     1. Call `get_plan_review(project=\"{project_id}\")` to inspect the current spec, revision history, approval note, and open inline `spec_comments`.\n\
+                     2. Address every open comment and revise the spec (update tasks with `add_plan_steps` / `update_issue` if needed).\n\
+                     3. Submit via `submit_plan_spec(project=\"{project_id}\", spec=\"...\", base_spec_version={}, resolve_comments=[...], note=\"...\")` — submitting a changed spec auto-completes this `plan_review` run.\n\
+                     4. If no spec edit was needed (only `resolve_spec_comment`), call `finish_run(run_id=\"$MONKEYS_RUN_ID\", outcome=\"done\", comment=\"...\")`.\n\
+                     5. If blocked on missing info/access, call `flag_error(run_id=\"$MONKEYS_RUN_ID\", project=\"{project_id}\", severity=\"error\", message=\"...\", fail_run=true)`.",
+                    project.spec_version, project.spec_version
                 );
                 let existing = store.db().query_opt(
                     "SELECT id FROM runs
@@ -1904,7 +1910,23 @@ fn ensure_default_milestone_workflow(
                     check_kind: None,
                     sub_workflow_id: None,
                     agent_name: build_agent.to_string(),
-                    prompt_template: "Implement {{issue.id}} ({{issue.title}}) in {{project.repo}} (base: {{project.default_branch}}).".to_string(),
+                    prompt_template: "\
+Implement {{issue.id}} ({{issue.title}}) in {{project.repo}} (base branch: {{project.default_branch}}).
+
+## Issue Description
+{{issue.body}}
+
+## Requirements
+1. Call `show_issue(id=\"{{issue.id}}\")` and `show_project(project=\"{{issue.project}}\")` to read the full spec, acceptance criteria, and any prior review feedback.
+2. On rework attempts, inspect prior branches/commits (`git status`, `git log -n 5`, `git branch -a --list 'task/{{issue.id}}-*'`) and address every piece of feedback without duplicating commits.
+3. Implement cleanly, run the repository's relevant tests, typechecks, and linters, and fix any failures.
+4. Tick each verified acceptance criterion with `check_item(id=\"{{issue.id}}\", item=..., done=true)`. Do NOT mark the issue `done` or call `complete_step` — the workflow advances to review.
+5. Commit your changes on your current task branch (and push if working against a remote).
+
+## Completion Contract
+- On success: call `finish_run(run_id=\"$MONKEYS_RUN_ID\", outcome=\"done\", comment=\"...\")` including your branch name, HEAD commit SHA, summary of changes, and exact verification commands + pass/fail output.
+- If blocked or permission-denied: call `flag_error(run_id=\"$MONKEYS_RUN_ID\", issue=\"{{issue.id}}\", project=\"{{issue.project}}\", severity=\"error\", message=\"...\", fail_run=true)`."
+                        .to_string(),
                     enter_state: Some(IssueState::InProgress),
                     is_entry: true,
                     pos_x: 40.0,
@@ -1917,7 +1939,23 @@ fn ensure_default_milestone_workflow(
                     check_kind: None,
                     sub_workflow_id: None,
                     agent_name: review_agent,
-                    prompt_template: "Review {{issue.id}} ({{issue.title}}) in {{project.repo}}.".to_string(),
+                    prompt_template: "\
+Review {{issue.id}} ({{issue.title}}) in {{project.repo}} (base branch: {{project.default_branch}}).
+
+## Issue Description
+{{issue.body}}
+
+## Review Steps
+1. Call `show_issue(id=\"{{issue.id}}\")` and `show_project(project=\"{{issue.project}}\")` to inspect acceptance criteria, spec requirements, and the implementer's branch/commit SHA and verification notes.
+2. Locate and inspect the actual git diff (`git branch -a --list 'task/{{issue.id}}-*'`, `git log {{project.default_branch}}..<branch>`, `git diff {{project.default_branch}}...<branch>`). Check out the branch if needed to run tests yourself.
+3. Verify every acceptance criterion, check for bugs/regressions/missing edge cases, and run the relevant test/lint commands to confirm they pass.
+
+## Completion Contract (REQUIRED)
+You MUST call `finish_run` before exiting (do NOT exit without calling it, and do NOT use `outcome=\"done\"`):
+- Approved: `finish_run(run_id=\"$MONKEYS_RUN_ID\", outcome=\"approved\", comment=\"<diff inspected, tests verified, LGTM summary>\")`
+- Needs rework: `finish_run(run_id=\"$MONKEYS_RUN_ID\", outcome=\"changes_requested\", comment=\"<numbered file-and-line actionable rework checklist>\")`
+- Blocked / denied: `flag_error(run_id=\"$MONKEYS_RUN_ID\", issue=\"{{issue.id}}\", project=\"{{issue.project}}\", severity=\"error\", message=\"...\", fail_run=true)`"
+                        .to_string(),
                     enter_state: Some(IssueState::InReview),
                     is_entry: false,
                     pos_x: 280.0,

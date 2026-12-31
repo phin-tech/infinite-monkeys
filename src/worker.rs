@@ -37,6 +37,7 @@ pub struct WorkerConfig {
 
 struct ActiveJob {
     run_id: String,
+    step_key: Option<String>,
     child: Child,
     started_at: Instant,
     log_path: PathBuf,
@@ -190,11 +191,15 @@ pub fn with_checkin_instructions(
     let base = server_url.trim_end_matches('/');
     let mcp_url = format!("{base}/mcp");
     let flag_section = format!(
-        "## Error & Warning Reporting ({run_id})\n\
-         MCP server: `{mcp_url}` (`infinite-monkeys`).\n\
-         If you hit a blocker, missing tool/CLI, failed MCP server, or warning that needs human attention, \
-         call the `flag_error` MCP tool with `run_id: \"{run_id}\"`, `message`, `severity` (`\"warning\"` or `\"error\"`), \
-         and optional `fail_run: true` to fail this run cleanly."
+        "## Completion & Error Reporting ({run_id})\n\
+         MCP server: `{mcp_url}` (`infinite-monkeys`). When `MONKEYS_MCP_SOCKET` is set, use the \
+         `infinite-monkeys` MCP tools (stdio proxy) rather than raw `curl`.\n\
+         - When finished, call `finish_run` with `run_id: \"{run_id}\"`, the step's required `outcome` \
+         (`\"done\"`, `\"approved\"`, `\"changes_requested\"`, or `\"failed\"`), and a concise `comment` \
+         with branch/commit SHA and verification results.\n\
+         - If you hit a blocker, missing tool/CLI, failed MCP server, permission denial, or warning that \
+         needs human attention, call `flag_error` with `run_id: \"{run_id}\"`, `message`, `severity` \
+         (`\"warning\"` or `\"error\"`), `issue`/`project` when applicable, and `fail_run: true` to fail cleanly."
     );
     let Some(issue_id) = issue_id.filter(|s| !s.is_empty()) else {
         return format!("{prompt}\n\n{flag_section}");
@@ -660,13 +665,28 @@ fn spawn_job(
         });
     }
 
+    let step_key = opt_str_field(run, "step_key").map(str::to_string);
     Ok(Some(ActiveJob {
         run_id,
+        step_key,
         child,
         started_at: Instant::now(),
         log_path,
         _mcp_socket: mcp_socket,
     }))
+}
+
+fn detect_silent_failure(tail: &str) -> Option<&'static str> {
+    let lower = tail.to_ascii_lowercase();
+    if lower.contains("auto-denied")
+        && lower.contains("permission")
+    {
+        return Some("Agent exited 0 after a headless permission auto-denial.");
+    }
+    if lower.contains("no output produced") && lower.contains("headless") {
+        return Some("Agent exited 0 with no output produced in headless mode.");
+    }
+    None
 }
 
 fn reap_finished(
@@ -682,18 +702,46 @@ fn reap_finished(
                 let elapsed = job.started_at.elapsed().as_secs_f64();
                 let tail = tail_file(&job.log_path, 2000);
                 if status.success() {
+                    if let Some(reason) = detect_silent_failure(&tail) {
+                        let err_text = if tail.is_empty() {
+                            format!("{reason} ({elapsed:.1}s)")
+                        } else {
+                            format!("{reason}\n{tail}")
+                        };
+                        eprintln!("[worker] {} failed silently: {reason}", job.run_id);
+                        if !dry_run {
+                            let _ = http_json(
+                                "POST",
+                                &format!("{base}/runs/{}/finish", job.run_id),
+                                token,
+                                Some(&json!({ "outcome": "failed", "error": err_text })),
+                            );
+                        }
+                        continue;
+                    }
+                    let is_review_step = job.step_key.as_deref() == Some("review");
                     eprintln!("[worker] {} finished ok ({elapsed:.1}s)", job.run_id);
                     if !dry_run {
-                        let comment = if tail.is_empty() {
-                            format!("Exited 0 in {elapsed:.1}s.")
+                        let payload = if is_review_step {
+                            json!({
+                                "outcome": "failed",
+                                "error": format!(
+                                    "Review agent exited 0 in {elapsed:.1}s without calling finish_run(approved|changes_requested)."
+                                )
+                            })
                         } else {
-                            tail
+                            let comment = if tail.is_empty() {
+                                format!("Exited 0 in {elapsed:.1}s.")
+                            } else {
+                                tail
+                            };
+                            json!({ "outcome": "done", "comment": comment })
                         };
                         if let Err(err) = http_json(
                             "POST",
                             &format!("{base}/runs/{}/finish", job.run_id),
                             token,
-                            Some(&json!({ "outcome": "done", "comment": comment })),
+                            Some(&payload),
                         ) {
                             if err.to_string().contains("409") {
                                 eprintln!(

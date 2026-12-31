@@ -2558,7 +2558,11 @@ fn route_workflow_edge(
 
     let Some(edge) = matching_edge else {
         let project_id = store.issue(&wf_run.issue_id).ok().and_then(|i| i.project);
-        let target_status = if outcome == RunOutcome::Failed {
+        let has_outgoing_edges = detail
+            .edges
+            .iter()
+            .any(|edge| edge.from_step == current_key);
+        let target_status = if outcome == RunOutcome::Failed || has_outgoing_edges {
             WorkflowRunStatus::Failed
         } else {
             WorkflowRunStatus::Completed
@@ -2581,6 +2585,7 @@ fn route_workflow_edge(
                 "workflow_id": wf_run.workflow_id,
                 "workflow_run_id": wf_run_id,
                 "outcome": outcome,
+                "unmatched_edge": has_outgoing_edges,
             }),
             now,
         )?;
