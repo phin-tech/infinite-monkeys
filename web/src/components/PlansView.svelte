@@ -1873,9 +1873,13 @@
       >
         <div class="between" style="align-items: flex-start; gap: 6px; margin-bottom: 4px;">
           <span class="title" style="margin: 0; font-size: 13px; flex: 1; min-width: 0;">{project.name}</span>
-          <span class="pill {project.approval_status}">
-            {approvalLabel(project.approval_status)}
-          </span>
+          {#if project.status === "completed"}
+            <span class="pill ok">Finished</span>
+          {:else}
+            <span class="pill {project.approval_status}">
+              {approvalLabel(project.approval_status)}
+            </span>
+          {/if}
         </div>
         {#if project.repo}
           <div class="meta mono" style="margin-bottom: 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
@@ -1941,9 +1945,13 @@
           <div class="plan-title-row">
             <div class="plan-title-group">
               <h3 class="plan-title">{proj.name}</h3>
-              <span class="pill {proj.approval_status}">
-                {approvalLabel(proj.approval_status)}
-              </span>
+              {#if proj.status === "completed"}
+                <span class="pill ok">Finished</span>
+              {:else}
+                <span class="pill {proj.approval_status}">
+                  {approvalLabel(proj.approval_status)}
+                </span>
+              {/if}
               {#if proj.repo}
                 {@const label = `${repoBasename(proj.repo)} · ${proj.default_branch || "main"}`}
                 <button
