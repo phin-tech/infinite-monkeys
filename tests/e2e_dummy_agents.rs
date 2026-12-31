@@ -369,8 +369,10 @@ fn happy_path_plan_review_workflow_rework_to_shipped() {
     assert_eq!(rev_run1["agent_name"].as_str(), Some(reviewer_id.as_str()));
     h.run_worker_once();
 
-    // Attempt 2: Implement rework -> Review approved -> Milestone check -> Wait PR
+    // Attempt 2: Implement rework -> Review approved -> Milestone check -> open-pr -> Wait PR
     h.run_worker_once();
+    h.run_worker_once();
+    // open-pr step (dummy agent drafts PR comment; local bare remote skips gh pr create cleanly)
     h.run_worker_once();
 
     let (code, wf_waiting) = h.request("GET", &format!("/workflow-runs/{wf_run_id}"), None);

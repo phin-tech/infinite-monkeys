@@ -1975,6 +1975,29 @@ You MUST call `finish_run` before exiting (do NOT exit without calling it, and d
                     pos_y: 90.0,
                 },
                 automation::WorkflowStepInput {
+                    step_key: "open-pr".to_string(),
+                    name: "Draft PR & Publish".to_string(),
+                    step_kind: crate::state::StepKind::Agent,
+                    check_kind: None,
+                    sub_workflow_id: None,
+                    agent_name: build_agent.to_string(),
+                    prompt_template: "\
+Draft a concise pull request title and Markdown description for {{issue.id}} ({{issue.title}}) in {{project.repo}} (base branch: {{project.default_branch}}).
+
+## Important
+- Do NOT push to GitHub, do NOT run `gh`, and do NOT edit repository files. The worker handles `git push`, `gh pr create`, and attaching the PR URL automatically after you finish.
+
+## Steps
+1. Call `show_issue(id=\"{{issue.id}}\")` and `show_project(project=\"{{issue.project}}\")` to gather the milestone context and verification notes.
+2. Inspect the git diff (`git branch -a --list 'task/{{issue.id}}-*'`, `git log {{project.default_branch}}..<branch> --oneline`, `git diff {{project.default_branch}}...<branch> --stat`).
+3. Call `finish_run(run_id=\"$MONKEYS_RUN_ID\", outcome=\"done\", comment=\"# <PR title>\\n\\n<Markdown body with Summary, Changes, and Verification>\")`."
+                        .to_string(),
+                    enter_state: Some(IssueState::InReview),
+                    is_entry: false,
+                    pos_x: 740.0,
+                    pos_y: 90.0,
+                },
+                automation::WorkflowStepInput {
                     step_key: "wait-pr".to_string(),
                     name: "Wait PR Approval".to_string(),
                     step_kind: crate::state::StepKind::Wait,
@@ -1984,7 +2007,7 @@ You MUST call `finish_run` before exiting (do NOT exit without calling it, and d
                     prompt_template: String::new(),
                     enter_state: Some(IssueState::InReview),
                     is_entry: false,
-                    pos_x: 760.0,
+                    pos_x: 960.0,
                     pos_y: 90.0,
                 },
             ],
@@ -2015,10 +2038,18 @@ You MUST call `finish_run` before exiting (do NOT exit without calling it, and d
                 },
                 automation::WorkflowEdgeInput {
                     from_step: "milestone-check".to_string(),
-                    to_step: Some("wait-pr".to_string()),
+                    to_step: Some("open-pr".to_string()),
                     on_outcome: crate::state::RunOutcome::Done,
                     set_state: None,
                     label: "all tasks done".to_string(),
+                    max_traversals: None,
+                },
+                automation::WorkflowEdgeInput {
+                    from_step: "open-pr".to_string(),
+                    to_step: Some("wait-pr".to_string()),
+                    on_outcome: crate::state::RunOutcome::Done,
+                    set_state: None,
+                    label: "PR ready".to_string(),
                     max_traversals: None,
                 },
                 automation::WorkflowEdgeInput {

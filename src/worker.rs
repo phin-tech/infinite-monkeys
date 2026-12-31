@@ -37,7 +37,10 @@ pub struct WorkerConfig {
 
 struct ActiveJob {
     run_id: String,
+    issue_id: Option<String>,
     step_key: Option<String>,
+    cwd: PathBuf,
+    default_branch: String,
     child: Child,
     started_at: Instant,
     log_path: PathBuf,
@@ -668,12 +671,125 @@ fn spawn_job(
     let step_key = opt_str_field(run, "step_key").map(str::to_string);
     Ok(Some(ActiveJob {
         run_id,
+        issue_id: issue_id.clone(),
         step_key,
+        cwd,
+        default_branch,
         child,
         started_at: Instant::now(),
         log_path,
         _mcp_socket: mcp_socket,
     }))
+}
+
+/// Deterministically push the latest task branch and create/update a GitHub PR via `gh`
+/// when an `open-pr` workflow step completes — keeping GitHub credentials strictly on the worker.
+fn publish_pr_from_worker(base: &str, token: Option<&str>, job: &ActiveJob, fallback_text: &str) {
+    let Some(issue_id) = job.issue_id.as_deref() else {
+        return;
+    };
+    let branch_out = Command::new("git")
+        .current_dir(&job.cwd)
+        .args([
+            "for-each-ref",
+            "--sort=-committerdate",
+            "--format=%(refname:short)",
+            &format!("refs/heads/task/{issue_id}-*"),
+        ])
+        .output();
+    let branch = match branch_out {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .map(str::to_string),
+        _ => None,
+    };
+    let Some(branch) = branch else {
+        eprintln!("[worker] open-pr: no task/{issue_id}-* branch found to push.");
+        return;
+    };
+    let push_ok = Command::new("git")
+        .current_dir(&job.cwd)
+        .args(["push", "-u", "origin", &branch])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !push_ok {
+        eprintln!("[worker] open-pr: git push origin {branch} failed.");
+        return;
+    }
+
+    // Read drafted PR title/body from the latest issue comment or run log tail.
+    let draft = http_json(
+        "GET",
+        &format!("{base}/issues/{issue_id}/comments"),
+        token,
+        None,
+    )
+    .ok()
+    .and_then(|v| {
+        v.as_array()?
+            .last()
+            .and_then(|c| c.get("body"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    })
+    .unwrap_or_else(|| fallback_text.to_string());
+
+    let mut lines = draft.lines();
+    let raw_title = lines
+        .find(|l| !l.trim().is_empty())
+        .map(|l| l.trim().trim_start_matches('#').trim())
+        .filter(|l| !l.is_empty())
+        .unwrap_or(issue_id);
+    let title: String = raw_title.chars().take(120).collect();
+    let body = draft.trim();
+
+    let existing = Command::new("gh")
+        .current_dir(&job.cwd)
+        .args(["pr", "view", &branch, "--json", "url", "-q", ".url"])
+        .output();
+    let pr_url = if let Ok(out) = existing
+        && out.status.success()
+        && !String::from_utf8_lossy(&out.stdout).trim().is_empty()
+    {
+        let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let _ = Command::new("gh")
+            .current_dir(&job.cwd)
+            .args(["pr", "edit", &branch, "--title", &title, "--body", body])
+            .status();
+        Some(url)
+    } else {
+        Command::new("gh")
+            .current_dir(&job.cwd)
+            .args([
+                "pr",
+                "create",
+                "--base",
+                &job.default_branch,
+                "--head",
+                &branch,
+                "--title",
+                &title,
+                "--body",
+                body,
+            ])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|u| !u.is_empty())
+    };
+
+    if let Some(url) = pr_url {
+        eprintln!("[worker] open-pr: published {url}");
+        let _ = http_json(
+            "POST",
+            &format!("{base}/issues/{issue_id}/attachments"),
+            token,
+            Some(&json!({ "url": url, "label": format!("PR for {issue_id}") })),
+        );
+    }
 }
 
 fn detect_silent_failure(tail: &str) -> Option<&'static str> {
@@ -720,8 +836,12 @@ fn reap_finished(
                         continue;
                     }
                     let is_review_step = job.step_key.as_deref() == Some("review");
+                    let is_open_pr_step = job.step_key.as_deref() == Some("open-pr");
                     eprintln!("[worker] {} finished ok ({elapsed:.1}s)", job.run_id);
                     if !dry_run {
+                        if is_open_pr_step {
+                            publish_pr_from_worker(base, token, &job, &tail);
+                        }
                         let payload = if is_review_step {
                             json!({
                                 "outcome": "failed",
