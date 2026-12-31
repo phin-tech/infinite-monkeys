@@ -278,6 +278,62 @@ fn is_spa_path(path: &str) -> bool {
     path == "/" || path == "/app" || path.starts_with("/app/")
 }
 
+const LOG_MAX_LINES_PER_RUN: usize = 500;
+const LOG_MAX_RUNS: usize = 50;
+
+#[derive(Default)]
+struct RunLogBuf {
+    next_seq: u64,
+    lines: std::collections::VecDeque<(u64, String)>,
+}
+
+#[derive(Default)]
+struct LogHub {
+    runs: std::collections::HashMap<String, RunLogBuf>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl LogHub {
+    fn push(&mut self, run_id: &str, new_lines: &[String]) -> u64 {
+        if !self.runs.contains_key(run_id) {
+            if self.order.len() >= LOG_MAX_RUNS
+                && let Some(oldest) = self.order.pop_front()
+            {
+                self.runs.remove(&oldest);
+            }
+            self.order.push_back(run_id.to_string());
+        }
+        let buf = self.runs.entry(run_id.to_string()).or_default();
+        for text in new_lines {
+            buf.next_seq += 1;
+            let seq = buf.next_seq;
+            if buf.lines.len() >= LOG_MAX_LINES_PER_RUN {
+                buf.lines.pop_front();
+            }
+            buf.lines.push_back((seq, text.clone()));
+        }
+        buf.next_seq
+    }
+
+    fn read_after(&self, run_id: &str, after_seq: u64) -> (Vec<Value>, u64) {
+        let Some(buf) = self.runs.get(run_id) else {
+            return (Vec::new(), 0);
+        };
+        let items = buf
+            .lines
+            .iter()
+            .filter(|(seq, _)| *seq > after_seq)
+            .map(|(seq, text)| serde_json::json!({ "seq": seq, "text": text }))
+            .collect();
+        (items, buf.next_seq)
+    }
+}
+
+fn log_hub() -> &'static Mutex<LogHub> {
+    static HUB: std::sync::OnceLock<Mutex<LogHub>> = std::sync::OnceLock::new();
+    HUB.get_or_init(|| Mutex::new(LogHub::default()))
+}
+
 fn handle_request(mut request: tiny_http::Request, shared: &SharedStore, sign_in: &SignIn) {
     let method = request.method().as_str().to_string();
     let url = request.url().to_string();
@@ -333,6 +389,73 @@ fn handle_request(mut request: tiny_http::Request, shared: &SharedStore, sign_in
             response
         } else {
             let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+            if let ["runs", run_id, "logs"] = segments.as_slice()
+                && (method == "GET" || method == "POST")
+            {
+                let auth = http::identify_with_mode(
+                    &locked,
+                    authorization.as_deref(),
+                    cookie.as_deref(),
+                    now(),
+                    sign_in.no_auth,
+                );
+                drop(locked);
+                let mut resp = match auth {
+                    Err(reply) => json(reply.status, &reply.body.to_string()),
+                    Ok(_) if method == "POST" => {
+                        let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                        let mut lines: Vec<String> = parsed
+                            .get("lines")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(|s| s.chars().take(2000).collect())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if lines.is_empty()
+                            && let Some(single) = parsed.get("line").and_then(Value::as_str)
+                        {
+                            lines.push(single.chars().take(2000).collect());
+                        }
+                        let next_seq = log_hub()
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(run_id, &lines);
+                        json(200, &serde_json::json!({ "next_seq": next_seq }).to_string())
+                    }
+                    Ok(_) => {
+                        let after_seq = query
+                            .split('&')
+                            .find_map(|pair| pair.strip_prefix("after="))
+                            .and_then(|v| v.parse::<u64>().ok())
+                            .unwrap_or(0);
+                        let (lines, next_seq) = log_hub()
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .read_after(run_id, after_seq);
+                        json(
+                            200,
+                            &serde_json::json!({
+                                "run_id": run_id,
+                                "lines": lines,
+                                "next_seq": next_seq,
+                            })
+                            .to_string(),
+                        )
+                    }
+                };
+                if let Some(origin) = cors_origin {
+                    resp.add_header(header("Access-Control-Allow-Origin", origin));
+                    resp.add_header(header("Access-Control-Allow-Credentials", "true"));
+                    resp.add_header(header("Vary", "Origin"));
+                }
+                if let Err(error) = request.respond(resp) {
+                    eprintln!("could not answer {method} {path}: {error}");
+                }
+                return;
+            }
             if method == "GET" && segments.as_slice() == ["plugins"] {
                 let auth = http::identify_with_mode(
                     &locked,

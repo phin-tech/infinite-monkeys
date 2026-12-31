@@ -156,6 +156,46 @@
       cancelingRunId = null;
     }
   }
+  let openLogRunId = $state<string | null>(null);
+  let runLogLines = $state<string[]>([]);
+  let runLogSeq = $state(0);
+
+  async function pollRunLogs(runId: string) {
+    try {
+      const res = await api<{ lines: { seq: number; text: string }[]; next_seq: number }>(
+        "GET",
+        `/runs/${encodeURIComponent(runId)}/logs?after=${runLogSeq}`,
+      );
+      if (openLogRunId !== runId) return;
+      if (res.lines.length > 0) {
+        runLogLines = [...runLogLines, ...res.lines.map((l) => l.text)].slice(-500);
+        runLogSeq = res.next_seq;
+      }
+    } catch {
+      // Best-effort live log polling.
+    }
+  }
+
+  function toggleRunLogs(runId: string) {
+    if (openLogRunId === runId) {
+      openLogRunId = null;
+      runLogLines = [];
+      runLogSeq = 0;
+      return;
+    }
+    openLogRunId = runId;
+    runLogLines = [];
+    runLogSeq = 0;
+    void pollRunLogs(runId);
+  }
+
+  $effect(() => {
+    const rid = openLogRunId;
+    if (!rid) return;
+    const timer = setInterval(() => void pollRunLogs(rid), 1000);
+    return () => clearInterval(timer);
+  });
+
   let specMode = $state<"read" | "edit" | "diff">("read");
   let openSpecCommentCount = $state(0);
   let loadedSpecVersion = $state<number | null>(null);
@@ -2439,17 +2479,29 @@
                       <div class="plan-run-prompt">{run.prompt.split("\n")[0]}</div>
                     {/if}
                   </div>
-                  {#if run.status === "queued" || run.status === "running"}
+                  <div class="row" style="gap: 6px; flex: none;">
                     <button
                       type="button"
-                      class="danger small"
-                      disabled={cancelingRunId === run.id}
-                      onclick={() => void cancelPlanRun(run.id)}
+                      class="small"
+                      onclick={() => toggleRunLogs(run.id)}
                     >
-                      {cancelingRunId === run.id ? "Canceling…" : "Cancel"}
+                      {openLogRunId === run.id ? "Hide logs" : "Logs"}
                     </button>
-                  {/if}
+                    {#if run.status === "queued" || run.status === "running"}
+                      <button
+                        type="button"
+                        class="danger small"
+                        disabled={cancelingRunId === run.id}
+                        onclick={() => void cancelPlanRun(run.id)}
+                      >
+                        {cancelingRunId === run.id ? "Canceling…" : "Cancel"}
+                      </button>
+                    {/if}
+                  </div>
                 </div>
+                {#if openLogRunId === run.id}
+                  <pre class="plan-run-log mono">{runLogLines.length > 0 ? runLogLines.join("\n") : "No in-memory log lines captured yet (logs live only in server RAM while running/recent)."}</pre>
+                {/if}
               {/each}
             </div>
           {/if}
@@ -3781,6 +3833,20 @@
     font-size: 11.5px;
     color: var(--danger-text, #b8221e);
     word-break: break-word;
+  }
+  .plan-run-log {
+    margin: 0;
+    padding: 8px 10px;
+    max-height: 220px;
+    overflow: auto;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--surface-muted);
+    color: var(--text-secondary);
+    font-size: 11px;
+    line-height: 1.45;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
 
   /* Compact Task Detail Layout */

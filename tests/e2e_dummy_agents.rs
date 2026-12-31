@@ -609,6 +609,23 @@ fn flag_error_crash_and_config_errors() {
             .unwrap_or("")
             .contains("fatal dummy crash sentinel")
     );
+    let (log_code, logs_resp) = h.request("GET", &format!("/runs/{r_crash_id}/logs?after=0"), None);
+    assert_eq!(log_code, 200, "get run logs: {logs_resp}");
+    assert!(
+        logs_resp["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["text"].as_str().unwrap_or("").contains("fatal dummy crash sentinel")),
+        "expected crash sentinel in in-memory logs: {logs_resp}"
+    );
+    let next_seq = logs_resp["next_seq"].as_u64().unwrap();
+    let (_, empty_after) = h.request(
+        "GET",
+        &format!("/runs/{r_crash_id}/logs?after={next_seq}"),
+        None,
+    );
+    assert_eq!(empty_after["lines"].as_array().unwrap().len(), 0);
 
     // 4. unknown agent_type -> failed pointing to Settings
     let r_unk_id = enqueue(&iss_u, &unknown_type_id);

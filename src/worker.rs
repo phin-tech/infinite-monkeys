@@ -44,6 +44,7 @@ struct ActiveJob {
     child: Child,
     started_at: Instant,
     log_path: PathBuf,
+    pending_logs: Arc<Mutex<Vec<String>>>,
     _mcp_socket: Option<crate::mcp_proxy::RunMcpSocket>,
 }
 
@@ -643,13 +644,20 @@ fn spawn_job(
         .spawn()
         .with_context(|| format!("failed to spawn {}", argv[0]))?;
 
+    let pending_logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     if let Some(stdout) = child.stdout.take() {
         let log_out = Arc::clone(&log_file);
+        let pending_out = Arc::clone(&pending_logs);
         let id_out = run_id.clone();
         thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 if let Ok(mut f) = log_out.lock() {
                     let _ = writeln!(f, "{line}");
+                }
+                if let Ok(mut buf) = pending_out.lock()
+                    && buf.len() < 500
+                {
+                    buf.push(line.clone());
                 }
                 eprintln!("[{id_out}] {line}");
             }
@@ -657,11 +665,17 @@ fn spawn_job(
     }
     if let Some(stderr) = child.stderr.take() {
         let log_err = Arc::clone(&log_file);
+        let pending_err = Arc::clone(&pending_logs);
         let id_err = run_id.clone();
         thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                 if let Ok(mut f) = log_err.lock() {
                     let _ = writeln!(f, "{line}");
+                }
+                if let Ok(mut buf) = pending_err.lock()
+                    && buf.len() < 500
+                {
+                    buf.push(format!("[err] {line}"));
                 }
                 eprintln!("[{id_err}:err] {line}");
             }
@@ -678,6 +692,7 @@ fn spawn_job(
         child,
         started_at: Instant::now(),
         log_path,
+        pending_logs,
         _mcp_socket: mcp_socket,
     }))
 }
@@ -805,6 +820,23 @@ fn detect_silent_failure(tail: &str) -> Option<&'static str> {
     None
 }
 
+fn flush_job_logs(base: &str, token: Option<&str>, job: &ActiveJob) {
+    let lines: Vec<String> = job
+        .pending_logs
+        .lock()
+        .map(|mut buf| std::mem::take(&mut *buf))
+        .unwrap_or_default();
+    if lines.is_empty() {
+        return;
+    }
+    let _ = http_json(
+        "POST",
+        &format!("{base}/runs/{}/logs", job.run_id),
+        token,
+        Some(&json!({ "lines": lines })),
+    );
+}
+
 fn reap_finished(
     base: &str,
     token: Option<&str>,
@@ -813,6 +845,9 @@ fn reap_finished(
 ) -> Vec<ActiveJob> {
     let mut still_running = Vec::new();
     for mut job in active {
+        if !dry_run {
+            flush_job_logs(base, token, &job);
+        }
         match job.child.try_wait() {
             Ok(Some(status)) => {
                 let elapsed = job.started_at.elapsed().as_secs_f64();
