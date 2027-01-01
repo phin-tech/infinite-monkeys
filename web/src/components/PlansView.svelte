@@ -1856,6 +1856,7 @@
             project={proj}
             onViewDiff={() => openPlanSpec("diff")}
             onOpenSpec={() => openPlanSpec("read")}
+            onOpenRun={onOpenRun}
             onLedgerMetaChange={(meta) => {
               ledgerEntryCount = meta.totalEntries;
               openSpecCommentCount = meta.openCommentCount;

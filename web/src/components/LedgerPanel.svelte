@@ -7,14 +7,39 @@
   } from "../lib/markdown";
   import type {
     ApprovalStatus,
+    Comment,
     PlanReviewResponse,
     Project,
     ProjectEvent,
+    Run,
     SpecComment,
     SpecRevision,
   } from "../lib/types";
 
-  type LedgerFilter = "all" | "reviews" | "revisions" | "comments" | "activity";
+  type LedgerFilter =
+    | "all"
+    | "outputs"
+    | "reviews"
+    | "revisions"
+    | "comments"
+    | "activity";
+
+  interface RunOutputEntry {
+    kind: "run_output";
+    key: string;
+    run: Run;
+    stepLabel: string;
+    isReview: boolean;
+    body: string;
+    createdAt: number;
+  }
+
+  interface AgentCommentEntry {
+    kind: "agent_comment";
+    key: string;
+    comment: Comment;
+    createdAt: number;
+  }
 
   interface ReviewEntry {
     kind: "review";
@@ -64,17 +89,25 @@
     tone: "ok" | "info" | "warn" | "muted";
   }
 
-  type LedgerItem = ReviewEntry | RevisionEntry | CommentEntry | ActivityEntry;
+  type LedgerItem =
+    | ReviewEntry
+    | RunOutputEntry
+    | AgentCommentEntry
+    | RevisionEntry
+    | CommentEntry
+    | ActivityEntry;
 
   let {
     project,
     onViewDiff,
     onOpenSpec,
+    onOpenRun,
     onLedgerMetaChange,
   }: {
     project: Project;
     onViewDiff: () => void;
     onOpenSpec?: () => void;
+    onOpenRun?: (runId: string) => void;
     onLedgerMetaChange?: (meta: {
       totalEntries: number;
       reviewCount: number;
@@ -88,8 +121,51 @@
   let filter = $state<LedgerFilter>("all");
   let events = $state<ProjectEvent[]>([]);
   let reviewData = $state<PlanReviewResponse | null>(null);
+  let projectRuns = $state<Run[]>([]);
+  let projectComments = $state<Comment[]>([]);
+  let expandedOutputs = $state<Record<string, boolean>>({});
+  let copiedKey = $state<string | null>(null);
   let loading = $state(false);
   let error = $state("");
+
+  function formatStepLabel(stepKey: string | null): string {
+    if (!stepKey) return "Run";
+    return stepKey
+      .split(/[_\-]+/)
+      .filter(Boolean)
+      .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+      .join(" ");
+  }
+
+  function isReviewStep(stepKey: string | null): boolean {
+    if (!stepKey) return false;
+    return /review|audit|qa|verify/i.test(stepKey);
+  }
+
+  function runOutcomeTone(run: Run): "ok" | "warn" | "bad" | "info" | "muted" {
+    if (run.outcome === "done" || run.outcome === "approved") return "ok";
+    if (run.outcome === "changes_requested") return "warn";
+    if (run.outcome === "failed" || run.status === "failed") return "bad";
+    if (run.status === "running") return "info";
+    return "muted";
+  }
+
+  function runOutcomeLabel(run: Run): string {
+    if (run.outcome) return run.outcome.replaceAll("_", " ");
+    return run.status;
+  }
+
+  async function copyOutput(key: string, text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      copiedKey = key;
+      setTimeout(() => {
+        if (copiedKey === key) copiedKey = null;
+      }, 1600);
+    } catch {
+      // Ignore clipboard errors.
+    }
+  }
 
   let loadSeq = 0;
   let trackedProjectId = "";
@@ -162,13 +238,22 @@
     error = "";
     try {
       const encoded = encodeURIComponent(projectId);
-      const [loadedEvents, loadedReviews] = await Promise.all([
-        api<ProjectEvent[]>("GET", `/projects/${encoded}/events`),
-        api<PlanReviewResponse>("GET", `/projects/${encoded}/reviews`),
-      ]);
+      const [loadedEvents, loadedReviews, loadedRuns, loadedComments] =
+        await Promise.all([
+          api<ProjectEvent[]>("GET", `/projects/${encoded}/events`),
+          api<PlanReviewResponse>("GET", `/projects/${encoded}/reviews`),
+          api<Run[]>("GET", `/runs?project_id=${encoded}&limit=100`).catch(
+            () => [] as Run[],
+          ),
+          api<Comment[]>("GET", `/projects/${encoded}/comments`).catch(
+            () => [] as Comment[],
+          ),
+        ]);
       if (seq !== loadSeq) return;
       events = Array.isArray(loadedEvents) ? loadedEvents : [];
       reviewData = loadedReviews;
+      projectRuns = Array.isArray(loadedRuns) ? loadedRuns : [];
+      projectComments = Array.isArray(loadedComments) ? loadedComments : [];
     } catch (err) {
       if (seq !== loadSeq) return;
       error = err instanceof Error ? err.message : String(err);
@@ -187,6 +272,8 @@
       trackedSignature = sig;
       events = [];
       reviewData = null;
+      projectRuns = [];
+      projectComments = [];
       error = "";
       void loadLedger(pid);
       return;
@@ -324,6 +411,48 @@
     commentItems.filter((c) => c.comment.status === "open").length,
   );
 
+  let runOutputItems = $derived.by((): RunOutputEntry[] => {
+    const out: RunOutputEntry[] = [];
+    for (const run of projectRuns) {
+      const body = (run.output_comment ?? "").trim();
+      const err = (run.error ?? "").trim();
+      if (!body && !err) continue;
+      out.push({
+        kind: "run_output",
+        key: `run-output-${run.id}`,
+        run,
+        stepLabel: formatStepLabel(run.step_key),
+        isReview: isReviewStep(run.step_key),
+        body,
+        createdAt: run.finished_at ?? run.started_at ?? run.created_at,
+      });
+    }
+    return out;
+  });
+
+  let runOutputIds = $derived(
+    new Set(runOutputItems.map((item) => item.run.id)),
+  );
+
+  let runCommentIds = $derived(
+    new Set(
+      projectRuns
+        .map((r) => r.comment_id)
+        .filter((id): id is number => id != null),
+    ),
+  );
+
+  let agentCommentItems = $derived.by((): AgentCommentEntry[] => {
+    return projectComments
+      .filter((c) => !runCommentIds.has(c.id) && c.body.trim().length > 0)
+      .map((c) => ({
+        kind: "agent_comment",
+        key: `agent-comment-${c.id}`,
+        comment: c,
+        createdAt: c.created_at,
+      }));
+  });
+
   let activityItems = $derived.by((): ActivityEntry[] => {
     const out: ActivityEntry[] = [];
     for (const ev of events) {
@@ -339,6 +468,13 @@
           : {};
       const runId =
         ev.run_id ?? (typeof d.run_id === "string" ? d.run_id : null);
+      if (
+        (ev.kind === "run_finished" || ev.kind === "run_completed") &&
+        runId &&
+        runOutputIds.has(runId)
+      ) {
+        continue;
+      }
       const workflowRunId =
         ev.workflow_run_id ??
         (typeof d.workflow_run_id === "string" ? d.workflow_run_id : null);
@@ -406,9 +542,13 @@
   function kindRank(kind: LedgerItem["kind"]): number {
     switch (kind) {
       case "review":
+        return 5;
+      case "run_output":
         return 4;
-      case "activity":
+      case "agent_comment":
         return 3;
+      case "activity":
+        return 2;
       case "comment":
         return 2;
       case "revision":
@@ -419,6 +559,8 @@
   let allItems = $derived.by((): LedgerItem[] => {
     const merged: LedgerItem[] = [
       ...reviewItems,
+      ...runOutputItems,
+      ...agentCommentItems,
       ...activityItems,
       ...revisionItems,
       ...commentItems,
@@ -450,12 +592,22 @@
     switch (filter) {
       case "all":
         return allItems;
+      case "outputs":
+        return allItems.filter(
+          (i) => i.kind === "run_output" || i.kind === "agent_comment",
+        );
       case "reviews":
-        return allItems.filter((i) => i.kind === "review");
+        return allItems.filter(
+          (i) =>
+            i.kind === "review" ||
+            (i.kind === "run_output" && i.isReview),
+        );
       case "revisions":
         return allItems.filter((i) => i.kind === "revision");
       case "comments":
-        return allItems.filter((i) => i.kind === "comment");
+        return allItems.filter(
+          (i) => i.kind === "comment" || i.kind === "agent_comment",
+        );
       case "activity":
         return allItems.filter((i) => i.kind === "activity");
     }
@@ -573,11 +725,23 @@
       </button>
       <button
         type="button"
+        class={["ledger-pill", filter === "outputs" && "active"]}
+        onclick={() => (filter = "outputs")}
+      >
+        <span>Outputs</span>
+        <span class="ledger-pill-count mono">
+          {runOutputItems.length + agentCommentItems.length}
+        </span>
+      </button>
+      <button
+        type="button"
         class={["ledger-pill", filter === "reviews" && "active"]}
         onclick={() => (filter = "reviews")}
       >
         <span>Reviews</span>
-        <span class="ledger-pill-count mono">{reviewItems.length}</span>
+        <span class="ledger-pill-count mono">
+          {reviewItems.length + runOutputItems.filter((r) => r.isReview).length}
+        </span>
       </button>
       <button
         type="button"
@@ -667,7 +831,128 @@
   {:else}
     <div class="ledger-timeline" role="feed" aria-label="Review and activity ledger">
       {#each visibleItems as item (item.key)}
-        {#if item.kind === "activity"}
+        {#if item.kind === "run_output"}
+          {@const isLong = item.body.length > 900 || countLines(item.body) > 18}
+          {@const isExpanded =
+            !isLong || (expandedOutputs[item.key] ?? item.isReview)}
+          <article class="ledger-row">
+            <div
+              class={["ledger-marker", `output-${runOutcomeTone(item.run)}`]}
+              aria-hidden="true"
+            >
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="4 17 10 11 4 5" />
+                <line x1="12" y1="19" x2="20" y2="19" />
+              </svg>
+            </div>
+
+            <div class={["ledger-card", "panel", "card-run-output", item.isReview && "card-code-review"]}>
+              <div class="ledger-head">
+                <div class="ledger-head-left">
+                  <span class="pill {runOutcomeTone(item.run)}">
+                    {item.stepLabel} · {runOutcomeLabel(item.run)}
+                  </span>
+                  <span class="ledger-actor">{item.run.agent_name}</span>
+                  {#if item.run.model}
+                    <span class="pill mono">{item.run.model}</span>
+                  {/if}
+                  <span class="pill mono">{item.run.id}</span>
+                  {#if item.run.cost_usd > 0}
+                    <span class="meta mono num">
+                      ${item.run.cost_usd.toFixed(3)}
+                    </span>
+                  {/if}
+                </div>
+                <div class="ledger-head-right">
+                  {#if item.body}
+                    <button
+                      type="button"
+                      class="ghost small"
+                      onclick={() => void copyOutput(item.key, item.body)}
+                    >
+                      {copiedKey === item.key ? "Copied" : "Copy"}
+                    </button>
+                  {/if}
+                  {#if onOpenRun}
+                    <button
+                      type="button"
+                      class="ghost small"
+                      onclick={() => onOpenRun(item.run.id)}
+                    >
+                      Open run
+                    </button>
+                  {/if}
+                  <time class="ledger-time mono">{formatTime(item.createdAt)}</time>
+                </div>
+              </div>
+
+              {#if item.run.error}
+                <div class="error" role="alert" style="margin: 8px 0 0;">
+                  {item.run.error}
+                </div>
+              {/if}
+
+              {#if item.body}
+                <div class={["ledger-note-body", "ledger-output-body", !isExpanded && "collapsed"]}>
+                  {@render renderMarkdownBody(item.body)}
+                </div>
+                {#if isLong}
+                  <div class="ledger-output-toggle">
+                    <button
+                      type="button"
+                      class="ghost small"
+                      onclick={() => {
+                        expandedOutputs = {
+                          ...expandedOutputs,
+                          [item.key]: !isExpanded,
+                        };
+                      }}
+                    >
+                      {isExpanded
+                        ? "Collapse output"
+                        : `Read full output (${countLines(item.body)} lines)`}
+                    </button>
+                  </div>
+                {/if}
+              {/if}
+            </div>
+          </article>
+        {:else if item.kind === "agent_comment"}
+          <article class="ledger-row">
+            <div class="ledger-marker comment-open" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+              </svg>
+            </div>
+
+            <div class="ledger-card panel card-run-output">
+              <div class="ledger-head">
+                <div class="ledger-head-left">
+                  <span class="pill info">Agent note</span>
+                  <span class="ledger-actor">{item.comment.agent}</span>
+                  {#if item.comment.run_id}
+                    <span class="pill mono">{item.comment.run_id}</span>
+                  {/if}
+                </div>
+                <div class="ledger-head-right">
+                  {#if onOpenRun && item.comment.run_id}
+                    <button
+                      type="button"
+                      class="ghost small"
+                      onclick={() => onOpenRun(item.comment.run_id!)}
+                    >
+                      Open run
+                    </button>
+                  {/if}
+                  <time class="ledger-time mono">{formatTime(item.createdAt)}</time>
+                </div>
+              </div>
+              <div class="ledger-note-body">
+                {@render renderMarkdownBody(item.comment.body)}
+              </div>
+            </div>
+          </article>
+        {:else if item.kind === "activity"}
           <article class="ledger-row ledger-row-flat">
             <div class="ledger-marker" aria-hidden="true">
               <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
@@ -1246,6 +1531,49 @@
   .md-link {
     color: var(--info-text);
     text-decoration: underline;
+  }
+
+  .card-run-output {
+    border-left: 3px solid var(--border-strong);
+  }
+  .card-code-review {
+    border-left: 3px solid var(--accent);
+  }
+  .ledger-marker.output-ok {
+    color: var(--ok-text);
+    border-color: var(--ok-border);
+    background: var(--ok-bg);
+  }
+  .ledger-marker.output-warn {
+    color: var(--warn-text);
+    border-color: var(--warn-border);
+    background: var(--warn-bg);
+  }
+  .ledger-marker.output-bad {
+    color: var(--bad-text);
+    border-color: var(--bad-border);
+    background: var(--bad-bg);
+  }
+  .ledger-marker.output-info {
+    color: var(--info-text);
+    border-color: var(--info-border);
+    background: var(--info-bg);
+  }
+  .ledger-output-body {
+    max-width: 74ch;
+    line-height: 1.6;
+  }
+  .ledger-output-body.collapsed {
+    max-height: 220px;
+    overflow: hidden;
+    position: relative;
+    mask-image: linear-gradient(to bottom, #000 65%, transparent 100%);
+    -webkit-mask-image: linear-gradient(to bottom, #000 65%, transparent 100%);
+  }
+  .ledger-output-toggle {
+    margin-top: 8px;
+    display: flex;
+    justify-content: flex-start;
   }
 
   @media (max-width: 640px) {
