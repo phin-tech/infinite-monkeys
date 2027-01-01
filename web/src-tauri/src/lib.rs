@@ -8,7 +8,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 const LOCAL_LISTEN: &str = "127.0.0.1:8088";
@@ -279,10 +279,79 @@ fn clear_local_worker_logs(state: State<'_, LocalWorkerState>) {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DesktopPrefs {
+    #[serde(default)]
+    auto_start_worker: bool,
+    #[serde(default = "default_max_workers")]
+    max_workers: u32,
+}
+
+fn default_max_workers() -> u32 {
+    2
+}
+
+impl Default for DesktopPrefs {
+    fn default() -> Self {
+        Self {
+            auto_start_worker: false,
+            max_workers: default_max_workers(),
+        }
+    }
+}
+
+fn desktop_prefs_path(app: &AppHandle) -> Option<PathBuf> {
+    app.path()
+        .app_data_dir()
+        .ok()
+        .map(|d| d.join("desktop-prefs.json"))
+}
+
+fn load_desktop_prefs(app: &AppHandle) -> DesktopPrefs {
+    let Some(path) = desktop_prefs_path(app) else {
+        return DesktopPrefs::default();
+    };
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<DesktopPrefs>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_desktop_prefs(app: &AppHandle, prefs: &DesktopPrefs) -> Result<(), String> {
+    let path = desktop_prefs_path(app)
+        .ok_or_else(|| "Could not resolve app data directory.".to_string())?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Could not create app data dir: {e}"))?;
+    }
+    let body = serde_json::to_string_pretty(prefs)
+        .map_err(|e| format!("Could not serialize desktop prefs: {e}"))?;
+    std::fs::write(path, body).map_err(|e| format!("Could not write desktop prefs: {e}"))
+}
+
 #[tauri::command]
-fn start_local_worker(
+fn get_desktop_prefs(app: AppHandle) -> DesktopPrefs {
+    load_desktop_prefs(&app)
+}
+
+#[tauri::command]
+fn set_desktop_prefs(
     app: AppHandle,
-    state: State<'_, LocalWorkerState>,
+    auto_start_worker: bool,
+    max_workers: Option<u32>,
+) -> Result<DesktopPrefs, String> {
+    let mut prefs = load_desktop_prefs(&app);
+    prefs.auto_start_worker = auto_start_worker;
+    if let Some(mw) = max_workers {
+        prefs.max_workers = mw.max(1);
+    }
+    save_desktop_prefs(&app, &prefs)?;
+    Ok(prefs)
+}
+
+fn spawn_local_worker(
+    app: &AppHandle,
+    state: &LocalWorkerState,
     server_url: Option<String>,
     max_workers: Option<u32>,
 ) -> Result<WorkerStatus, String> {
@@ -298,8 +367,16 @@ fn start_local_worker(
         .unwrap_or_else(|| format!("http://{LOCAL_LISTEN}"));
     let max_w = max_workers.unwrap_or(2).max(1);
     let bin = resolve_monkeys_binary();
+    let worker_cwd = app
+        .path()
+        .app_data_dir()
+        .ok()
+        .or_else(|| std::env::var("HOME").ok().map(PathBuf::from))
+        .unwrap_or_else(std::env::temp_dir);
+    let _ = std::fs::create_dir_all(&worker_cwd);
 
     let mut child = Command::new(&bin)
+        .current_dir(&worker_cwd)
         .env("PATH", acp::augmented_path())
         .args([
             "worker",
@@ -326,7 +403,7 @@ fn start_local_worker(
     let out = snapshot_locked(&mut inner);
     drop(inner);
 
-    let shared_out = state.inner().clone();
+    let shared_out = state.clone();
     let app_out = app.clone();
     if let Some(stream) = stdout {
         std::thread::spawn(move || {
@@ -336,7 +413,7 @@ fn start_local_worker(
         });
     }
 
-    let shared_err = state.inner().clone();
+    let shared_err = state.clone();
     let app_err = app.clone();
     if let Some(stream) = stderr {
         std::thread::spawn(move || {
@@ -352,6 +429,16 @@ fn start_local_worker(
 
     let _ = app.emit("worker-status", &out);
     Ok(out)
+}
+
+#[tauri::command]
+fn start_local_worker(
+    app: AppHandle,
+    state: State<'_, LocalWorkerState>,
+    server_url: Option<String>,
+    max_workers: Option<u32>,
+) -> Result<WorkerStatus, String> {
+    spawn_local_worker(&app, state.inner(), server_url, max_workers)
 }
 
 #[tauri::command]
@@ -454,6 +541,8 @@ pub fn run() {
             start_local_worker,
             stop_local_worker,
             clear_local_worker_logs,
+            get_desktop_prefs,
+            set_desktop_prefs,
             pick_local_folder,
             desktop_oauth_login,
             acp::acp_session_status,
@@ -466,6 +555,23 @@ pub fn run() {
         ])
         .setup(|app| {
             ensure_local_server(app);
+            let handle = app.handle();
+            let prefs = load_desktop_prefs(handle);
+            if prefs.auto_start_worker
+                && let Some(worker_state) = app.try_state::<LocalWorkerState>()
+            {
+                let server_url = app
+                    .try_state::<LocalServerState>()
+                    .and_then(|s| s.url.lock().ok().and_then(|g| g.clone()));
+                if let Err(err) = spawn_local_worker(
+                    handle,
+                    worker_state.inner(),
+                    server_url,
+                    Some(prefs.max_workers),
+                ) {
+                    eprintln!("auto-start local worker failed: {err}");
+                }
+            }
             Ok(())
         })
         .build(tauri::generate_context!())

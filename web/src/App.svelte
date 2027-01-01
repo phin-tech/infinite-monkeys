@@ -1,5 +1,10 @@
 <script lang="ts">
-  import type { Identity, Issue, ProjectSummary, WorkflowDetail } from "./lib/types";
+  import type {
+    Identity,
+    ProjectSummary,
+    Run,
+    WorkflowDetail,
+  } from "./lib/types";
   import { api, getToken, initLocalServerUrl, setToken } from "./lib/api";
   import { navigate, parseRoute, type RouteState, type TabId } from "./lib/router";
   import TopBar from "./components/TopBar.svelte";
@@ -8,9 +13,11 @@
   import PlansView from "./components/PlansView.svelte";
   import SchedulesView from "./components/SchedulesView.svelte";
   import WorkflowsView from "./components/WorkflowsView.svelte";
+  import RunsView from "./components/RunsView.svelte";
   import WorkerView from "./components/WorkerView.svelte";
   import SettingsView from "./components/SettingsView.svelte";
   import ServerConnectionCard from "./components/ServerConnectionCard.svelte";
+  import OnboardingWizard from "./components/OnboardingWizard.svelte";
 
   const initialRoute = parseRoute(
     typeof window !== "undefined" ? window.location.pathname : "/",
@@ -21,15 +28,21 @@
   let activeTab = $state<TabId>(initialRoute.tab);
   let showArchived = $state(false);
   let selectedProjectId = $state<string | null>(initialRoute.projectId);
-  let selectedIssueId = $state<string | null>(initialRoute.issueId);
   let selectedWorkflowId = $state<string | null>(initialRoute.workflowId);
   let selectedWorkflowRunId = $state<string | null>(initialRoute.workflowRunId);
+  let selectedRunId = $state<string | null>(initialRoute.runId ?? null);
 
   let projects = $state<ProjectSummary[]>([]);
-  let issues = $state<Issue[]>([]);
   let workflows = $state<WorkflowDetail[]>([]);
+  let runs = $state<Run[]>([]);
   let bannerError = $state("");
   let autoSelectedInitialPlan = false;
+  let onboardingOpen = $state(false);
+  let checkedInitialOnboarding = false;
+
+  const activeRunCount = $derived(
+    runs.filter((r) => r.status === "running").length,
+  );
 
   async function loadProjects() {
     projects = await api<ProjectSummary[]>(
@@ -43,7 +56,6 @@
       !autoSelectedInitialPlan &&
       activeTab === "plans" &&
       !selectedProjectId &&
-      !selectedIssueId &&
       projects.length > 0
     ) {
       autoSelectedInitialPlan = true;
@@ -52,22 +64,19 @@
     }
   });
 
-  async function loadIssues() {
-    issues = await api<Issue[]>(
-      "GET",
-      `/issues?include_archived=${showArchived ? "true" : "false"}`,
-    );
-  }
-
   async function loadWorkflows() {
     workflows = await api<WorkflowDetail[]>("GET", "/workflows");
+  }
+
+  async function loadRuns() {
+    runs = await api<Run[]>("GET", "/runs?limit=200");
   }
 
   async function refreshAll() {
     if (!me) return;
     bannerError = "";
     try {
-      await Promise.all([loadProjects(), loadIssues(), loadWorkflows()]);
+      await Promise.all([loadProjects(), loadWorkflows(), loadRuns()]);
     } catch (err) {
       bannerError = err instanceof Error ? err.message : String(err);
     }
@@ -94,18 +103,18 @@
     return {
       tab: activeTab,
       projectId: selectedProjectId,
-      issueId: selectedIssueId,
       workflowId: selectedWorkflowId,
       workflowRunId: selectedWorkflowRunId,
+      runId: selectedRunId,
     };
   }
 
   function applyRoute(route: RouteState) {
     activeTab = route.tab;
     selectedProjectId = route.projectId;
-    selectedIssueId = route.issueId;
     selectedWorkflowId = route.workflowId;
     selectedWorkflowRunId = route.workflowRunId;
+    selectedRunId = route.runId ?? null;
   }
 
   $effect(() => {
@@ -131,11 +140,26 @@
   $effect(() => {
     if (!me) {
       projects = [];
-      issues = [];
       workflows = [];
+      runs = [];
       return;
     }
     void refreshAll();
+    if (!checkedInitialOnboarding) {
+      checkedInitialOnboarding = true;
+      const dismissed =
+        typeof localStorage !== "undefined" &&
+        localStorage.getItem("monkeys.onboarding.dismissed") === "1";
+      if (!dismissed) {
+        void api<unknown[]>("GET", "/agent-profiles")
+          .then((profiles) => {
+            if (Array.isArray(profiles) && profiles.length === 0) {
+              onboardingOpen = true;
+            }
+          })
+          .catch(() => {});
+      }
+    }
     const timer = setInterval(() => {
       void refreshAll();
     }, 10_000);
@@ -170,26 +194,22 @@
     me = null;
     activeTab = "plans";
     selectedProjectId = null;
-    selectedIssueId = null;
     selectedWorkflowId = null;
     selectedWorkflowRunId = null;
+    selectedRunId = null;
     navigate(currentRoute(), true);
     bannerError = "";
   }
 
   function handleTab(t: TabId) {
     if (t !== "workflows") selectedWorkflowRunId = null;
+    if (t !== "runs") selectedRunId = null;
     activeTab = t;
     navigate(currentRoute());
   }
 
   function handleSelectProject(id: string | null) {
     selectedProjectId = id;
-    navigate(currentRoute());
-  }
-
-  function handleSelectIssue(id: string | null) {
-    selectedIssueId = id;
     navigate(currentRoute());
   }
 
@@ -206,27 +226,43 @@
     navigate(currentRoute(), replace);
   }
 
+  function handleSelectRun(id: string | null, replace = false) {
+    selectedRunId = id;
+    navigate(currentRoute(), replace);
+  }
+
+  function handleRunsChanged(nextRuns: Run[]) {
+    runs = nextRuns;
+  }
+
   function handleToggleShowArchived(v: boolean) {
     showArchived = v;
     if (me) {
-      void Promise.all([loadProjects(), loadIssues()]).catch((err) => {
+      void loadProjects().catch((err) => {
         bannerError = err instanceof Error ? err.message : String(err);
       });
     }
   }
 
-  function openIssueFromElsewhere(issueId: string) {
-    const match = issues.find((i) => i.id === issueId);
-    selectedProjectId = match?.project ?? null;
-    selectedIssueId = issueId;
+  function openPlanFromElsewhere(projectId: string) {
+    selectedProjectId = projectId;
     selectedWorkflowRunId = null;
+    selectedRunId = null;
     activeTab = "plans";
     navigate(currentRoute());
   }
 
   function openWorkflowRunFromElsewhere(workflowRunId: string) {
     selectedWorkflowRunId = workflowRunId;
+    selectedRunId = null;
     activeTab = "workflows";
+    navigate(currentRoute());
+  }
+
+  function openRunsFromElsewhere(runId: string | null = null) {
+    selectedRunId = runId;
+    selectedWorkflowRunId = null;
+    activeTab = "runs";
     navigate(currentRoute());
   }
 </script>
@@ -234,6 +270,7 @@
 <TopBar
   {activeTab}
   onTab={handleTab}
+  {activeRunCount}
   {me}
   onConnectToken={handleConnectToken}
   onLogout={handleLogout}
@@ -258,15 +295,13 @@
 {:else if activeTab === "plans"}
   <PlansView
     {projects}
-    {issues}
     {workflows}
     {showArchived}
     {selectedProjectId}
-    {selectedIssueId}
     onToggleShowArchived={handleToggleShowArchived}
     onSelectProject={handleSelectProject}
-    onSelectIssue={handleSelectIssue}
     onOpenWorkflowRun={openWorkflowRunFromElsewhere}
+    onOpenRun={openRunsFromElsewhere}
     onRefresh={refreshAll}
   />
 {:else if activeTab === "schedules"}
@@ -274,25 +309,43 @@
     {projects}
     {workflows}
     isLocal={me?.via === "local"}
-    onOpenIssue={openIssueFromElsewhere}
+    onOpenPlan={openPlanFromElsewhere}
     onOpenWorkflowRun={openWorkflowRunFromElsewhere}
   />
 {:else if activeTab === "workflows"}
   <WorkflowsView
     {projects}
-    {issues}
     {selectedWorkflowId}
     {selectedWorkflowRunId}
     onSelectWorkflow={handleSelectWorkflow}
     onSelectWorkflowRun={handleSelectWorkflowRun}
-    onOpenIssue={openIssueFromElsewhere}
+    onOpenRuns={openRunsFromElsewhere}
+    onOpenPlan={openPlanFromElsewhere}
     onWorkflowsChanged={loadWorkflows}
+  />
+{:else if activeTab === "runs"}
+  <RunsView
+    {projects}
+    {workflows}
+    {me}
+    {selectedRunId}
+    onSelectRun={handleSelectRun}
+    onOpenWorkflowRun={openWorkflowRunFromElsewhere}
+    onOpenPlan={openPlanFromElsewhere}
+    onRunsChanged={handleRunsChanged}
   />
 {:else if activeTab === "worker"}
   <WorkerView />
 {:else}
-  <SettingsView />
+  <SettingsView onOpenOnboarding={() => (onboardingOpen = true)} />
 {/if}
+
+<OnboardingWizard
+  open={onboardingOpen}
+  onClose={() => (onboardingOpen = false)}
+  onOpenWorkflowRun={openWorkflowRunFromElsewhere}
+  onCompleted={() => void refreshAll()}
+/>
 
 <ContextMenu />
 <ToastStack />

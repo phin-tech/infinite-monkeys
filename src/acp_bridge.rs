@@ -320,7 +320,11 @@ fn handle_stdout_line(
                         inner.session_id = sid.clone();
                         inner.connected = true;
                         inner.last_error = None;
-                        push_event_locked(&mut inner, "session_ready", json!({ "session_id": sid }));
+                        push_event_locked(
+                            &mut inner,
+                            "session_ready",
+                            json!({ "session_id": sid }),
+                        );
                     }
                     Some(PendingKind::Prompt) => {
                         push_event_locked(&mut inner, "turn_end", result);
@@ -390,7 +394,10 @@ fn start_session(state: &AcpState, req: AcpStartRequest) -> Result<AcpStatusSnap
     }
     let cwd = req.cwd.trim().to_string();
     if cwd.is_empty() || !Path::new(&cwd).is_dir() {
-        return Err(format!("Project repo directory does not exist: {}", req.cwd));
+        return Err(format!(
+            "Project repo directory does not exist: {}",
+            req.cwd
+        ));
     }
     let mcp_url = req.mcp_url.trim().to_string();
     if !mcp_url.starts_with("http://") && !mcp_url.starts_with("https://") {
@@ -499,10 +506,9 @@ fn reply_json(request: Request, origin: Option<&str>, status: u16, body: &Value)
         if let Ok(h) = Header::from_bytes(&b"Access-Control-Allow-Origin"[..], orig.as_bytes()) {
             headers.push(h);
         }
-        if let Ok(h) = Header::from_bytes(
-            &b"Access-Control-Allow-Headers"[..],
-            &b"Content-Type"[..],
-        ) {
+        if let Ok(h) =
+            Header::from_bytes(&b"Access-Control-Allow-Headers"[..], &b"Content-Type"[..])
+        {
             headers.push(h);
         }
         if let Ok(h) = Header::from_bytes(

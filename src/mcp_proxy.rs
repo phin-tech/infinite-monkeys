@@ -13,6 +13,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
+/// Read timeout for proxied MCP requests (must exceed `wait_for_event`'s 60s maximum).
+const MCP_PROXY_READ_TIMEOUT: Duration = Duration::from_secs(75);
+
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
@@ -36,11 +39,7 @@ impl Drop for RunMcpSocket {
     }
 }
 
-fn forward_to_server(
-    mcp_url: &str,
-    token: Option<&str>,
-    request_line: &str,
-) -> Option<String> {
+fn forward_to_server(mcp_url: &str, token: Option<&str>, request_line: &str) -> Option<String> {
     let payload: Value = serde_json::from_str(request_line).ok()?;
     let is_notification = payload.get("id").is_none();
 
@@ -108,7 +107,10 @@ pub fn spawn_run_socket(
                     let url = mcp_url.clone();
                     let tok = token_owned.clone();
                     thread::spawn(move || {
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+                        // On macOS/BSD, accepted UnixStreams inherit non-blocking mode from the listener.
+                        // Switch back to blocking so large MCP responses (>8KB socket buffer) are never truncated.
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(MCP_PROXY_READ_TIMEOUT));
                         let mut reader = BufReader::new(match stream.try_clone() {
                             Ok(s) => s,
                             Err(_) => return,
@@ -159,7 +161,7 @@ pub fn run_stdio_proxy(socket_path: &Path) -> Result<()> {
         }
         let mut stream = UnixStream::connect(socket_path)
             .with_context(|| format!("connect MCP socket {}", socket_path.display()))?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = stream.set_read_timeout(Some(MCP_PROXY_READ_TIMEOUT));
         writeln!(stream, "{trimmed}")?;
         stream.flush()?;
 
@@ -211,7 +213,11 @@ mod tests {
         .unwrap();
 
         let mut stream = UnixStream::connect(&sock_path).unwrap();
-        writeln!(stream, r#"{{"jsonrpc":"2.0","id":1,"method":"tools/list"}}"#).unwrap();
+        writeln!(
+            stream,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/list"}}"#
+        )
+        .unwrap();
         stream.flush().unwrap();
         let mut resp = String::new();
         BufReader::new(stream).read_line(&mut resp).unwrap();

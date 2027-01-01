@@ -21,6 +21,7 @@
       "gate-step": data.stepKind === "wait",
       "check-step": data.stepKind === "check",
       "subworkflow-step": data.stepKind === "sub_workflow",
+      "swarm-step": data.stepKind === "swarm",
     },
   ]}
   ondblclick={(e) => {
@@ -50,6 +51,8 @@
         <span class="pill ok">CHECK · $0</span>
       {:else if data.stepKind === "sub_workflow"}
         <span class="pill accent">SUB-WF</span>
+      {:else if data.stepKind === "swarm"}
+        <span class="pill info">SWARM</span>
       {/if}
       {#if data.runState}
         <span class="pill {data.runState.badgeClass}">{data.runState.badge}</span>
@@ -63,25 +66,20 @@
     <div class="meta" style="color: var(--ok-text); font-weight: 500;">
       {data.checkLabel}
     </div>
-    {#if data.enterState}
-      <div class="meta mono">→ {data.enterState}</div>
-    {/if}
   {:else if data.stepKind === "sub_workflow"}
     <div class="meta" style="color: var(--purple-text); font-weight: 500;">
       {data.subWorkflowLabel}
     </div>
-    {#if data.enterState}
-      <div class="meta mono">→ {data.enterState}</div>
-    {/if}
+  {:else if data.stepKind === "swarm"}
+    <div class="meta" style="color: var(--info-text); font-weight: 500;">
+      Parallel slice fan-out
+    </div>
   {:else}
     <div class="meta mono">
       {#if data.stepKind === "wait"}
         Wait / Gate · $0
       {:else}
         {data.agentName || "unassigned"}
-      {/if}
-      {#if data.enterState}
-        · → {data.enterState}
       {/if}
     </div>
   {/if}

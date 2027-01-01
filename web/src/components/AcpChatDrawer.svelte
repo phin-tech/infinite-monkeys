@@ -2,8 +2,19 @@
   import SvelteVirtualChat from "@humanspeak/svelte-virtual-chat";
   import { api, getServerUrl, getToken } from "../lib/api";
   import { toastError } from "../lib/toasts.svelte";
-  import type { AgentProfile, AgentType, Project } from "../lib/types";
+  import type { AgentProfile, AgentType, Project, SwarmSliceInput } from "../lib/types";
+  import { splitAgentQuestions } from "../lib/questions";
+  import { splitAgentSwarmSlices } from "../lib/swarmSlices";
+  import {
+    clearAcpChatState,
+    getLastSeqForProject,
+    loadAcpChatState,
+    saveAcpChatState,
+    setLastSeqForProject,
+  } from "../lib/acpChatStore";
   import MarkdownBody from "./MarkdownBody.svelte";
+  import QuestionCarousel from "./QuestionCarousel.svelte";
+  import SwarmSlicesCard from "./SwarmSlicesCard.svelte";
 
   export interface QueuedCommentRef {
     id?: string;
@@ -66,6 +77,7 @@
     onRemoveQueuedComment,
     onClearQueuedComments,
     onSpecMaybeChanged,
+    onLoadSwarmSlices,
     onConnectionChange,
     onClose,
   }: {
@@ -74,6 +86,7 @@
     onRemoveQueuedComment?: (index: number) => void;
     onClearQueuedComments?: () => void;
     onSpecMaybeChanged: () => void | Promise<void>;
+    onLoadSwarmSlices?: (slices: SwarmSliceInput[]) => void;
     onConnectionChange?: (connected: boolean) => void;
     onClose?: () => void;
   } = $props();
@@ -161,7 +174,22 @@
   let promptDraft = $state("");
   let pendingImages = $state<PendingImage[]>([]);
   let sending = $state(false);
+  let workingLabel = $state("Working…");
+  let workingSeconds = $state(0);
   let connecting = $state(false);
+
+  $effect(() => {
+    if (!sending) {
+      workingSeconds = 0;
+      return;
+    }
+    const started = Date.now();
+    workingSeconds = 0;
+    const timer = window.setInterval(() => {
+      workingSeconds = Math.floor((Date.now() - started) / 1000);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  });
   let lastSeq = $state(0);
   let streamingEntryId = $state<string | null>(null);
   let threadEl = $state<HTMLElement | null>(null);
@@ -200,24 +228,31 @@
   });
 
   function buildLaunchArgs(profile: AgentProfile, agentType: AgentType): string[] {
-    const args: string[] = [...(agentType.subcommand ?? []), ...(agentType.acp_args ?? [])];
-    if (profile.model && agentType.model_flag) {
+    const acpArgs = agentType.acp_args ?? [];
+    const args: string[] = [...(agentType.subcommand ?? []), ...acpArgs];
+    // Subcommand-based ACP servers (e.g. `agy acp`) do not accept batch CLI flags
+    // like `--model`, `--effort`, or `--mode accept-edits`; model selection happens
+    // over ACP (`session/set_model`) instead.
+    const isSubcommandAcp = acpArgs.length > 0 && !acpArgs[0].startsWith("-");
+    if (!isSubcommandAcp && profile.model && agentType.model_flag) {
       args.push(agentType.model_flag, profile.model);
     }
     if (profile.permission_mode === "ask") {
       args.push(...(agentType.ask_args ?? []));
-    } else if (profile.permission_mode === "auto_edit") {
+    } else if (profile.permission_mode === "auto_edit" && !isSubcommandAcp) {
       args.push(...(agentType.auto_edit_args ?? []));
     } else if (profile.permission_mode === "yolo") {
       args.push(...(agentType.yolo_args ?? []));
     }
-    if (profile.sandbox === "off") {
+    if (!isSubcommandAcp && profile.sandbox === "off") {
       args.push(...(agentType.sandbox_off_args ?? []));
     }
-    if (profile.effort && agentType.effort_flag) {
+    if (!isSubcommandAcp && profile.effort && agentType.effort_flag) {
       args.push(agentType.effort_flag, profile.effort);
     }
-    args.push(...(agentType.extra_args ?? []));
+    if (!isSubcommandAcp) {
+      args.push(...(agentType.extra_args ?? []));
+    }
     return args;
   }
 
@@ -248,14 +283,13 @@
     }
   }
 
-  function buildDisplayGroups(items: ChatEntry[]): Array<
+  type DisplayGroup =
     | { kind: "entry"; entry: ChatEntry }
     | { kind: "tool_group"; id: string; tools: ChatEntry[]; done: boolean }
-  > {
-    const out: Array<
-      | { kind: "entry"; entry: ChatEntry }
-      | { kind: "tool_group"; id: string; tools: ChatEntry[]; done: boolean }
-    > = [];
+    | { kind: "working"; id: string };
+
+  function buildDisplayGroups(items: ChatEntry[], showWorking: boolean): DisplayGroup[] {
+    const out: DisplayGroup[] = [];
     for (const item of items) {
       if (item.role === "tool" && item.toolStatus !== "stderr") {
         const last = out[out.length - 1];
@@ -276,11 +310,15 @@
         out.push({ kind: "entry", entry: item });
       }
     }
+    if (showWorking) {
+      out.push({ kind: "working", id: "acp-working-indicator" });
+    }
     return out;
   }
 
-  let displayGroups = $derived(buildDisplayGroups(entries));
+  let displayGroups = $derived(buildDisplayGroups(entries, sending && streamingEntryId === null));
   let expandedGroups = $state<Record<string, boolean>>({});
+  let submittedQuestionIds = $state<Record<string, boolean>>({});
 
   function toggleGroup(id: string) {
     expandedGroups = { ...expandedGroups, [id]: !expandedGroups[id] };
@@ -307,7 +345,12 @@
     }
     if (ev.kind === "update") {
       const sessionUpdate = typeof p.sessionUpdate === "string" ? p.sessionUpdate : "";
+      if (sessionUpdate === "agent_thought_chunk") {
+        workingLabel = "Thinking…";
+        return;
+      }
       if (sessionUpdate === "agent_message_chunk") {
+        workingLabel = "Responding…";
         const content = p.content as { type?: string; text?: string } | undefined;
         const delta = typeof content?.text === "string" ? content.text : "";
         if (!delta) return;
@@ -355,9 +398,14 @@
             },
           ];
         }
+        if (toolStatus !== "completed" && rawTitle) {
+          workingLabel = `Running ${formatToolLabel(rawTitle)}…`;
+        } else if (toolStatus === "completed") {
+          workingLabel = "Working…";
+        }
         if (
           toolStatus === "completed" &&
-          /submit_plan_spec|resolve_spec_comment|add_plan_steps/.test(
+          /submit_plan_spec|update_plan|resolve_spec_comment|add_plan_steps/.test(
             `${rawTitle} ${existing?.toolName ?? ""}`,
           )
         ) {
@@ -435,6 +483,7 @@
           lastSeq = Math.max(lastSeq, ev.seq);
           applyEvent(ev);
         }
+        setLastSeqForProject(project.id, lastSeq);
       }
     } catch {
       if (!isDesktop) {
@@ -461,9 +510,9 @@
     }
 
     connecting = true;
-    entries = [];
     streamingEntryId = null;
     lastSeq = 0;
+    setLastSeqForProject(project.id, 0);
 
     try {
       const base = getServerUrl() || "http://127.0.0.1:8088";
@@ -476,6 +525,7 @@
         mcp_url: mcpUrl,
         mcp_token: mcpToken,
         profile_id: profile.id,
+        model: profile.model ?? null,
       });
       bridgeAvailable = true;
       status = snap;
@@ -559,6 +609,7 @@
     const parts: string[] = [
       `Project: ${project.id} (${project.name}), spec_version: ${project.spec_version ?? 1}.`,
       "Use the attached infinite-monkeys MCP tools (`show_project`, `get_plan_review`, `submit_plan_spec`, `resolve_spec_comment`, `add_plan_steps`) to inspect and update this plan directly.",
+      'When you have open design or clarification questions for the user, emit a fenced ```questions JSON block so the UI renders an interactive decision carousel. Always include concrete tradeoffs for every option:\n```questions\n{"questions":[{"id":"q1","title":"Short topic","question":"...","context":"Optional framing","multiSelect":false,"options":[{"label":"Option A","recommended":true,"summary":"What it does","tradeoffs":"Concrete pros and cons"}]}]}\n```',
     ];
     if (queuedComments.length > 0) {
       parts.push("Review comments to address:");
@@ -579,6 +630,83 @@
       parts.push("Please revise the spec to address these comments and summarize what changed.");
     }
     return parts.join("\n\n");
+  }
+
+  async function requestSwarmSlices() {
+    if (!status.connected || sending) return;
+    const profileList =
+      profiles.length > 0
+        ? `Available agent profiles (optional \`agent\` field using profile id): ${profiles.map((p) => `${p.id} (${p.label})`).join(", ")}.`
+        : "";
+    const prompt = [
+      `Project: ${project.id} (${project.name}), spec_version: ${project.spec_version ?? 1}.`,
+      "Inspect the current plan spec (`show_project` / `get_plan_review`) and partition it into independent, parallelizable swarm slices with disjoint file/module ownership to minimize merge conflicts.",
+      profileList,
+      'Respond with a fenced ```swarm-slices JSON block (and brief explanation of tradeoffs/boundaries):\n```swarm-slices\n{"slices":[{"key":"short-slug","title":"Slice title","rationale":"Files owned and why this boundary is clean","agent":"optional-profile-id","prompt":"Self-contained instructions: scope, owned files, acceptance criteria, and verification commands."}]}\n```',
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+
+    entries = [
+      ...entries,
+      {
+        id: nextEntryId("user"),
+        role: "user",
+        text: "Suggest parallel swarm slices for this plan.",
+      },
+    ];
+    sending = true;
+    workingLabel = "Thinking…";
+    streamingEntryId = null;
+    scrollBottom(true);
+
+    try {
+      await acpTransport.prompt({ text: prompt, images: [] });
+    } catch (err) {
+      sending = false;
+      entries = [
+        ...entries,
+        {
+          id: nextEntryId("err"),
+          role: "error",
+          text: err instanceof Error ? err.message : String(err),
+        },
+      ];
+    }
+  }
+
+  async function sendQuestionAnswers(replyText: string, questionKey: string) {
+    if (!status.connected || sending) return;
+    submittedQuestionIds = { ...submittedQuestionIds, [questionKey]: true };
+    entries = [
+      ...entries,
+      {
+        id: nextEntryId("user"),
+        role: "user",
+        text: replyText,
+      },
+    ];
+    sending = true;
+    workingLabel = "Thinking…";
+    streamingEntryId = null;
+    scrollBottom(true);
+
+    try {
+      await acpTransport.prompt({
+        text: replyText,
+        images: [],
+      });
+    } catch (err) {
+      sending = false;
+      entries = [
+        ...entries,
+        {
+          id: nextEntryId("err"),
+          role: "error",
+          text: err instanceof Error ? err.message : String(err),
+        },
+      ];
+    }
   }
 
   async function sendPrompt() {
@@ -614,6 +742,7 @@
     pendingImages = [];
     onClearQueuedComments?.();
     sending = true;
+    workingLabel = "Thinking…";
     streamingEntryId = null;
     scrollBottom();
 
@@ -642,21 +771,47 @@
     }
   }
 
+  function clearHistory() {
+    entries = [];
+    promptDraft = "";
+    pendingImages = [];
+    submittedQuestionIds = {};
+    expandedGroups = {};
+    streamingEntryId = null;
+    clearAcpChatState(project.id);
+  }
+
   $effect(() => {
     const nextProjectId = project.id;
-    if (lastProjectId !== null && nextProjectId !== lastProjectId) {
-      entries = [];
-      promptDraft = "";
+    if (lastProjectId !== nextProjectId) {
+      if (lastProjectId !== null && status.running) {
+        void acpTransport.stop().catch(() => {});
+      }
+      const saved = loadAcpChatState(nextProjectId);
+      entries = saved ? (saved.entries as ChatEntry[]) : [];
+      promptDraft = saved?.promptDraft ?? "";
+      submittedQuestionIds = saved?.submittedQuestionIds ?? {};
+      if (saved?.selectedProfileId) {
+        selectedProfileId = saved.selectedProfileId;
+      }
       pendingImages = [];
       sending = false;
       streamingEntryId = null;
-      lastSeq = 0;
+      lastSeq = getLastSeqForProject(nextProjectId);
       expandedGroups = {};
-      if (status.running) {
-        void acpTransport.stop().catch(() => {});
-      }
+      lastProjectId = nextProjectId;
     }
-    lastProjectId = nextProjectId;
+  });
+
+  $effect(() => {
+    const pid = project.id;
+    if (!pid || lastProjectId !== pid) return;
+    saveAcpChatState(pid, {
+      selectedProfileId,
+      promptDraft,
+      entries,
+      submittedQuestionIds,
+    });
   });
 
   $effect(() => {
@@ -692,6 +847,16 @@
     </div>
 
     <div class="acp-header-actions">
+      {#if entries.length > 0 && !sending}
+        <button
+          type="button"
+          class="ghost small"
+          title="Clear saved chat history for this plan"
+          onclick={clearHistory}
+        >
+          Clear
+        </button>
+      {/if}
       {#if isDesktop || bridgeAvailable}
         {#if status.running}
           <button type="button" class="ghost small" onclick={() => void stopSession()}>
@@ -758,7 +923,18 @@
       >
         {#snippet renderMessage(group)}
           <div class="acp-vchat-item">
-        {#if group.kind === "tool_group"}
+        {#if group.kind === "working"}
+          <div class="acp-msg agent acp-working-msg" role="status" aria-live="polite">
+            <span class="acp-msg-author">{selectedProfile?.agent || "agent"}</span>
+            <div class="acp-working-inline">
+              <span class="status-dot busy" aria-hidden="true"></span>
+              <span>{workingLabel}</span>
+              {#if workingSeconds > 0}
+                <span class="acp-working-time mono">{workingSeconds}s</span>
+              {/if}
+            </div>
+          </div>
+        {:else if group.kind === "tool_group"}
           {@const isExpanded = Boolean(expandedGroups[group.id])}
           {@const stderrCount = group.tools.filter((t) => t.toolStatus === "stderr").length}
           <div class="acp-tool-group">
@@ -814,9 +990,78 @@
           </div>
         {:else if group.entry.role === "agent"}
           {@const entry = group.entry}
+          {@const segments = splitAgentQuestions(entry.text)}
           <div class="acp-msg agent">
             <span class="acp-msg-author">{selectedProfile?.agent || "agent"}</span>
-            <MarkdownBody source={entry.text} />
+            {#each segments as seg, segIdx (segIdx)}
+              {#if seg.kind === "markdown"}
+                {#each splitAgentSwarmSlices(seg.text) as sub, subIdx (subIdx)}
+                  {#if sub.kind === "markdown"}
+                    <MarkdownBody source={sub.text} />
+                  {:else if sub.kind === "swarm_slices_error"}
+                    <div class="acp-q-error" role="alert">
+                      <div class="acp-q-error-head">
+                        <strong>Invalid swarm-slices JSON</strong>
+                        <button
+                          type="button"
+                          class="small"
+                          disabled={sending || !status.connected}
+                          onclick={() =>
+                            void sendQuestionAnswers(
+                              `Your \`\`\`swarm-slices JSON block failed to parse (${sub.error}). Please re-emit it as valid JSON matching {"slices":[{"key":"...","title":"...","rationale":"...","prompt":"..."}]}.`,
+                              `${entry.id}-sserr-${segIdx}-${subIdx}`,
+                            )}
+                        >
+                          Ask agent to fix
+                        </button>
+                      </div>
+                      <p class="acp-q-error-msg mono">{sub.error}</p>
+                      <details class="acp-q-error-raw">
+                        <summary>Raw block</summary>
+                        <pre class="mono">{sub.raw}</pre>
+                      </details>
+                    </div>
+                  {:else}
+                    <SwarmSlicesCard
+                      slices={sub.slices}
+                      {profiles}
+                      onLoad={(selected) => onLoadSwarmSlices?.(selected)}
+                    />
+                  {/if}
+                {/each}
+              {:else if seg.kind === "questions_error"}
+                <div class="acp-q-error" role="alert">
+                  <div class="acp-q-error-head">
+                    <strong>Invalid questions JSON</strong>
+                    <button
+                      type="button"
+                      class="small"
+                      disabled={sending || !status.connected}
+                      onclick={() =>
+                        void sendQuestionAnswers(
+                          `Your \`\`\`questions JSON block failed to parse (${seg.error}). Please re-emit it as valid JSON matching {"questions":[{"id":"q1","title":"...","question":"...","options":[{"label":"...","summary":"...","tradeoffs":"..."}]}]}.`,
+                          `${entry.id}-qerr-${segIdx}`,
+                        )}
+                    >
+                      Ask agent to fix
+                    </button>
+                  </div>
+                  <p class="acp-q-error-msg mono">{seg.error}</p>
+                  <details class="acp-q-error-raw">
+                    <summary>Raw block</summary>
+                    <pre class="mono">{seg.raw}</pre>
+                  </details>
+                </div>
+              {:else}
+                {@const qKey = `${entry.id}-q-${segIdx}`}
+                <QuestionCarousel
+                  questions={seg.questions}
+                  submitted={Boolean(submittedQuestionIds[qKey])}
+                  disabled={sending || !status.connected}
+                  onSubmit={(reply) => void sendQuestionAnswers(reply, qKey)}
+                />
+              {/if}
+            {/each}
           </div>
         {:else if group.entry.role === "permission"}
           {@const entry = group.entry}
@@ -860,6 +1105,16 @@
       </SvelteVirtualChat>
     {/if}
   </div>
+
+  {#if sending}
+    <div class="acp-working-bar" role="status" aria-live="polite">
+      <span class="status-dot busy" aria-hidden="true"></span>
+      <span class="acp-working-label">{workingLabel}</span>
+      {#if workingSeconds > 0}
+        <span class="acp-working-time mono">{workingSeconds}s</span>
+      {/if}
+    </div>
+  {/if}
 
   <footer class="acp-composer">
     {#if queuedComments.length > 0}
@@ -953,6 +1208,19 @@
         >
           Attach
         </button>
+        {#if onLoadSwarmSlices}
+          <button
+            type="button"
+            class="small"
+            disabled={!status.connected || sending}
+            title={!status.connected
+              ? "Connect an agent above first"
+              : "Ask the agent to partition this plan into parallel swarm slices"}
+            onclick={() => void requestSwarmSlices()}
+          >
+            Suggest slices
+          </button>
+        {/if}
         {#if sending}
           <button
             type="button"
@@ -1000,8 +1268,12 @@
   .acp-drawer {
     display: flex;
     flex-direction: column;
-    min-height: calc(100vh - 220px);
-    max-height: calc(100vh - 190px);
+    flex: 1;
+    width: 100%;
+    max-width: 100%;
+    height: 100%;
+    min-height: 0;
+    box-sizing: border-box;
     background: var(--subnav-bg, #faf9f5);
     border: 1px solid var(--border, rgba(23, 23, 26, 0.12));
     border-radius: 10px;
@@ -1266,6 +1538,83 @@
     display: flex;
     gap: 6px;
     flex-wrap: wrap;
+  }
+
+  .acp-q-error {
+    margin: 8px 0 4px;
+    padding: 9px 11px;
+    border-radius: 8px;
+    border: 1px solid var(--warn-border);
+    background: var(--warn-bg);
+    color: var(--warn-text);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 12px;
+  }
+
+  .acp-q-error-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .acp-q-error-msg {
+    margin: 0;
+    font-size: 11.5px;
+    word-break: break-word;
+  }
+
+  .acp-q-error-raw summary {
+    cursor: pointer;
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+
+  .acp-q-error-raw pre {
+    margin: 6px 0 0;
+    padding: 6px 8px;
+    border-radius: 6px;
+    background: var(--surface);
+    color: var(--text);
+    font-size: 11px;
+    overflow-x: auto;
+    white-space: pre-wrap;
+  }
+
+  .acp-working-inline {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12.5px;
+    color: var(--text-secondary);
+  }
+
+  .acp-working-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 12px;
+    border-top: 1px solid var(--border);
+    background: var(--surface-muted);
+    font-size: 12px;
+    color: var(--text-secondary);
+    flex: none;
+  }
+
+  .acp-working-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .acp-working-time {
+    margin-left: auto;
+    font-size: 11px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
   }
 
   .acp-composer {

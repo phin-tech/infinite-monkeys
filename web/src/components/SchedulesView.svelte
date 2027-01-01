@@ -3,7 +3,6 @@
   import { openContextMenu } from "../lib/contextMenu.svelte";
   import { toast, toastError } from "../lib/toasts.svelte";
   import type {
-    IssueState,
     ProjectSummary,
     Run,
     RunStatus,
@@ -20,7 +19,7 @@
     projects: ProjectSummary[];
     workflows: WorkflowDetail[];
     isLocal?: boolean;
-    onOpenIssue: (issueId: string) => void;
+    onOpenPlan: (projectId: string) => void;
     onOpenWorkflowRun?: (workflowRunId: string) => void;
   }
 
@@ -28,21 +27,12 @@
     projects,
     workflows,
     isLocal = false,
-    onOpenIssue,
+    onOpenPlan,
     onOpenWorkflowRun,
   }: Props = $props();
 
   type TriggerSection = "all" | "schedules" | "webhooks";
   type SelectedTrigger = { kind: "schedule" | "webhook"; id: string };
-
-  const ISSUE_STATES: IssueState[] = [
-    "backlog",
-    "todo",
-    "in_progress",
-    "in_review",
-    "done",
-    "canceled",
-  ];
 
   const RUN_STATUSES: { value: RunStatus; label: string }[] = [
     { value: "queued", label: "Queued" },
@@ -54,7 +44,8 @@
 
   const EVENT_KINDS: { value: TriggerEventKind; label: string }[] = [
     { value: "plan_approved", label: "Plan approved" },
-    { value: "issue_created", label: "Task created" },
+    { value: "plan_changes_requested", label: "Plan changes requested" },
+    { value: "plan_completed", label: "Plan completed" },
     { value: "comment_created", label: "Comment created" },
   ];
 
@@ -87,9 +78,6 @@
   let schName = $state("");
   let schKind = $state<ScheduleKind>("cron");
   let schCronExpr = $state("*/30 * * * *");
-  let schFromState = $state<IssueState | "">("");
-  let schToState = $state<IssueState>("in_review");
-  let schLabelFilter = $state("");
   let schEventKind = $state<TriggerEventKind>("plan_approved");
   let schMentionFilter = $state("");
   let schProjectId = $state("");
@@ -293,13 +281,6 @@
         enabled: true,
         kind: schKind,
         cron_expr: schKind === "cron" ? schCronExpr.trim() : null,
-        from_state:
-          schKind === "state_transition" && schFromState ? schFromState : null,
-        to_state: schKind === "state_transition" ? schToState : null,
-        label_filter:
-          schKind !== "cron" && schLabelFilter.trim()
-            ? schLabelFilter.trim()
-            : null,
         project_id: schProjectId.trim() || null,
         agent_name: agent,
         prompt_template: schPromptTemplate.trim(),
@@ -316,7 +297,6 @@
       const created = await api<Schedule>("POST", "/schedules", payload);
       schedules = [...schedules, created];
       schName = "";
-      schLabelFilter = "";
       schMentionFilter = "";
       schWebhookUrl = "";
       schPromptTemplate = "";
@@ -559,7 +539,7 @@
                   },
                 ]}
               >
-                {sch.kind === "state_transition" ? "state" : sch.kind}
+                {sch.kind}
               </span>
               <span class="spacer"></span>
               <span
@@ -568,8 +548,6 @@
               >
                 {#if sch.kind === "cron" && sch.cron_expr}
                   {sch.cron_expr}
-                {:else if sch.kind === "state_transition" && sch.to_state}
-                  → {sch.to_state}
                 {:else if sch.event_kind}
                   {sch.event_kind}
                 {/if}
@@ -670,7 +648,7 @@
 
         <div class="plan-meta-row">
           <p class="plan-summary">
-            Cron schedules, state transitions, lifecycle events, and signed inbound webhooks that enqueue runs or start workflows.
+            Cron schedules, Plan lifecycle events, and signed inbound webhooks that enqueue runs or start workflows.
           </p>
         </div>
       </div>
@@ -847,7 +825,6 @@
                     <span>Trigger kind</span>
                     <select bind:value={schKind}>
                       <option value="cron">Cron</option>
-                      <option value="state_transition">State transition</option>
                       <option value="event">Event</option>
                     </select>
                   </label>
@@ -883,42 +860,6 @@
                       />
                     </label>
                   </div>
-                {:else if schKind === "state_transition"}
-                  <div class="grid-3">
-                    <label class="field">
-                      <span>From state</span>
-                      <select bind:value={schFromState}>
-                        <option value="">Any state</option>
-                        {#each ISSUE_STATES as st (st)}
-                          <option value={st}>{st}</option>
-                        {/each}
-                      </select>
-                    </label>
-                    <label class="field">
-                      <span>To state</span>
-                      <select bind:value={schToState}>
-                        {#each ISSUE_STATES as st (st)}
-                          <option value={st}>{st}</option>
-                        {/each}
-                      </select>
-                    </label>
-                    <label class="field">
-                      <span>Label filter (optional)</span>
-                      <input
-                        type="text"
-                        bind:value={schLabelFilter}
-                        placeholder="needs-review"
-                      />
-                    </label>
-                  </div>
-                  <label class="field">
-                    <span>Outbound webhook URL (optional)</span>
-                    <input
-                      type="url"
-                      bind:value={schWebhookUrl}
-                      placeholder="https://example.test/hook"
-                    />
-                  </label>
                 {:else}
                   <div class="grid-3">
                     <label class="field">
@@ -939,14 +880,7 @@
                         />
                       </label>
                     {:else}
-                      <label class="field">
-                        <span>Label filter (optional)</span>
-                        <input
-                          type="text"
-                          bind:value={schLabelFilter}
-                          placeholder="auto"
-                        />
-                      </label>
+                      <div></div>
                     {/if}
                     <label class="field">
                       <span>Outbound webhook URL (optional)</span>
@@ -957,16 +891,6 @@
                       />
                     </label>
                   </div>
-                  {#if schEventKind === "comment_created"}
-                    <label class="field">
-                      <span>Label filter (optional)</span>
-                      <input
-                        type="text"
-                        bind:value={schLabelFilter}
-                        placeholder="auto"
-                      />
-                    </label>
-                  {/if}
                 {/if}
 
                 <div class="grid-2">
@@ -998,7 +922,7 @@
                     rows="2"
                     style="min-height: 54px;"
                     bind:value={schPromptTemplate}
-                    placeholder={"Handle task {{issue.id}}: {{issue.title}}"}
+                    placeholder={"Process Plan {{project.id}}: {{project.name}}"}
                   ></textarea>
                 </label>
 
@@ -1030,7 +954,7 @@
                   No schedules configured yet
                 </p>
                 <p class="meta" style="margin: 0;">
-                  Create a cron timer, task state transition, or lifecycle event trigger.
+                  Create a cron timer or Plan lifecycle event trigger.
                 </p>
               </div>
             {:else}
@@ -1065,21 +989,13 @@
                             },
                           ]}
                         >
-                          {sch.kind === "state_transition" ? "state" : sch.kind}
+                          {sch.kind}
                         </span>
                         {#if sch.event_kind}
                           <span class="pill in_review">{sch.event_kind}</span>
                         {/if}
                         {#if sch.mention_filter}
                           <span class="pill warn mono">{sch.mention_filter}</span>
-                        {/if}
-                        {#if sch.kind === "state_transition" && sch.to_state}
-                          <span class="pill mono">
-                            {sch.from_state ?? "*"} → {sch.to_state}
-                          </span>
-                        {/if}
-                        {#if sch.label_filter}
-                          <span class="pill">label: {sch.label_filter}</span>
                         {/if}
                       </div>
 
@@ -1636,14 +1552,14 @@
                         </span>
                       {/if}
                     {/if}
-                    {#if run.issue_id}
+                    {#if run.project_id}
                       <button
                         type="button"
                         class="small ghost mono"
                         style="padding: 1px 6px; color: var(--info-text);"
-                        onclick={() => run.issue_id && onOpenIssue(run.issue_id)}
+                        onclick={() => run.project_id && onOpenPlan(run.project_id)}
                       >
-                        {run.issue_id}
+                        {run.project_id}
                       </button>
                     {/if}
                   </div>

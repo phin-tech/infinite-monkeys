@@ -1,13 +1,40 @@
 //! Built-in deterministic checks executed directly by the server for `StepKind::Check` workflow steps.
+//!
+//! Network calls to GitHub live in [`evaluate_builtin_check`], which takes a plain [`CheckContext`] snapshot so
+//! callers (including the background scheduler) can drop `Mutex<Store>` before hitting `api.github.com`.
+
+use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
-use crate::checklist;
-use crate::state::{BuiltinCheck, LinkKind, RunOutcome};
-use crate::store::{Issue, Project, Store, WorkError};
+use crate::state::{BuiltinCheck, RunOutcome};
+use crate::store::{Project, ProjectPatch, Store, WorkError};
 
 const GITHUB_API_BASE: &str = "https://api.github.com";
+const GITHUB_API_VERSION: &str = "2022-11-28";
 const USER_AGENT: &str = "infinite-monkeys";
+
+/// Pure snapshot of the Plan and WorkflowRun inputs needed to run a built-in check without holding a DB lock.
+#[derive(Debug, Clone)]
+pub struct CheckContext {
+    pub project: Project,
+    /// Effective branch for this run (slice branch for a Swarm child, else `project.branch`).
+    pub branch: Option<String>,
+}
+
+impl CheckContext {
+    pub fn from_project(project: &Project, branch_override: Option<&str>) -> Self {
+        let branch = branch_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| project.branch.clone());
+        Self {
+            project: project.clone(),
+            branch,
+        }
+    }
+}
 
 /// Outcome of running a built-in check step.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,6 +42,8 @@ pub enum CheckResult {
     Outcome {
         outcome: RunOutcome,
         comment: String,
+        /// Populated by `CreatePr` when a PR URL is adopted or created and should be persisted on `projects.pr_url`.
+        pr_url: Option<String>,
     },
     Pending {
         comment: String,
@@ -39,6 +68,11 @@ pub struct GithubBranchRef {
 
 #[derive(Debug, Deserialize)]
 struct PrResponse {
+    state: Option<String>,
+    merged: Option<bool>,
+    mergeable: Option<bool>,
+    mergeable_state: Option<String>,
+    html_url: Option<String>,
     head: PrHead,
 }
 
@@ -57,6 +91,28 @@ struct CheckRunItem {
     name: String,
     status: String,
     conclusion: Option<String>,
+    html_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReviewUser {
+    login: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct PrReviewItem {
+    user: Option<ReviewUser>,
+    state: String,
+    body: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PrReviewCommentItem {
+    user: Option<ReviewUser>,
+    path: Option<String>,
+    line: Option<i64>,
+    body: String,
+    commit_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -64,23 +120,55 @@ struct CreatePrResponse {
     html_url: String,
 }
 
-/// Executes `check` against `issue` using store state and, when required, the GitHub REST API.
+/// Evaluates `check` against a detached [`CheckContext`] snapshot (safe to call without holding `Mutex<Store>`).
+pub fn evaluate_builtin_check(check: BuiltinCheck, ctx: &CheckContext) -> CheckResult {
+    match check {
+        BuiltinCheck::HasPr => check_has_pr(&ctx.project),
+        BuiltinCheck::CreatePr => check_create_pr(ctx),
+        BuiltinCheck::PrChecksGreen => check_pr_checks_green(&ctx.project),
+        BuiltinCheck::PrGate => check_pr_gate(&ctx.project),
+        BuiltinCheck::MergePr => check_merge_pr(&ctx.project),
+    }
+}
+
+/// Runs `check` against `project` and persists any side effect (such as `projects.pr_url` from `CreatePr`).
 pub fn run_builtin_check(
     store: &Store,
     check: BuiltinCheck,
-    issue: &Issue,
+    project: &Project,
+    branch_override: Option<&str>,
     actor: &str,
     now: i64,
 ) -> Result<CheckResult, WorkError> {
-    match check {
-        BuiltinCheck::HasPr => check_has_pr(store, issue),
-        BuiltinCheck::CriteriaComplete => Ok(check_criteria_complete(issue)),
-        BuiltinCheck::HasVerification => Ok(check_has_verification(issue)),
-        BuiltinCheck::NoOpenBlockers => check_no_open_blockers(store, issue),
-        BuiltinCheck::PrChecksGreen => check_pr_checks_green(store, issue),
-        BuiltinCheck::CreatePr => check_create_pr(store, issue, actor, now),
-        BuiltinCheck::MilestoneComplete => check_milestone_complete(store, issue),
+    let ctx = CheckContext::from_project(project, branch_override);
+    let result = evaluate_builtin_check(check, &ctx);
+    persist_check_side_effects(store, &project.id, &result, actor, now)?;
+    Ok(result)
+}
+
+/// Persists any database side effects produced by [`evaluate_builtin_check`].
+pub fn persist_check_side_effects(
+    store: &Store,
+    project_id: &str,
+    result: &CheckResult,
+    actor: &str,
+    now: i64,
+) -> Result<(), WorkError> {
+    if let CheckResult::Outcome {
+        pr_url: Some(url), ..
+    } = result
+    {
+        store.update_project_by(
+            project_id,
+            &ProjectPatch {
+                pr_url: Some(Some(url.clone())),
+                ..ProjectPatch::default()
+            },
+            actor,
+            now,
+        )?;
     }
+    Ok(())
 }
 
 /// Parses `https://github.com/<owner>/<repo>/pull/<number>` (with optional trailing segments/query/fragment).
@@ -110,6 +198,7 @@ pub fn parse_github_pr_url(url: &str) -> Option<GithubPrRef> {
 }
 
 /// Parses `https://github.com/<owner>/<repo>/tree/<branch>` (branch may include `/`).
+#[allow(dead_code)]
 pub fn parse_github_branch_url(url: &str) -> Option<GithubBranchRef> {
     let trimmed = url.trim();
     let rest = trimmed
@@ -131,29 +220,40 @@ pub fn parse_github_branch_url(url: &str) -> Option<GithubBranchRef> {
     })
 }
 
-fn find_attached_pr(
-    store: &Store,
-    issue_id: &str,
-) -> Result<Option<(String, GithubPrRef)>, WorkError> {
-    for attachment in store.attachments(issue_id)? {
-        if let Some(parsed) = parse_github_pr_url(&attachment.url) {
-            return Ok(Some((attachment.url, parsed)));
-        }
-    }
-    Ok(None)
-}
-
-/// Parses `owner/repo` or `https://github.com/<owner>/<repo>` (stripping optional `.git`, trailing `/`, query, fragment).
+/// Parses `owner/repo`, `https://github.com/<owner>/<repo>`, `git@github.com:<owner>/<repo>`,
+/// or a local git repo path (by reading `git remote get-url origin`).
 pub fn parse_github_repo(raw: &str) -> Option<(String, String)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
+    if let Some(pair) = parse_github_repo_str(trimmed) {
+        return Some(pair);
+    }
+    // If `raw` is a local directory path, resolve its `origin` remote URL.
+    let path = std::path::Path::new(trimmed.strip_prefix("file://").unwrap_or(trimmed));
+    if path.is_dir()
+        && let Ok(out) = std::process::Command::new("git")
+            .arg("-C")
+            .arg(path)
+            .args(["remote", "get-url", "origin"])
+            .output()
+        && out.status.success()
+    {
+        let remote = String::from_utf8_lossy(&out.stdout);
+        return parse_github_repo_str(remote.trim());
+    }
+    None
+}
+
+fn parse_github_repo_str(trimmed: &str) -> Option<(String, String)> {
     let rest = trimmed
         .strip_prefix("https://github.com/")
         .or_else(|| trimmed.strip_prefix("http://github.com/"))
+        .or_else(|| trimmed.strip_prefix("ssh://git@github.com/"))
+        .or_else(|| trimmed.strip_prefix("git@github.com:"))
         .unwrap_or(trimmed);
-    if rest.contains("://") {
+    if rest.contains("://") || rest.starts_with('/') {
         return None;
     }
     let path = rest.split(['?', '#']).next()?.trim_matches('/');
@@ -174,175 +274,175 @@ pub fn parse_github_repo(raw: &str) -> Option<(String, String)> {
     Some((owner.to_string(), repo.to_string()))
 }
 
-fn find_attached_branch(
-    store: &Store,
-    issue_id: &str,
-    project: Option<&Project>,
-) -> Result<Option<(String, GithubBranchRef)>, WorkError> {
-    let project_repo = project
-        .and_then(|p| p.repo.as_deref())
-        .and_then(parse_github_repo);
-    for attachment in store.attachments(issue_id)? {
-        if let Some(parsed) = parse_github_branch_url(&attachment.url) {
-            return Ok(Some((attachment.url, parsed)));
-        }
-        if let Some(branch_raw) = attachment.url.trim().strip_prefix("branch:") {
-            let branch = branch_raw.trim().to_string();
-            if !branch.is_empty()
-                && let Some((ref owner, ref repo)) = project_repo
-            {
-                return Ok(Some((
-                    attachment.url,
-                    GithubBranchRef {
-                        owner: owner.clone(),
-                        repo: repo.clone(),
-                        branch,
-                    },
-                )));
-            }
-        }
-    }
-    Ok(None)
-}
-
-fn check_has_pr(store: &Store, issue: &Issue) -> Result<CheckResult, WorkError> {
-    if let Some((url, _)) = find_attached_pr(store, &issue.id)? {
-        return Ok(CheckResult::Outcome {
-            outcome: RunOutcome::Done,
-            comment: format!("PR attached: {url}"),
-        });
-    }
-    Ok(CheckResult::Outcome {
-        outcome: RunOutcome::ChangesRequested,
-        comment: "No GitHub PR URL is attached to this issue yet. Push your branch, open a PR, and attach the PR URL.".to_string(),
-    })
-}
-
-fn check_criteria_complete(issue: &Issue) -> CheckResult {
-    let boxes = checklist::checkboxes(&issue.body);
-    if boxes.is_empty() {
+fn check_has_pr(project: &Project) -> CheckResult {
+    if let Some(url) = project.pr_url.as_deref()
+        && parse_github_pr_url(url).is_some()
+    {
         return CheckResult::Outcome {
             outcome: RunOutcome::Done,
-            comment: "No checklist items found in the issue body.".to_string(),
+            comment: format!("PR recorded on Plan: {url}"),
+            pr_url: None,
         };
     }
-    let unticked: Vec<String> = boxes
-        .iter()
-        .filter(|item| !item.ticked)
-        .map(|item| format!("- [ ] {}", item.text))
-        .collect();
-    if unticked.is_empty() {
-        CheckResult::Outcome {
-            outcome: RunOutcome::Done,
-            comment: format!("All {} checklist item(s) are complete.", boxes.len()),
-        }
-    } else {
-        CheckResult::Outcome {
-            outcome: RunOutcome::ChangesRequested,
-            comment: format!(
-                "{} checklist item(s) remain unchecked:\n{}",
-                unticked.len(),
-                unticked.join("\n")
-            ),
-        }
+    CheckResult::Outcome {
+        outcome: RunOutcome::ChangesRequested,
+        comment: "No valid GitHub PR URL is recorded on this Plan yet.".to_string(),
+        pr_url: None,
     }
 }
 
-fn check_has_verification(issue: &Issue) -> CheckResult {
-    if !issue.verification.trim().is_empty() {
-        CheckResult::Outcome {
+fn check_create_pr(ctx: &CheckContext) -> CheckResult {
+    let project = &ctx.project;
+    if let Some(existing) = project.pr_url.as_deref()
+        && parse_github_pr_url(existing).is_some()
+    {
+        return CheckResult::Outcome {
             outcome: RunOutcome::Done,
-            comment: "Verification notes recorded.".to_string(),
-        }
-    } else {
-        CheckResult::Outcome {
-            outcome: RunOutcome::ChangesRequested,
-            comment: "No verification notes recorded on this issue yet.".to_string(),
-        }
+            comment: format!("Using existing PR: {existing}"),
+            pr_url: None,
+        };
     }
-}
 
-fn check_milestone_complete(store: &Store, issue: &Issue) -> Result<CheckResult, WorkError> {
-    let Some(milestone_id) = issue.milestone.as_deref() else {
-        return Ok(CheckResult::Outcome {
-            outcome: RunOutcome::Done,
-            comment: "Issue is not assigned to a milestone.".to_string(),
-        });
-    };
-    let Some(project_id) = issue.project.as_deref() else {
-        return Ok(CheckResult::Outcome {
-            outcome: RunOutcome::Done,
-            comment: "Issue is not assigned to a project.".to_string(),
-        });
-    };
-    let issues = store.project_issues_filtered(project_id, false)?;
-    let remaining: Vec<String> = issues
-        .into_iter()
-        .filter(|i| {
-            i.id != issue.id && i.milestone.as_deref() == Some(milestone_id) && i.state.is_open()
-        })
-        .map(|i| i.id)
-        .collect();
-    if remaining.is_empty() {
-        Ok(CheckResult::Outcome {
-            outcome: RunOutcome::Done,
-            comment: format!("All tasks in milestone {milestone_id} are complete."),
-        })
-    } else {
-        Ok(CheckResult::Outcome {
-            outcome: RunOutcome::ChangesRequested,
-            comment: format!(
-                "Milestone {milestone_id} still has {} open task(s): {}",
-                remaining.len(),
-                remaining.join(", ")
-            ),
-        })
-    }
-}
-
-fn check_no_open_blockers(store: &Store, issue: &Issue) -> Result<CheckResult, WorkError> {
-    let mut open_blockers = Vec::new();
-    for link in store.links_for_issue(&issue.id)? {
-        if link.kind == LinkKind::Blocks && link.other == issue.id {
-            let blocker = store.issue(&link.issue)?;
-            if blocker.state.is_open() {
-                open_blockers.push(blocker.id);
-            }
-        }
-    }
-    if open_blockers.is_empty() {
-        Ok(CheckResult::Outcome {
-            outcome: RunOutcome::Done,
-            comment: "No open blockers.".to_string(),
-        })
-    } else {
-        Ok(CheckResult::Outcome {
+    let Some(repo_raw) = project.repo.as_deref() else {
+        return CheckResult::Outcome {
             outcome: RunOutcome::Failed,
-            comment: format!("Open blocker(s) remain: {}", open_blockers.join(", ")),
-        })
+            comment: "Plan has no `repo` configured; cannot create a GitHub PR.".to_string(),
+            pr_url: None,
+        };
+    };
+    let Some((owner, repo)) = parse_github_repo(repo_raw) else {
+        return CheckResult::Outcome {
+            outcome: RunOutcome::Failed,
+            comment: format!("Invalid GitHub repo `{repo_raw}`; expected `owner/repo`."),
+            pr_url: None,
+        };
+    };
+    let Some(branch) = ctx
+        .branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+    else {
+        return CheckResult::Outcome {
+            outcome: RunOutcome::Failed,
+            comment: "Plan has no `branch` configured; cannot create a GitHub PR.".to_string(),
+            pr_url: None,
+        };
+    };
+    let base_branch = project.default_branch.trim();
+    let base_branch = if base_branch.is_empty() {
+        "main"
+    } else {
+        base_branch
+    };
+
+    let token = match crate::github::token_for_repo(&owner, &repo) {
+        Ok(Some(token)) => token,
+        Ok(None) => {
+            return CheckResult::Outcome {
+                outcome: RunOutcome::Failed,
+                comment: "GitHub authentication is not configured; set MONKEYS_GITHUB_APP_ID + MONKEYS_GITHUB_APP_PRIVATE_KEY_FILE, MONKEYS_GITHUB_TOKEN, or enable `gh auth token`.".to_string(),
+                pr_url: None,
+            };
+        }
+        Err(message) => {
+            return CheckResult::Outcome {
+                outcome: RunOutcome::Failed,
+                comment: format!(
+                    "Failed to obtain GitHub auth token for {owner}/{repo}: {message}"
+                ),
+                pr_url: None,
+            };
+        }
+    };
+
+    // Idempotently adopt an existing open PR for this branch before creating a new one.
+    let list_url =
+        format!("{GITHUB_API_BASE}/repos/{owner}/{repo}/pulls?head={owner}:{branch}&state=open");
+    if let Ok(existing_prs) = github_get_json::<Vec<CreatePrResponse>>(&list_url, Some(&token))
+        && let Some(first) = existing_prs.first()
+    {
+        return CheckResult::Outcome {
+            outcome: RunOutcome::Done,
+            comment: format!("Adopted existing open PR: {}", first.html_url),
+            pr_url: Some(first.html_url.clone()),
+        };
+    }
+
+    let body = if project.summary.trim().is_empty() {
+        project.spec.clone()
+    } else if project.spec.trim().is_empty() {
+        project.summary.clone()
+    } else {
+        format!("{}\n\n{}", project.summary.trim(), project.spec.trim())
+    };
+
+    let endpoint = format!("{GITHUB_API_BASE}/repos/{owner}/{repo}/pulls");
+    let payload = serde_json::json!({
+        "title": project.name,
+        "head": branch,
+        "base": base_branch,
+        "body": body,
+    });
+
+    let mut response = match ureq::post(&endpoint)
+        .header("Authorization", &format!("Bearer {token}"))
+        .header("User-Agent", USER_AGENT)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+        .send_json(&payload)
+    {
+        Ok(resp) => resp,
+        Err(error) => {
+            return CheckResult::Outcome {
+                outcome: RunOutcome::Failed,
+                comment: format!("Failed to create GitHub PR via {endpoint}: {error}"),
+                pr_url: None,
+            };
+        }
+    };
+
+    let created: CreatePrResponse = match response.body_mut().read_json() {
+        Ok(data) => data,
+        Err(error) => {
+            return CheckResult::Outcome {
+                outcome: RunOutcome::Failed,
+                comment: format!("GitHub returned an invalid PR response: {error}"),
+                pr_url: None,
+            };
+        }
+    };
+
+    CheckResult::Outcome {
+        outcome: RunOutcome::Done,
+        comment: format!("Opened PR: {}", created.html_url),
+        pr_url: Some(created.html_url),
     }
 }
 
-fn check_pr_checks_green(store: &Store, issue: &Issue) -> Result<CheckResult, WorkError> {
-    let Some((url, pr)) = find_attached_pr(store, &issue.id)? else {
-        return Ok(CheckResult::Outcome {
+fn check_pr_checks_green(project: &Project) -> CheckResult {
+    let Some((url, pr)) = project_pr(project) else {
+        return CheckResult::Outcome {
             outcome: RunOutcome::ChangesRequested,
-            comment: "No GitHub PR URL is attached to this issue yet. Push your branch, open a PR, and attach the PR URL.".to_string(),
-        });
+            comment: "No valid GitHub PR URL is recorded on this Plan yet.".to_string(),
+            pr_url: None,
+        };
     };
 
     let token = match crate::github::token_for_repo(&pr.owner, &pr.repo) {
         Ok(token) => token,
         Err(message) => {
-            return Ok(CheckResult::Outcome {
+            return CheckResult::Outcome {
                 outcome: RunOutcome::Failed,
                 comment: format!(
                     "Failed to obtain GitHub auth token for {}/{}: {message}",
                     pr.owner, pr.repo
                 ),
-            });
+                pr_url: None,
+            };
         }
     };
+
     let pr_endpoint = format!(
         "{GITHUB_API_BASE}/repos/{}/{}/pulls/{}",
         pr.owner, pr.repo, pr.number
@@ -350,10 +450,11 @@ fn check_pr_checks_green(store: &Store, issue: &Issue) -> Result<CheckResult, Wo
     let pr_data: PrResponse = match github_get_json(&pr_endpoint, token.as_deref()) {
         Ok(data) => data,
         Err(message) => {
-            return Ok(CheckResult::Outcome {
+            return CheckResult::Outcome {
                 outcome: RunOutcome::Failed,
                 comment: format!("Failed to fetch PR metadata for {url}: {message}"),
-            });
+                pr_url: None,
+            };
         }
     };
 
@@ -364,157 +465,384 @@ fn check_pr_checks_green(store: &Store, issue: &Issue) -> Result<CheckResult, Wo
     let checks_data: CheckRunsResponse = match github_get_json(&checks_endpoint, token.as_deref()) {
         Ok(data) => data,
         Err(message) => {
-            return Ok(CheckResult::Outcome {
+            return CheckResult::Outcome {
                 outcome: RunOutcome::Failed,
                 comment: format!(
                     "Failed to fetch check runs for commit {}: {message}",
                     pr_data.head.sha
                 ),
-            });
+                pr_url: None,
+            };
         }
     };
 
     if checks_data.check_runs.is_empty() {
-        return Ok(CheckResult::Pending {
+        return CheckResult::Pending {
             comment: format!(
                 "No GitHub check runs reported yet for {}; waiting for CI to start.",
                 pr_data.head.sha
             ),
-        });
+        };
     }
 
-    let mut failing = Vec::new();
-    let mut pending = Vec::new();
-    for run in &checks_data.check_runs {
-        if run.status != "completed" {
-            pending.push(format!("{} ({})", run.name, run.status));
-            continue;
-        }
-        let conclusion = run.conclusion.as_deref().unwrap_or("unknown");
-        if !matches!(conclusion, "success" | "neutral" | "skipped") {
-            failing.push(format!("{} ({conclusion})", run.name));
-        }
-    }
-
+    let (failing, pending) = classify_check_runs(&checks_data.check_runs);
     if !failing.is_empty() {
-        Ok(CheckResult::Outcome {
+        CheckResult::Outcome {
             outcome: RunOutcome::ChangesRequested,
             comment: format!("GitHub check(s) failed: {}", failing.join(", ")),
-        })
+            pr_url: None,
+        }
     } else if !pending.is_empty() {
-        Ok(CheckResult::Pending {
+        CheckResult::Pending {
             comment: format!("GitHub check(s) still running: {}", pending.join(", ")),
-        })
+        }
     } else {
-        Ok(CheckResult::Outcome {
+        CheckResult::Outcome {
             outcome: RunOutcome::Done,
             comment: format!(
                 "All {} GitHub check run(s) passed for {}.",
                 checks_data.check_runs.len(),
                 pr_data.head.sha
             ),
-        })
+            pr_url: None,
+        }
     }
 }
 
-fn check_create_pr(
-    store: &Store,
-    issue: &Issue,
-    actor: &str,
-    now: i64,
-) -> Result<CheckResult, WorkError> {
-    let project = issue
-        .project
-        .as_deref()
-        .and_then(|id| store.project(id).ok());
-    let base_branch = project
-        .as_ref()
-        .map(|p| p.default_branch.as_str())
-        .filter(|b| !b.trim().is_empty())
-        .unwrap_or("main");
-    let Some((_, branch)) = find_attached_branch(store, &issue.id, project.as_ref())? else {
-        return Ok(CheckResult::Outcome {
-            outcome: RunOutcome::Failed,
-            comment: "No GitHub branch URL (https://github.com/<owner>/<repo>/tree/<branch>) or branch:<name> attachment (with project repo set) is attached to this issue.".to_string(),
-        });
+fn check_pr_gate(project: &Project) -> CheckResult {
+    let Some((url, pr)) = project_pr(project) else {
+        return CheckResult::Outcome {
+            outcome: RunOutcome::ChangesRequested,
+            comment: "No valid GitHub PR URL is recorded on this Plan yet.".to_string(),
+            pr_url: None,
+        };
     };
 
-    let token = match crate::github::token_for_repo(&branch.owner, &branch.repo) {
-        Ok(Some(token)) => token,
-        Ok(None) => {
-            return Ok(CheckResult::Outcome {
-                outcome: RunOutcome::Failed,
-                comment: "GitHub authentication is not configured; set either MONKEYS_GITHUB_APP_ID + MONKEYS_GITHUB_APP_PRIVATE_KEY_FILE, MONKEYS_GITHUB_TOKEN, or MONKEYS_GITHUB_CLI=1 (to use `gh auth token`) to open a GitHub pull request.".to_string(),
-            });
-        }
+    let token = match crate::github::token_for_repo(&pr.owner, &pr.repo) {
+        Ok(token) => token,
         Err(message) => {
-            return Ok(CheckResult::Outcome {
+            return CheckResult::Outcome {
                 outcome: RunOutcome::Failed,
                 comment: format!(
                     "Failed to obtain GitHub auth token for {}/{}: {message}",
-                    branch.owner, branch.repo
+                    pr.owner, pr.repo
                 ),
-            });
+                pr_url: None,
+            };
         }
     };
 
-    let body = if issue.verification.trim().is_empty() {
-        issue.body.clone()
-    } else if issue.body.trim().is_empty() {
-        format!("## Verification\n{}", issue.verification.trim())
-    } else {
-        format!(
-            "{}\n\n## Verification\n{}",
-            issue.body.trim_end(),
-            issue.verification.trim()
-        )
+    let pr_endpoint = format!(
+        "{GITHUB_API_BASE}/repos/{}/{}/pulls/{}",
+        pr.owner, pr.repo, pr.number
+    );
+    let pr_data: PrResponse = match github_get_json(&pr_endpoint, token.as_deref()) {
+        Ok(data) => data,
+        Err(message) => {
+            return CheckResult::Outcome {
+                outcome: RunOutcome::Failed,
+                comment: format!("Failed to fetch PR metadata for {url}: {message}"),
+                pr_url: None,
+            };
+        }
     };
 
-    let endpoint = format!(
-        "{GITHUB_API_BASE}/repos/{}/{}/pulls",
-        branch.owner, branch.repo
+    if pr_data.merged.unwrap_or(false) {
+        return CheckResult::Outcome {
+            outcome: RunOutcome::Approved,
+            comment: format!("PR {url} is already merged."),
+            pr_url: None,
+        };
+    }
+    if pr_data.state.as_deref() == Some("closed") {
+        return CheckResult::Outcome {
+            outcome: RunOutcome::Failed,
+            comment: format!("PR {url} was closed without merging."),
+            pr_url: None,
+        };
+    }
+
+    let checks_endpoint = format!(
+        "{GITHUB_API_BASE}/repos/{}/{}/commits/{}/check-runs",
+        pr.owner, pr.repo, pr_data.head.sha
     );
+    let checks_data: CheckRunsResponse = match github_get_json(&checks_endpoint, token.as_deref()) {
+        Ok(data) => data,
+        Err(message) => {
+            return CheckResult::Outcome {
+                outcome: RunOutcome::Failed,
+                comment: format!(
+                    "Failed to fetch check runs for commit {}: {message}",
+                    pr_data.head.sha
+                ),
+                pr_url: None,
+            };
+        }
+    };
+
+    let reviews_endpoint = format!(
+        "{GITHUB_API_BASE}/repos/{}/{}/pulls/{}/reviews",
+        pr.owner, pr.repo, pr.number
+    );
+    let reviews: Vec<PrReviewItem> =
+        github_get_json(&reviews_endpoint, token.as_deref()).unwrap_or_default();
+
+    let comments_endpoint = format!(
+        "{GITHUB_API_BASE}/repos/{}/{}/pulls/{}/comments",
+        pr.owner, pr.repo, pr.number
+    );
+    let comments: Vec<PrReviewCommentItem> =
+        github_get_json(&comments_endpoint, token.as_deref()).unwrap_or_default();
+
+    evaluate_pr_gate_snapshot(&url, &pr_data, &checks_data.check_runs, &reviews, &comments)
+}
+
+fn evaluate_pr_gate_snapshot(
+    url: &str,
+    pr_data: &PrResponse,
+    check_runs: &[CheckRunItem],
+    reviews: &[PrReviewItem],
+    comments: &[PrReviewCommentItem],
+) -> CheckResult {
+    let mut issues = Vec::new();
+
+    // 1. Merge conflicts against base branch.
+    let has_conflict =
+        pr_data.mergeable == Some(false) || pr_data.mergeable_state.as_deref() == Some("dirty");
+    if has_conflict {
+        issues.push(format!(
+            "Merge conflict detected against base branch (mergeable={:?}, mergeable_state={:?}). Fetch and rebase onto the base branch, resolve conflicts, and push.",
+            pr_data.mergeable, pr_data.mergeable_state
+        ));
+    }
+
+    // 2. CI check-runs.
+    let (failing, pending) = classify_check_runs(check_runs);
+    if !failing.is_empty() {
+        issues.push(format!("Failing CI check(s): {}", failing.join(", ")));
+    }
+
+    // 3. Active CHANGES_REQUESTED reviews (latest decisive review per reviewer).
+    let mut latest_reviews: BTreeMap<String, (&str, Option<&str>)> = BTreeMap::new();
+    for review in reviews {
+        let state = review.state.as_str();
+        if !matches!(state, "APPROVED" | "CHANGES_REQUESTED" | "DISMISSED") {
+            continue;
+        }
+        let reviewer = review
+            .user
+            .as_ref()
+            .map(|u| u.login.clone())
+            .unwrap_or_else(|| "reviewer".to_string());
+        latest_reviews.insert(reviewer, (state, review.body.as_deref()));
+    }
+    let change_requests: Vec<String> = latest_reviews
+        .iter()
+        .filter(|(_, (state, _))| *state == "CHANGES_REQUESTED")
+        .map(|(reviewer, (_, body))| {
+            let note = body.map(str::trim).unwrap_or("");
+            if note.is_empty() {
+                format!("- @{reviewer} requested changes")
+            } else {
+                format!("- @{reviewer} requested changes: {note}")
+            }
+        })
+        .collect();
+    if !change_requests.is_empty() {
+        issues.push(format!(
+            "Active PR review change request(s):\n{}",
+            change_requests.join("\n")
+        ));
+    }
+
+    // Include inline comments targeting the current head SHA when there are active issues or change requests.
+    let head_comments: Vec<String> = comments
+        .iter()
+        .filter(|c| c.commit_id.as_deref() == Some(pr_data.head.sha.as_str()))
+        .map(|c| {
+            let author = c
+                .user
+                .as_ref()
+                .map(|u| u.login.as_str())
+                .unwrap_or("reviewer");
+            let loc = match (c.path.as_deref(), c.line) {
+                (Some(path), Some(line)) => format!("{path}:{line}"),
+                (Some(path), None) => path.to_string(),
+                _ => "PR".to_string(),
+            };
+            format!("- @{author} on `{loc}`: {}", c.body.trim())
+        })
+        .collect();
+    if !change_requests.is_empty() && !head_comments.is_empty() {
+        issues.push(format!(
+            "Inline review comment(s) on {}:\n{}",
+            pr_data.head.sha,
+            head_comments.join("\n")
+        ));
+    }
+
+    if !issues.is_empty() {
+        return CheckResult::Outcome {
+            outcome: RunOutcome::ChangesRequested,
+            comment: format!("PR gate failed for {url}:\n\n{}", issues.join("\n\n")),
+            pr_url: pr_data.html_url.clone(),
+        };
+    }
+
+    if !pending.is_empty() {
+        return CheckResult::Pending {
+            comment: format!("Waiting on GitHub check(s): {}", pending.join(", ")),
+        };
+    }
+
+    if pr_data.mergeable.is_none() {
+        return CheckResult::Pending {
+            comment: format!(
+                "GitHub is still computing mergeability for PR {url} ({}).",
+                pr_data.head.sha
+            ),
+        };
+    }
+
+    if check_runs.is_empty() && pr_data.mergeable_state.as_deref() != Some("clean") {
+        return CheckResult::Pending {
+            comment: format!(
+                "No check runs reported yet for {} and mergeable_state={:?}; waiting for CI.",
+                pr_data.head.sha, pr_data.mergeable_state
+            ),
+        };
+    }
+
+    CheckResult::Outcome {
+        outcome: RunOutcome::Approved,
+        comment: format!(
+            "PR gate passed for {url} ({}; {} check run(s), conflict-free, review-clean).",
+            pr_data.head.sha,
+            check_runs.len()
+        ),
+        pr_url: None,
+    }
+}
+
+fn check_merge_pr(project: &Project) -> CheckResult {
+    let Some((url, pr)) = project_pr(project) else {
+        return CheckResult::Outcome {
+            outcome: RunOutcome::Failed,
+            comment: "No valid GitHub PR URL is recorded on this Plan; cannot merge.".to_string(),
+            pr_url: None,
+        };
+    };
+
+    let token = match crate::github::token_for_repo(&pr.owner, &pr.repo) {
+        Ok(Some(token)) => token,
+        Ok(None) => {
+            return CheckResult::Outcome {
+                outcome: RunOutcome::Failed,
+                comment: "GitHub authentication is not configured; cannot merge PR.".to_string(),
+                pr_url: None,
+            };
+        }
+        Err(message) => {
+            return CheckResult::Outcome {
+                outcome: RunOutcome::Failed,
+                comment: format!(
+                    "Failed to obtain GitHub auth token for {}/{}: {message}",
+                    pr.owner, pr.repo
+                ),
+                pr_url: None,
+            };
+        }
+    };
+
+    let pr_endpoint = format!(
+        "{GITHUB_API_BASE}/repos/{}/{}/pulls/{}",
+        pr.owner, pr.repo, pr.number
+    );
+    let pr_data: PrResponse = match github_get_json(&pr_endpoint, Some(&token)) {
+        Ok(data) => data,
+        Err(message) => {
+            return CheckResult::Outcome {
+                outcome: RunOutcome::Failed,
+                comment: format!("Failed to fetch PR metadata for {url}: {message}"),
+                pr_url: None,
+            };
+        }
+    };
+
+    if pr_data.merged.unwrap_or(false) {
+        return CheckResult::Outcome {
+            outcome: RunOutcome::Done,
+            comment: format!("PR {url} is already merged."),
+            pr_url: None,
+        };
+    }
+
+    let merge_endpoint = format!(
+        "{GITHUB_API_BASE}/repos/{}/{}/pulls/{}/merge",
+        pr.owner, pr.repo, pr.number
+    );
+    let method = match project.merge_method.as_str() {
+        "merge" | "rebase" => project.merge_method.as_str(),
+        _ => "squash",
+    };
     let payload = serde_json::json!({
-        "title": issue.title,
-        "head": branch.branch,
-        "base": base_branch,
-        "body": body,
+        "sha": pr_data.head.sha,
+        "merge_method": method,
+        "commit_title": project.name,
     });
 
-    let mut response = match ureq::post(&endpoint)
+    match ureq::put(&merge_endpoint)
         .header("Authorization", &format!("Bearer {token}"))
         .header("User-Agent", USER_AGENT)
         .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
         .send_json(&payload)
     {
-        Ok(resp) => resp,
-        Err(error) => {
-            return Ok(CheckResult::Outcome {
-                outcome: RunOutcome::Failed,
-                comment: format!("Failed to create GitHub PR via {endpoint}: {error}"),
-            });
-        }
-    };
-
-    let created: CreatePrResponse = match response.body_mut().read_json() {
-        Ok(data) => data,
-        Err(error) => {
-            return Ok(CheckResult::Outcome {
-                outcome: RunOutcome::Failed,
-                comment: format!("GitHub returned an invalid PR response: {error}"),
-            });
-        }
-    };
-
-    match store.attach_url(&issue.id, &created.html_url, "Pull Request", actor, now) {
-        Ok(_) | Err(WorkError::Conflict(_)) => {}
-        Err(err) => return Err(err),
+        Ok(_) => CheckResult::Outcome {
+            outcome: RunOutcome::Done,
+            comment: format!("Merged PR {url} ({method}, sha {}).", pr_data.head.sha),
+            pr_url: None,
+        },
+        Err(ureq::Error::StatusCode(code @ (405 | 409))) => CheckResult::Outcome {
+            outcome: RunOutcome::ChangesRequested,
+            comment: format!(
+                "GitHub refused merge for {url} (HTTP {code}); base branch moved or PR state changed. Returning to PR gate."
+            ),
+            pr_url: None,
+        },
+        Err(error) => CheckResult::Outcome {
+            outcome: RunOutcome::Failed,
+            comment: format!("Failed to merge PR {url}: {error}"),
+            pr_url: None,
+        },
     }
+}
 
-    Ok(CheckResult::Outcome {
-        outcome: RunOutcome::Done,
-        comment: format!("Opened PR: {}", created.html_url),
-    })
+fn project_pr(project: &Project) -> Option<(String, GithubPrRef)> {
+    let url = project.pr_url.as_deref()?;
+    let parsed = parse_github_pr_url(url)?;
+    Some((url.to_string(), parsed))
+}
+
+fn classify_check_runs(check_runs: &[CheckRunItem]) -> (Vec<String>, Vec<String>) {
+    let mut failing = Vec::new();
+    let mut pending = Vec::new();
+    for run in check_runs {
+        if run.status != "completed" {
+            pending.push(format!("{} ({})", run.name, run.status));
+            continue;
+        }
+        let conclusion = run.conclusion.as_deref().unwrap_or("unknown");
+        if !matches!(conclusion, "success" | "neutral" | "skipped") {
+            match run.html_url.as_deref() {
+                Some(url) if !url.is_empty() => {
+                    failing.push(format!("{} ({conclusion}: {url})", run.name));
+                }
+                _ => failing.push(format!("{} ({conclusion})", run.name)),
+            }
+        }
+    }
+    (failing, pending)
 }
 
 fn github_get_json<T: for<'de> Deserialize<'de>>(
@@ -523,7 +851,8 @@ fn github_get_json<T: for<'de> Deserialize<'de>>(
 ) -> Result<T, String> {
     let mut request = ureq::get(url)
         .header("User-Agent", USER_AGENT)
-        .header("Accept", "application/vnd.github+json");
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", GITHUB_API_VERSION);
     if let Some(tok) = token {
         request = request.header("Authorization", &format!("Bearer {tok}"));
     }
@@ -537,11 +866,10 @@ fn github_get_json<T: for<'de> Deserialize<'de>>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{IssueState, LinkKind};
-    use crate::store::IssuePatch;
+    use crate::store::Store;
 
     #[test]
-    fn github_pr_and_branch_url_parsers_handle_valid_and_invalid_urls() {
+    fn github_pr_branch_and_repo_parsers_work() {
         assert_eq!(
             parse_github_pr_url("https://github.com/phin-tech/infinite-monkeys/pull/42"),
             Some(GithubPrRef {
@@ -551,436 +879,215 @@ mod tests {
             })
         );
         assert_eq!(
-            parse_github_pr_url("https://github.com/org/repo/pull/7/files?diff=split#top"),
-            Some(GithubPrRef {
-                owner: "org".to_string(),
-                repo: "repo".to_string(),
-                number: 7,
-            })
-        );
-        assert_eq!(
             parse_github_pr_url("https://github.com/org/repo/issues/7"),
             None
         );
         assert_eq!(
-            parse_github_pr_url("https://github.com/org/repo/pull/0"),
-            None
-        );
-        assert_eq!(
-            parse_github_pr_url("https://gitlab.com/org/repo/pull/7"),
-            None
-        );
-
-        assert_eq!(
-            parse_github_branch_url("https://github.com/phin-tech/infinite-monkeys/tree/main"),
+            parse_github_branch_url("https://github.com/org/repo/tree/plan/prj-1"),
             Some(GithubBranchRef {
-                owner: "phin-tech".to_string(),
-                repo: "infinite-monkeys".to_string(),
-                branch: "main".to_string(),
+                owner: "org".to_string(),
+                repo: "repo".to_string(),
+                branch: "plan/prj-1".to_string(),
             })
         );
         assert_eq!(
-            parse_github_branch_url(
-                "https://github.com/phin-tech/infinite-monkeys/tree/feature/builtin-checks?tab=1"
-            ),
-            Some(GithubBranchRef {
-                owner: "phin-tech".to_string(),
-                repo: "infinite-monkeys".to_string(),
-                branch: "feature/builtin-checks".to_string(),
-            })
+            parse_github_repo("https://github.com/phin-tech/infinite-monkeys.git"),
+            Some(("phin-tech".to_string(), "infinite-monkeys".to_string()))
         );
         assert_eq!(
-            parse_github_branch_url("https://github.com/org/repo/tree/"),
-            None
+            parse_github_repo("git@github.com:phin-tech/retrotv.git"),
+            Some(("phin-tech".to_string(), "retrotv".to_string()))
         );
+        // Local git repo path resolves via `git remote get-url origin`.
+        let tmp = std::env::temp_dir().join(format!("imk-check-repo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let _ = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&tmp)
+            .args(["init"])
+            .output()
+            .unwrap();
+        let _ = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&tmp)
+            .args([
+                "remote",
+                "add",
+                "origin",
+                "git@github.com:phin-tech/retrotv.git",
+            ])
+            .output()
+            .unwrap();
         assert_eq!(
-            parse_github_branch_url("https://github.com/org/repo/blob/main/README.md"),
-            None
+            parse_github_repo(tmp.to_str().unwrap()),
+            Some(("phin-tech".to_string(), "retrotv".to_string()))
         );
-    }
-
-    #[test]
-    fn has_pr_check_requires_an_attached_github_pr_url() {
-        let store = Store::in_memory().unwrap();
-        let issue = store.create_issue("Ship checks", "", 1_000).unwrap();
-
-        let missing =
-            run_builtin_check(&store, BuiltinCheck::HasPr, &issue, "builtin-check", 1_010).unwrap();
-        assert!(matches!(
-            missing,
-            CheckResult::Outcome {
-                outcome: RunOutcome::ChangesRequested,
-                ref comment,
-            } if comment.contains("No GitHub PR URL")
-        ));
-
-        // Non-PR URL does not satisfy the check.
-        store
-            .attach_url(
-                &issue.id,
-                "https://github.com/org/repo/issues/5",
-                "Issue",
-                "builder",
-                1_020,
-            )
-            .unwrap();
-        let still_missing =
-            run_builtin_check(&store, BuiltinCheck::HasPr, &issue, "builtin-check", 1_030).unwrap();
-        assert!(matches!(
-            still_missing,
-            CheckResult::Outcome {
-                outcome: RunOutcome::ChangesRequested,
-                ..
-            }
-        ));
-
-        let pr_url = "https://github.com/org/repo/pull/12";
-        store
-            .attach_url(&issue.id, pr_url, "PR", "builder", 1_040)
-            .unwrap();
-        let ok =
-            run_builtin_check(&store, BuiltinCheck::HasPr, &issue, "builtin-check", 1_050).unwrap();
-        assert!(matches!(
-            ok,
-            CheckResult::Outcome {
-                outcome: RunOutcome::Done,
-                ref comment,
-            } if comment.contains(pr_url)
-        ));
-    }
-
-    #[test]
-    fn criteria_complete_check_lists_unticked_checkboxes_and_passes_when_done_or_empty() {
-        let store = Store::in_memory().unwrap();
-        let empty = store.create_issue("No boxes", "Plain body", 1_000).unwrap();
-        assert!(matches!(
-            run_builtin_check(
-                &store,
-                BuiltinCheck::CriteriaComplete,
-                &empty,
-                "builtin-check",
-                1_010
-            )
-            .unwrap(),
-            CheckResult::Outcome {
-                outcome: RunOutcome::Done,
-                ..
-            }
-        ));
-
-        let partial = store
-            .create_issue(
-                "With boxes",
-                "- [x] Design\n- [ ] Tests\n- [ ] Docs\n",
-                1_020,
-            )
-            .unwrap();
-        let fail = run_builtin_check(
-            &store,
-            BuiltinCheck::CriteriaComplete,
-            &partial,
-            "builtin-check",
-            1_030,
-        )
-        .unwrap();
-        assert!(matches!(
-            fail,
-            CheckResult::Outcome {
-                outcome: RunOutcome::ChangesRequested,
-                ref comment,
-            } if comment.contains("Tests") && comment.contains("Docs") && !comment.contains("Design")
-        ));
-
-        let (completed, _) = store
-            .update_issue(
-                &partial.id,
-                &IssuePatch {
-                    body: Some("- [x] Design\n- [x] Tests\n- [X] Docs\n".to_string()),
-                    ..IssuePatch::default()
-                },
-                1_040,
-            )
-            .unwrap();
-        assert!(matches!(
-            run_builtin_check(
-                &store,
-                BuiltinCheck::CriteriaComplete,
-                &completed,
-                "builtin-check",
-                1_050
-            )
-            .unwrap(),
-            CheckResult::Outcome {
-                outcome: RunOutcome::Done,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn has_verification_check_requires_non_whitespace_verification_notes() {
-        let store = Store::in_memory().unwrap();
-        let issue = store.create_issue("Verify me", "", 1_000).unwrap();
-        assert!(matches!(
-            run_builtin_check(
-                &store,
-                BuiltinCheck::HasVerification,
-                &issue,
-                "builtin-check",
-                1_010
-            )
-            .unwrap(),
-            CheckResult::Outcome {
-                outcome: RunOutcome::ChangesRequested,
-                ..
-            }
-        ));
-
-        let (whitespace, _) = store
-            .update_issue(
-                &issue.id,
-                &IssuePatch {
-                    verification: Some("   \n\t ".to_string()),
-                    ..IssuePatch::default()
-                },
-                1_020,
-            )
-            .unwrap();
-        assert!(matches!(
-            run_builtin_check(
-                &store,
-                BuiltinCheck::HasVerification,
-                &whitespace,
-                "builtin-check",
-                1_030
-            )
-            .unwrap(),
-            CheckResult::Outcome {
-                outcome: RunOutcome::ChangesRequested,
-                ..
-            }
-        ));
-
-        let (verified, _) = store
-            .update_issue(
-                &issue.id,
-                &IssuePatch {
-                    verification: Some("cargo test passed".to_string()),
-                    ..IssuePatch::default()
-                },
-                1_040,
-            )
-            .unwrap();
-        assert!(matches!(
-            run_builtin_check(
-                &store,
-                BuiltinCheck::HasVerification,
-                &verified,
-                "builtin-check",
-                1_050
-            )
-            .unwrap(),
-            CheckResult::Outcome {
-                outcome: RunOutcome::Done,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn no_open_blockers_check_fails_for_open_incoming_blockers_and_ignores_outgoing_or_closed() {
-        let store = Store::in_memory().unwrap();
-        let blocker = store.create_issue("Blocker", "", 1_000).unwrap();
-        let target = store.create_issue("Target", "", 1_000).unwrap();
-        let downstream = store.create_issue("Downstream", "", 1_000).unwrap();
-
-        // Outgoing block does not block `target`.
-        store
-            .add_link(&target.id, &downstream.id, LinkKind::Blocks)
-            .unwrap();
-        assert!(matches!(
-            run_builtin_check(
-                &store,
-                BuiltinCheck::NoOpenBlockers,
-                &target,
-                "builtin-check",
-                1_010
-            )
-            .unwrap(),
-            CheckResult::Outcome {
-                outcome: RunOutcome::Done,
-                ..
-            }
-        ));
-
-        // Incoming open blocker causes Failed with blocker ID.
-        store
-            .add_link(&blocker.id, &target.id, LinkKind::Blocks)
-            .unwrap();
-        let blocked = run_builtin_check(
-            &store,
-            BuiltinCheck::NoOpenBlockers,
-            &target,
-            "builtin-check",
-            1_020,
-        )
-        .unwrap();
-        assert!(matches!(
-            blocked,
-            CheckResult::Outcome {
-                outcome: RunOutcome::Failed,
-                ref comment,
-            } if comment.contains(&blocker.id)
-        ));
-
-        // Closing the blocker makes the check pass.
-        store
-            .update_issue(
-                &blocker.id,
-                &IssuePatch {
-                    state: Some(IssueState::Done),
-                    ..IssuePatch::default()
-                },
-                1_030,
-            )
-            .unwrap();
-        assert!(matches!(
-            run_builtin_check(
-                &store,
-                BuiltinCheck::NoOpenBlockers,
-                &target,
-                "builtin-check",
-                1_040
-            )
-            .unwrap(),
-            CheckResult::Outcome {
-                outcome: RunOutcome::Done,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn parse_github_repo_and_create_pr_branch_resolution_use_project_repo() {
+        let _ = std::fs::remove_dir_all(&tmp);
         assert_eq!(
             parse_github_repo("phin-tech/infinite-monkeys"),
             Some(("phin-tech".to_string(), "infinite-monkeys".to_string()))
         );
-        assert_eq!(
-            parse_github_repo("https://github.com/phin-tech/infinite-monkeys.git/"),
-            Some(("phin-tech".to_string(), "infinite-monkeys".to_string()))
-        );
-        assert_eq!(
-            parse_github_repo("https://github.com/phin-tech/infinite-monkeys?tab=readme"),
-            Some(("phin-tech".to_string(), "infinite-monkeys".to_string()))
-        );
-        assert_eq!(parse_github_repo(""), None);
-        assert_eq!(parse_github_repo("just-a-repo"), None);
-        assert_eq!(parse_github_repo("https://gitlab.com/org/repo"), None);
-        assert_eq!(
-            parse_github_repo("https://github.com/org/repo/tree/main"),
-            None
-        );
+    }
 
+    #[test]
+    fn has_pr_check_reads_project_pr_url() {
         let store = Store::in_memory().unwrap();
         let project = store
-            .create_project_with_repo(
-                "Monkeys",
-                "",
-                "",
-                Some("phin-tech/infinite-monkeys"),
-                Some("develop"),
-                "sam",
-                1_000,
-            )
+            .create_project("Plan", "", "", "alice", 1_000)
             .unwrap();
-        let issue = store
-            .create_issue_in(
-                &crate::store::IssueDraft {
-                    title: "Branch attachment test",
-                    project: Some(&project.id),
-                    ..crate::store::IssueDraft::default()
+        assert!(matches!(
+            run_builtin_check(&store, BuiltinCheck::HasPr, &project, None, "bot", 1_010).unwrap(),
+            CheckResult::Outcome {
+                outcome: RunOutcome::ChangesRequested,
+                ..
+            }
+        ));
+
+        let with_pr = store
+            .update_project(
+                &project.id,
+                &ProjectPatch {
+                    pr_url: Some(Some("https://github.com/org/repo/pull/12".to_string())),
+                    ..ProjectPatch::default()
                 },
-                1_000,
+                1_020,
             )
             .unwrap();
-
-        // Plain branch attachment fails without project repo, succeeds with it.
-        store
-            .attach_url(
-                &issue.id,
-                "branch:feature/project-repo",
-                "Branch",
-                "builder",
-                1_010,
-            )
-            .unwrap();
-        assert_eq!(find_attached_branch(&store, &issue.id, None).unwrap(), None);
-        let (_, resolved) = find_attached_branch(&store, &issue.id, Some(&project))
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            resolved,
-            GithubBranchRef {
-                owner: "phin-tech".to_string(),
-                repo: "infinite-monkeys".to_string(),
-                branch: "feature/project-repo".to_string(),
+        assert!(matches!(
+            run_builtin_check(&store, BuiltinCheck::HasPr, &with_pr, None, "bot", 1_030).unwrap(),
+            CheckResult::Outcome {
+                outcome: RunOutcome::Done,
+                ..
             }
-        );
+        ));
+    }
 
-        // create_pr resolves the branch from project.repo before checking GitHub auth env vars.
-        let check_res = run_builtin_check(
-            &store,
-            BuiltinCheck::CreatePr,
-            &issue,
-            "builtin-check",
-            1_020,
-        )
-        .unwrap();
-        let has_github_auth_env = [
-            "MONKEYS_GITHUB_TOKEN",
-            "MONKEYS_GITHUB_APP_ID",
-            "MONKEYS_GITHUB_APP_PRIVATE_KEY_FILE",
-        ]
-        .iter()
-        .any(|var| {
-            std::env::var(var)
-                .ok()
-                .is_some_and(|value| !value.trim().is_empty())
-        });
-        if !has_github_auth_env {
-            assert!(matches!(
-                check_res,
-                CheckResult::Outcome {
-                    outcome: RunOutcome::Failed,
-                    ref comment,
-                } if comment.contains("MONKEYS_GITHUB_APP_ID")
-                    && comment.contains("MONKEYS_GITHUB_APP_PRIVATE_KEY_FILE")
-                    && comment.contains("MONKEYS_GITHUB_TOKEN")
-            ));
-        }
+    #[test]
+    fn pr_gate_reports_conflicts_ci_failures_reviews_pending_and_clean() {
+        let url = "https://github.com/org/repo/pull/7";
+        let green = vec![CheckRunItem {
+            name: "test".to_string(),
+            status: "completed".to_string(),
+            conclusion: Some("success".to_string()),
+            html_url: None,
+        }];
+        let running = vec![CheckRunItem {
+            name: "ci".to_string(),
+            status: "in_progress".to_string(),
+            conclusion: None,
+            html_url: None,
+        }];
+        let failing = vec![CheckRunItem {
+            name: "lint".to_string(),
+            status: "completed".to_string(),
+            conclusion: Some("failure".to_string()),
+            html_url: Some("https://ci.example/lint".to_string()),
+        }];
 
-        // Full GitHub tree URL works even without a project.
-        let standalone = store.create_issue("Standalone", "", 1_030).unwrap();
-        store
-            .attach_url(
-                &standalone.id,
-                "https://github.com/org/other/tree/feat/url",
-                "Branch",
-                "builder",
-                1_040,
-            )
-            .unwrap();
-        let (_, from_url) = find_attached_branch(&store, &standalone.id, None)
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            from_url,
-            GithubBranchRef {
-                owner: "org".to_string(),
-                repo: "other".to_string(),
-                branch: "feat/url".to_string(),
+        let clean_pr = PrResponse {
+            state: Some("open".to_string()),
+            merged: Some(false),
+            mergeable: Some(true),
+            mergeable_state: Some("clean".to_string()),
+            html_url: Some(url.to_string()),
+            head: PrHead {
+                sha: "abc123".to_string(),
+            },
+        };
+        assert!(matches!(
+            evaluate_pr_gate_snapshot(url, &clean_pr, &green, &[], &[]),
+            CheckResult::Outcome {
+                outcome: RunOutcome::Approved,
+                ..
             }
-        );
+        ));
+
+        // Running check -> Pending
+        assert!(matches!(
+            evaluate_pr_gate_snapshot(url, &clean_pr, &running, &[], &[]),
+            CheckResult::Pending { .. }
+        ));
+
+        // Mergeable unknown with green checks -> Pending
+        let unknown_pr = PrResponse {
+            mergeable: None,
+            mergeable_state: Some("unknown".to_string()),
+            ..PrResponse {
+                state: Some("open".to_string()),
+                merged: Some(false),
+                mergeable: Some(true),
+                mergeable_state: Some("clean".to_string()),
+                html_url: Some(url.to_string()),
+                head: PrHead {
+                    sha: "abc123".to_string(),
+                },
+            }
+        };
+        assert!(matches!(
+            evaluate_pr_gate_snapshot(url, &unknown_pr, &green, &[], &[]),
+            CheckResult::Pending { .. }
+        ));
+
+        // Dirty conflict + failing check + active change request -> ChangesRequested with report
+        let dirty_pr = PrResponse {
+            mergeable: Some(false),
+            mergeable_state: Some("dirty".to_string()),
+            ..PrResponse {
+                state: Some("open".to_string()),
+                merged: Some(false),
+                mergeable: Some(false),
+                mergeable_state: Some("dirty".to_string()),
+                html_url: Some(url.to_string()),
+                head: PrHead {
+                    sha: "abc123".to_string(),
+                },
+            }
+        };
+        let reviews = vec![
+            PrReviewItem {
+                user: Some(ReviewUser {
+                    login: "bob".to_string(),
+                }),
+                state: "CHANGES_REQUESTED".to_string(),
+                body: Some("Please add a test".to_string()),
+            },
+            PrReviewItem {
+                user: Some(ReviewUser {
+                    login: "carol".to_string(),
+                }),
+                state: "CHANGES_REQUESTED".to_string(),
+                body: None,
+            },
+            PrReviewItem {
+                user: Some(ReviewUser {
+                    login: "carol".to_string(),
+                }),
+                state: "APPROVED".to_string(),
+                body: Some("LGTM".to_string()),
+            },
+        ];
+        let comments = vec![PrReviewCommentItem {
+            user: Some(ReviewUser {
+                login: "bob".to_string(),
+            }),
+            path: Some("src/lib.rs".to_string()),
+            line: Some(12),
+            body: "Handle empty input".to_string(),
+            commit_id: Some("abc123".to_string()),
+        }];
+        let res = evaluate_pr_gate_snapshot(url, &dirty_pr, &failing, &reviews, &comments);
+        assert!(matches!(
+            res,
+            CheckResult::Outcome {
+                outcome: RunOutcome::ChangesRequested,
+                ref comment,
+                ..
+            } if comment.contains("Merge conflict")
+                && comment.contains("lint")
+                && comment.contains("@bob")
+                && !comment.contains("@carol")
+                && comment.contains("Handle empty input")
+        ));
     }
 }

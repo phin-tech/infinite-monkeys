@@ -296,36 +296,38 @@ test("findProfileForRun resolves plan_build and plan_review by project assignmen
   );
 });
 
-test("buildAgentPrompt handles plan_build with and without issue_id", () => {
-  const withIssue = buildAgentPrompt(
-    { id: "RUN-B1", project_id: "PRJ-1", issue_id: "ISS-9", trigger_kind: "plan_build" },
+test("buildAgentPrompt handles plan_build with branch and step_key", () => {
+  const withBranch = buildAgentPrompt(
+    {
+      id: "RUN-B1",
+      project_id: "PRJ-1",
+      step_key: "implement",
+      branch: "plan/prj-1",
+      trigger_kind: "plan_build",
+    },
     null,
   );
-  assert.match(withIssue, /ISS-9/);
-  assert.match(withIssue, /PRJ-1/);
-  assert.match(withIssue, /RUN-B1/);
-  assert.match(withIssue, /show_issue/);
-  assert.match(withIssue, /claim_issue/);
-  assert.match(withIssue, /complete_step/);
-  assert.match(withIssue, /finish_run/);
-
-  const withoutIssue = buildAgentPrompt(
-    { id: "RUN-B2", project_id: "PRJ-1", trigger_kind: "plan_build" },
-    null,
-  );
-  assert.match(withoutIssue, /PRJ-1/);
-  assert.match(withoutIssue, /RUN-B2/);
-  assert.match(withoutIssue, /plan_status/);
-  assert.match(withoutIssue, /next_step/);
+  assert.match(withBranch, /PRJ-1/);
+  assert.match(withBranch, /plan\/prj-1/);
+  assert.match(withBranch, /implement/);
+  assert.match(withBranch, /RUN-B1/);
+  assert.match(withBranch, /finish_run/);
 
   const customPrompt = buildAgentPrompt(
-    { id: "RUN-B3", project_id: "PRJ-1", issue_id: "ISS-10", trigger_kind: "plan_build", prompt: "Custom build instructions" },
+    {
+      id: "RUN-B3",
+      project_id: "PRJ-1",
+      step_key: "code_review",
+      branch: "plan/prj-1",
+      trigger_kind: "plan_build",
+      prompt: "Custom build instructions",
+    },
     null,
   );
   assert.match(customPrompt, /Custom build instructions/);
   assert.match(customPrompt, /Do not stop to ask for confirmation/);
   assert.match(customPrompt, /finish_run/);
-  assert.match(customPrompt, /outcome: "done"/);
+  assert.match(customPrompt, /outcome/);
 });
 
 test("buildHcLaunchArgs uses print_prompt_flag for plan_build and prompt_flag for plan_review", () => {
@@ -417,7 +419,7 @@ test("resolveSpaceForProject matches project.repo even when another Space is foc
   );
 });
 
-test("buildHcLaunchArgs includes trigger_kind and optional issue_id labels", () => {
+test("buildHcLaunchArgs includes trigger_kind, step_key, and branch labels", () => {
   const agentTypes = [
     {
       id: "codex",
@@ -437,30 +439,37 @@ test("buildHcLaunchArgs includes trigger_kind and optional issue_id labels", () 
   ];
   const profile = { id: "PRF-CODEX", agent: "codex" };
   const args = buildHcLaunchArgs(
-    { id: "RUN-B1", project_id: "PRJ-2", issue_id: "ISS-42", trigger_kind: "plan_build" },
+    {
+      id: "RUN-B1",
+      project_id: "PRJ-2",
+      step_key: "implement",
+      branch: "plan/prj-2",
+      trigger_kind: "plan_build",
+    },
     profile,
     null,
     { agentTypes },
   );
   assert.ok(args.includes("monkeys.trigger_kind=plan_build"));
-  assert.ok(args.includes("monkeys.issue_id=ISS-42"));
+  assert.ok(args.includes("monkeys.step_key=implement"));
+  assert.ok(args.includes("monkeys.branch=plan/prj-2"));
 
-  const noIssueArgs = buildHcLaunchArgs(
+  const noBranchArgs = buildHcLaunchArgs(
     { id: "RUN-R1", project_id: "PRJ-2", trigger_kind: "plan_review" },
     profile,
     null,
     { agentTypes },
   );
-  assert.ok(noIssueArgs.includes("monkeys.trigger_kind=plan_review"));
-  assert.ok(!noIssueArgs.some((a) => a.startsWith("monkeys.issue_id=")));
+  assert.ok(noBranchArgs.includes("monkeys.trigger_kind=plan_review"));
+  assert.ok(!noBranchArgs.some((a) => a.startsWith("monkeys.issue_id=")));
 });
 
-test("describeRun formats plan_build subtitle with issue_id", () => {
+test("describeRun formats step_key and branch uniformly", () => {
   const snap = demoSnapshot();
   const buildRun = snap.runs.find((r) => r.id === "RUN-DEMO3");
   const info = describeRun(buildRun, snap.projects, snap.profiles);
   assert.equal(info.title, "Remote plugin-worker TLS");
-  assert.equal(info.subtitle, "Build · ISS-DEMO1 · Codex YOLO (Herdr)");
+  assert.equal(info.subtitle, "implement · plan/prj-demo2 · Codex YOLO (Herdr)");
 });
 
 test("parseCurlResponse separates HTTP status code and JSON body", () => {

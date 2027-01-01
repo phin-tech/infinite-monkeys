@@ -1,12 +1,4 @@
-// Exact TypeScript types mirroring the Infinite Monkeys Rust JSON API.
-
-export type IssueState =
-  | "backlog"
-  | "todo"
-  | "in_progress"
-  | "in_review"
-  | "done"
-  | "canceled";
+// Exact TypeScript types mirroring the Infinite Monkeys Rust JSON API (3-layer Plan -> WorkflowRun -> Run).
 
 export type ProjectStatusValue =
   | "planned"
@@ -17,13 +9,12 @@ export type ProjectStatusValue =
 
 export type ApprovalStatus = "draft" | "approved" | "changes_requested";
 
-export type LinkKind = "blocks" | "related" | "duplicate";
-
-export type ScheduleKind = "cron" | "state_transition" | "event";
+export type ScheduleKind = "cron" | "event";
 
 export type TriggerEventKind =
   | "plan_approved"
-  | "issue_created"
+  | "plan_changes_requested"
+  | "plan_completed"
   | "comment_created";
 
 export type WebhookSource = "generic" | "github" | "linear";
@@ -37,21 +28,21 @@ export type RunStatus =
   | "failed"
   | "canceled";
 
-export type StepKind = "agent" | "wait" | "check" | "sub_workflow";
+export type StepKind = "agent" | "wait" | "check" | "sub_workflow" | "swarm";
 
 export type BuiltinCheck =
   | "has_pr"
-  | "criteria_complete"
-  | "has_verification"
-  | "no_open_blockers"
+  | "create_pr"
   | "pr_checks_green"
-  | "create_pr";
+  | "pr_gate"
+  | "merge_pr";
 
 export type WorkflowRunStatus =
   | "running"
   | "waiting"
   | "completed"
   | "failed"
+  | "paused"
   | "paused_max_loops"
   | "paused_budget"
   | "canceled";
@@ -66,10 +57,6 @@ export interface Project {
   name: string;
   summary: string;
   spec: string;
-  spec_version?: number;
-  review_agent?: string | null;
-  build_agent?: string | null;
-  auto_advance?: boolean;
   status: ProjectStatusValue;
   approval_status: ApprovalStatus;
   approved_by: string | null;
@@ -81,77 +68,24 @@ export interface Project {
   archived_at: number | null;
   repo: string | null;
   default_branch: string;
-}
-
-export interface PlanCounts {
-  total: number;
-  done: number;
-  in_progress: number;
-  in_review: number;
-  ready: number;
-  blocked: number;
-  canceled: number;
-  criteria_done: number;
-  criteria_total: number;
+  branch: string | null;
+  pr_url: string | null;
+  workflow_id: string | null;
+  merge_method: string;
+  spec_version: number;
+  review_agent: string | null;
+  build_agent: string | null;
 }
 
 export interface ProjectSummary extends Project {
-  counts: PlanCounts;
-}
-
-export type IntegrationStatus = "open" | "integrating" | "pr_open" | "merged";
-
-export interface Milestone {
-  id: string;
-  project: string;
-  name: string;
-  description: string;
-  position: number;
-  target_date: string | null;
-  branch: string | null;
-  pr_url: string | null;
-  integration_status: IntegrationStatus;
-  created_at: number;
-  updated_at: number;
-}
-
-export interface Issue {
-  id: string;
-  title: string;
-  body: string;
-  project: string | null;
-  milestone: string | null;
-  parent: string | null;
-  state: IssueState;
-  priority: number;
-  position: number;
-  labels: string[];
-  verification: string;
-  claimed_by: string | null;
-  lease_until: number | null;
-  created_at: number;
-  updated_at: number;
-  archived_at: number | null;
-}
-
-export interface Link {
-  issue: string;
-  other: string;
-  kind: LinkKind;
-}
-
-export interface Attachment {
-  id: number;
-  issue: string;
-  url: string;
-  label: string;
-  added_by: string;
-  created_at: number;
+  active_workflow_run: WorkflowRun | null;
 }
 
 export interface Comment {
   id: number;
-  issue: string;
+  project_id: string;
+  workflow_run_id: string | null;
+  run_id: string | null;
   agent: string;
   body: string;
   created_at: number;
@@ -160,46 +94,19 @@ export interface Comment {
 export interface ProjectEvent {
   id: number;
   project: string | null;
-  issue: string | null;
+  workflow_run_id: string | null;
+  run_id: string | null;
   actor: string;
   kind: string;
   detail: Record<string, unknown>;
   created_at: number;
 }
 
-export interface MilestoneRollup {
-  milestone: Milestone | null;
-  total: number;
-  done: number;
-  ready: number;
-  blocked: number;
-}
-
-export interface BlockedIssue {
-  issue: Issue;
-  blocked_by: string[];
-}
-
-export interface Bottleneck {
-  issue: Issue;
-  unblocks_count: number;
-}
-
-export interface PlanStatus {
-  project: Project;
-  counts: PlanCounts;
-  milestones: MilestoneRollup[];
-  ready: Issue[];
-  in_progress: Issue[];
-  blocked: BlockedIssue[];
-  bottlenecks: Bottleneck[];
-}
-
 export interface ProjectDetail {
   project: Project;
-  milestones: Milestone[];
-  issues: Issue[];
-  links: Link[];
+  active_workflow_run: WorkflowRun | null;
+  workflow_runs: WorkflowRun[];
+  comments: Comment[];
 }
 
 export interface Schedule {
@@ -208,9 +115,6 @@ export interface Schedule {
   enabled: boolean;
   kind: ScheduleKind;
   cron_expr: string | null;
-  from_state: IssueState | null;
-  to_state: IssueState | null;
-  label_filter: string | null;
   project_id: string | null;
   agent_name: string;
   prompt_template: string;
@@ -254,7 +158,7 @@ export interface Run {
   attempt: number;
   via_edge_id: string | null;
   project_id: string | null;
-  issue_id: string | null;
+  branch: string | null;
   agent_name: string;
   prompt: string;
   status: RunStatus;
@@ -267,6 +171,7 @@ export interface Run {
   cache_read_tokens: number;
   cost_usd: number;
   comment_id: number | null;
+  output_comment: string | null;
   error: string | null;
   created_at: number;
   started_at: number | null;
@@ -279,9 +184,10 @@ export interface Workflow {
   description: string;
   enabled: boolean;
   project_id: string | null;
-  trigger_state: IssueState | null;
+  is_default: boolean;
   max_loops: number;
   budget_usd: number | null;
+  version: number;
   created_by: string;
   created_at: number;
   updated_at: number;
@@ -297,7 +203,6 @@ export interface WorkflowStep {
   sub_workflow_id?: string | null;
   agent_name: string;
   prompt_template: string;
-  enter_state: IssueState | null;
   is_entry: boolean;
   pos_x: number;
   pos_y: number;
@@ -309,7 +214,7 @@ export interface WorkflowEdge {
   from_step: string;
   to_step: string | null;
   on_outcome: RunOutcome;
-  set_state: IssueState | null;
+  set_project_status: ProjectStatusValue | null;
   label: string;
   max_traversals: number | null;
 }
@@ -323,8 +228,13 @@ export interface WorkflowDetail {
 export interface WorkflowRun {
   id: string;
   workflow_id: string;
-  issue_id: string;
+  workflow_version: number;
+  project_id: string;
   parent_workflow_run_id?: string | null;
+  slice_key?: string | null;
+  slice_title?: string | null;
+  slice_prompt?: string | null;
+  branch?: string | null;
   status: WorkflowRunStatus;
   current_step: string | null;
   loop_count: number;
@@ -340,6 +250,18 @@ export interface WorkflowRun {
 export interface WorkflowRunDetail {
   workflow_run: WorkflowRun;
   steps_runs: Run[];
+}
+
+export interface SwarmSliceInput {
+  key: string;
+  title: string;
+  prompt: string;
+  agent?: string | null;
+}
+
+export interface SwarmPlanResponse {
+  workflow_run: WorkflowRun;
+  children: WorkflowRun[];
 }
 
 export type SpecCommentStatus = "open" | "resolved";
@@ -469,16 +391,14 @@ export interface AgentProfilePatch {
 }
 
 export interface StartBuildRequest {
-  issue_id?: string | null;
+  workflow_id?: string | null;
   agent_name?: string | null;
-  whole_spec?: boolean;
 }
 
 export interface StartBuildResponse {
-  run: Run;
-  already_queued: boolean;
-  issue: Issue | null;
-  workflow_run?: { id: string } | null;
+  workflow_run: WorkflowRun;
+  run: Run | null;
+  already_active: boolean;
 }
 
 export interface AgentType {
@@ -534,12 +454,6 @@ export interface AgentTypePatch {
   mcp_approve_args?: string[];
   acp_args?: string[];
   extra_args?: string[];
-}
-
-export interface CheckboxItem {
-  index: number;
-  ticked: boolean;
-  text: string;
 }
 
 export type ContextMenuItem =

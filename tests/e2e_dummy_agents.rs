@@ -179,7 +179,13 @@ impl E2eHarness {
         assert_eq!(code, 201, "create dummy agent_type: {body}");
     }
 
-    fn create_profile(&self, label: &str, agent: &str, model: &str, default_roles: &[&str]) -> String {
+    fn create_profile(
+        &self,
+        label: &str,
+        agent: &str,
+        model: &str,
+        default_roles: &[&str],
+    ) -> String {
         let (code, body) = self.request(
             "POST",
             "/agent-profiles",
@@ -287,7 +293,70 @@ fn happy_path_plan_review_workflow_rework_to_shipped() {
         &["code_review"],
     );
 
-    // 1. Create plan with repo, milestone, and task containing checkboxes.
+    // Local bare git remote has no GitHub API access, so bind a Plan workflow ending at wait-pr.
+    let (code, wf) = h.request(
+        "POST",
+        "/workflows",
+        Some(json!({
+            "name": "Local Plan Review Loop",
+            "enabled": true,
+            "max_loops": 5,
+            "steps": [
+                {
+                    "step_key": "implement",
+                    "name": "Implement",
+                    "step_kind": "agent",
+                    "agent_name": "build",
+                    "prompt_template": "Implement {{project.name}} ({{project.id}}) on {{project.branch}}:\n{{project.spec}}",
+                    "is_entry": true
+                },
+                {
+                    "step_key": "code_review",
+                    "name": "Code Review",
+                    "step_kind": "agent",
+                    "agent_name": "code_review",
+                    "prompt_template": "Review {{project.id}} on {{project.branch}}",
+                    "is_entry": false
+                },
+                {
+                    "step_key": "wait-pr",
+                    "name": "Wait for PR",
+                    "step_kind": "wait",
+                    "agent_name": "",
+                    "prompt_template": "",
+                    "is_entry": false
+                }
+            ],
+            "edges": [
+                {
+                    "from_step": "implement",
+                    "to_step": "code_review",
+                    "on_outcome": "done"
+                },
+                {
+                    "from_step": "code_review",
+                    "to_step": "implement",
+                    "on_outcome": "changes_requested",
+                    "max_traversals": 3
+                },
+                {
+                    "from_step": "code_review",
+                    "to_step": "wait-pr",
+                    "on_outcome": "approved"
+                },
+                {
+                    "from_step": "wait-pr",
+                    "to_step": null,
+                    "on_outcome": "approved",
+                    "set_project_status": "completed"
+                }
+            ]
+        })),
+    );
+    assert_eq!(code, 201, "create workflow: {wf}");
+    let wf_id = wf["workflow"]["id"].as_str().unwrap().to_string();
+
+    // 1. Create Plan with repo, build/review agents, and workflow_id. POST /projects returns the project directly.
     let (code, created) = h.request(
         "POST",
         "/projects",
@@ -298,18 +367,12 @@ fn happy_path_plan_review_workflow_rework_to_shipped() {
             "repo": h.repo_dir.to_str().unwrap(),
             "default_branch": "main",
             "build_agent": builder_id,
-            "milestones": [{ "name": "Milestone 1" }],
-            "issues": [{
-                "key": "t1",
-                "milestone": "Milestone 1",
-                "title": "Build grid parser",
-                "body": "Acceptance:\n- [ ] Parse grid\n- [ ] Add test\n"
-            }]
+            "review_agent": reviewer_id,
+            "workflow_id": wf_id
         })),
     );
     assert_eq!(code, 201, "create plan: {created}");
-    let project_id = created["project"]["id"].as_str().unwrap().to_string();
-    let issue_id = created["issues"][0]["id"].as_str().unwrap().to_string();
+    let project_id = created["id"].as_str().unwrap().to_string();
 
     // 2. Spec review round with quote-anchored comment, revision to v2, then approval.
     let (code, review1) = h.request(
@@ -342,23 +405,33 @@ fn happy_path_plan_review_workflow_rework_to_shipped() {
     assert_eq!(code, 200, "approve v2: {rev2}");
     assert_eq!(rev2["project"]["spec_version"].as_i64(), Some(2));
 
-    // 3. Start build -> starts Default Milestone Workflow using code_review default profile.
+    // 3. Start build -> launches the Plan-level WorkflowRun on a dedicated plan/prj-* branch.
     let (code, started) = h.request(
         "POST",
         &format!("/projects/{project_id}/build"),
         Some(json!({})),
     );
     assert_eq!(code, 201, "start_build: {started}");
+    assert_eq!(started["already_active"], false);
     let wf_run_id = started["workflow_run"]["id"].as_str().unwrap().to_string();
     let run1_id = started["run"]["id"].as_str().unwrap().to_string();
+    let branch = started["workflow_run"]["branch"]
+        .as_str()
+        .expect("workflow_run branch")
+        .to_string();
+    assert!(
+        branch.starts_with("plan/prj-"),
+        "unexpected branch: {branch}"
+    );
 
     // Attempt 1: Implement (builder)
     h.run_worker_once();
     let inv1 = h.read_invocation(&run1_id);
     assert_eq!(inv1["has_bearer_token"], false);
-    assert_eq!(inv1["issue_id"].as_str(), Some(issue_id.as_str()));
+    assert_eq!(inv1["project_id"].as_str(), Some(project_id.as_str()));
+    assert_eq!(inv1["branch"].as_str(), Some(branch.as_str()));
 
-    // Attempt 1: Review (code-reviewer-rework -> changes_requested -> loops back to implement!)
+    // Attempt 1: Code Review (reviewer -> changes_requested -> loops back to implement!)
     let (_, wf_after_impl1) = h.request("GET", &format!("/workflow-runs/{wf_run_id}"), None);
     let rev_run1 = wf_after_impl1["steps_runs"]
         .as_array()
@@ -369,10 +442,8 @@ fn happy_path_plan_review_workflow_rework_to_shipped() {
     assert_eq!(rev_run1["agent_name"].as_str(), Some(reviewer_id.as_str()));
     h.run_worker_once();
 
-    // Attempt 2: Implement rework -> Review approved -> Milestone check -> open-pr -> Wait PR
+    // Attempt 2: Implement rework -> Code Review approved -> parks at wait-pr
     h.run_worker_once();
-    h.run_worker_once();
-    // open-pr step (dummy agent drafts PR comment; local bare remote skips gh pr create cleanly)
     h.run_worker_once();
 
     let (code, wf_waiting) = h.request("GET", &format!("/workflow-runs/{wf_run_id}"), None);
@@ -386,6 +457,7 @@ fn happy_path_plan_review_workflow_rework_to_shipped() {
         wf_waiting["workflow_run"]["current_step"].as_str(),
         Some("wait-pr")
     );
+    assert_eq!(wf_waiting["workflow_run"]["loop_count"].as_i64(), Some(1));
 
     // 4. Signal PR approved -> shipped!
     let (code, shipped) = h.request(
@@ -396,99 +468,201 @@ fn happy_path_plan_review_workflow_rework_to_shipped() {
     assert_eq!(code, 200, "signal approved: {shipped}");
 
     let (_, wf_final) = h.request("GET", &format!("/workflow-runs/{wf_run_id}"), None);
-    assert_eq!(wf_final["workflow_run"]["status"].as_str(), Some("completed"));
-
-    let (_, issue_final) = h.request("GET", &format!("/issues/{issue_id}"), None);
-    assert_eq!(issue_final["state"].as_str(), Some("done"));
-    assert!(
-        issue_final["body"]
-            .as_str()
-            .unwrap()
-            .contains("- [x] Parse grid")
+    assert_eq!(
+        wf_final["workflow_run"]["status"].as_str(),
+        Some("completed")
     );
 
     let (_, proj_final) = h.request("GET", &format!("/projects/{project_id}"), None);
     assert_eq!(proj_final["project"]["status"].as_str(), Some("completed"));
+    assert_eq!(
+        proj_final["project"]["branch"].as_str(),
+        Some(branch.as_str())
+    );
+    assert!(
+        proj_final["comments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["body"].as_str().unwrap_or("").contains("spec v2")),
+        "expected builder progress comment on plan: {}",
+        proj_final["comments"]
+    );
 }
 
 #[test]
-fn whole_spec_and_start_build_guards() {
+fn start_build_guards_and_swarm_fan_out() {
     let h = E2eHarness::new();
-    let whole_id = h.create_profile("Whole Spec", "dummy", "whole-spec", &["build"]);
+    let builder_id = h.create_profile("Swarm Builder", "dummy", "builder", &["build"]);
 
     let (code, created) = h.request(
         "POST",
         "/projects",
         Some(json!({
             "name": "Guards Project",
-            "spec": "# Spec\n\nBuild everything.",
-            "issues": [
-                { "ref": "a", "title": "Task A", "body": "- [ ] Item A1\n" },
-                { "ref": "b", "title": "Task B", "body": "- [ ] Item B1\n", "blocked_by": ["a"] }
-            ]
+            "spec": "# Spec\n\nBuild everything."
         })),
     );
-    assert_eq!(code, 201);
-    let project_id = created["project"]["id"].as_str().unwrap().to_string();
-    let task_a = created["issues"][0]["id"].as_str().unwrap().to_string();
-    let task_b = created["issues"][1]["id"].as_str().unwrap().to_string();
+    assert_eq!(code, 201, "create plan: {created}");
+    let project_id = created["id"].as_str().unwrap().to_string();
 
     // Unapproved -> 409
-    let (code, _) = h.request("POST", &format!("/projects/{project_id}/build"), Some(json!({})));
+    let (code, _) = h.request(
+        "POST",
+        &format!("/projects/{project_id}/build"),
+        Some(json!({})),
+    );
     assert_eq!(code, 409);
 
     // Approve without repo -> 400
-    h.request(
+    let (code, _) = h.request(
         "POST",
         &format!("/projects/{project_id}/approve"),
         Some(json!({ "status": "approved" })),
     );
-    let (code, _) = h.request("POST", &format!("/projects/{project_id}/build"), Some(json!({})));
+    assert_eq!(code, 200);
+    let (code, _) = h.request(
+        "POST",
+        &format!("/projects/{project_id}/build"),
+        Some(json!({})),
+    );
     assert_eq!(code, 400);
 
-    // Set repo
-    h.request(
+    // Set repo and default_branch
+    let (code, _) = h.request(
         "PATCH",
         &format!("/projects/{project_id}"),
         Some(json!({ "repo": h.repo_dir.to_str().unwrap(), "default_branch": "main" })),
     );
-
-    // Conflicting whole_spec + issue_id -> 400
-    let (code, _) = h.request(
-        "POST",
-        &format!("/projects/{project_id}/build"),
-        Some(json!({ "whole_spec": true, "issue_id": task_a })),
-    );
-    assert_eq!(code, 400);
-
-    // Move task A to in_progress so 0 tasks are ready (A in_progress, B blocked) -> 409
-    let (code, _) = h.request(
-        "PATCH",
-        &format!("/issues/{task_a}"),
-        Some(json!({ "state": "in_progress" })),
-    );
     assert_eq!(code, 200);
-    let (code, body) = h.request("POST", &format!("/projects/{project_id}/build"), Some(json!({})));
-    assert_eq!(code, 409, "expected 409 with no ready tasks: {body}");
 
-    // Explicit whole_spec=true -> enqueues plan_build checking off sub-issues
+    // First build starts the Default Plan Workflow and sets plan/prj-* branch
     let (code, started) = h.request(
         "POST",
         &format!("/projects/{project_id}/build"),
-        Some(json!({ "whole_spec": true, "agent_name": whole_id })),
+        Some(json!({ "agent_name": builder_id })),
     );
-    assert_eq!(code, 201, "whole_spec build: {started}");
-    assert_eq!(started["run"]["trigger_kind"].as_str(), Some("plan_build"));
-    assert!(started["workflow_run"].is_null());
+    assert_eq!(code, 201, "start_build: {started}");
+    assert_eq!(started["already_active"], false);
+    assert_eq!(
+        started["workflow_run"]["project_id"].as_str(),
+        Some(project_id.as_str())
+    );
+    assert_eq!(started["run"]["step_key"].as_str(), Some("implement"));
+    let first_wf_run_id = started["workflow_run"]["id"].as_str().unwrap().to_string();
 
+    // Calling build again deduplicates onto the existing active WorkflowRun (200)
+    let (code, second) = h.request(
+        "POST",
+        &format!("/projects/{project_id}/build"),
+        Some(json!({})),
+    );
+    assert_eq!(code, 200, "dedup start_build: {second}");
+    assert_eq!(second["already_active"], true);
+    assert_eq!(
+        second["workflow_run"]["id"].as_str(),
+        Some(first_wf_run_id.as_str())
+    );
+
+    // Cancel the first plan's workflow run so the worker claims only the swarm slices below.
+    let (code, _) = h.request(
+        "POST",
+        &format!("/workflow-runs/{first_wf_run_id}/cancel"),
+        None,
+    );
+    assert_eq!(code, 200);
+
+    // Opt-in Swarm fan-out on a separate Plan with a simple slice workflow + swarm join step.
+    let (code, slice_wf) = h.request(
+        "POST",
+        "/workflows",
+        Some(json!({
+            "name": "Swarm Slice Workflow",
+            "enabled": true,
+            "steps": [
+                {
+                    "step_key": "implement",
+                    "name": "Implement Slice",
+                    "step_kind": "agent",
+                    "agent_name": builder_id,
+                    "prompt_template": "Slice {{slice.key}}: {{slice.prompt}}",
+                    "is_entry": true
+                },
+                {
+                    "step_key": "swarm",
+                    "name": "Swarm Join",
+                    "step_kind": "wait",
+                    "agent_name": "",
+                    "prompt_template": "",
+                    "is_entry": false
+                }
+            ],
+            "edges": [
+                {
+                    "from_step": "implement",
+                    "to_step": null,
+                    "on_outcome": "done"
+                },
+                {
+                    "from_step": "swarm",
+                    "to_step": null,
+                    "on_outcome": "done",
+                    "set_project_status": "completed"
+                }
+            ]
+        })),
+    );
+    assert_eq!(code, 201, "create slice workflow: {slice_wf}");
+    let slice_wf_id = slice_wf["workflow"]["id"].as_str().unwrap().to_string();
+
+    let (code, swarm_proj) = h.request(
+        "POST",
+        "/projects",
+        Some(json!({
+            "name": "Swarm Plan",
+            "spec": "Two independent tracks.",
+            "repo": h.repo_dir.to_str().unwrap(),
+            "default_branch": "main",
+            "build_agent": builder_id
+        })),
+    );
+    assert_eq!(code, 201);
+    let swarm_proj_id = swarm_proj["id"].as_str().unwrap().to_string();
+
+    let (code, swarmed) = h.request(
+        "POST",
+        &format!("/projects/{swarm_proj_id}/swarm"),
+        Some(json!({
+            "slice_workflow_id": slice_wf_id,
+            "slices": [
+                { "key": "api", "title": "API Track", "prompt": "Build API" },
+                { "key": "ui", "title": "UI Track", "prompt": "Build UI" }
+            ]
+        })),
+    );
+    assert_eq!(code, 201, "swarm_plan: {swarmed}");
+    let parent_wf_id = swarmed["workflow_run"]["id"].as_str().unwrap().to_string();
+    assert_eq!(swarmed["workflow_run"]["status"].as_str(), Some("waiting"));
+    let children = swarmed["children"].as_array().unwrap();
+    assert_eq!(children.len(), 2);
+    let branch_a = children[0]["branch"].as_str().unwrap();
+    let branch_b = children[1]["branch"].as_str().unwrap();
+    assert_ne!(branch_a, branch_b);
+    assert!(branch_a.ends_with("/api"));
+    assert!(branch_b.ends_with("/ui"));
+
+    // Execute both swarm child runs sequentially.
+    h.run_worker_once();
     h.run_worker_once();
 
-    let (_, a_after) = h.request("GET", &format!("/issues/{task_a}"), None);
-    let (_, b_after) = h.request("GET", &format!("/issues/{task_b}"), None);
-    assert_eq!(a_after["state"].as_str(), Some("done"));
-    assert_eq!(b_after["state"].as_str(), Some("done"));
-    assert!(a_after["body"].as_str().unwrap().contains("- [x] Item A1"));
-    assert!(b_after["body"].as_str().unwrap().contains("- [x] Item B1"));
+    let (_, parent_after) = h.request("GET", &format!("/workflow-runs/{parent_wf_id}"), None);
+    assert_eq!(
+        parent_after["workflow_run"]["status"].as_str(),
+        Some("completed"),
+        "expected swarm parent completed after both slices: {parent_after}"
+    );
+    let (_, proj_after) = h.request("GET", &format!("/projects/{swarm_proj_id}"), None);
+    assert_eq!(proj_after["project"]["status"].as_str(), Some("completed"));
 }
 
 #[test]
@@ -499,36 +673,34 @@ fn flag_error_crash_and_config_errors() {
     let crash_id = h.create_profile("Crasher", "dummy", "crash", &[]);
     let unknown_type_id = h.create_profile("Bad Type", "mystery-cli", "m", &[]);
 
-    let (_, created) = h.request(
-        "POST",
-        "/projects",
-        Some(json!({
-            "name": "Error Cases",
-            "spec": "spec",
-            "repo": h.repo_dir.to_str().unwrap(),
-            "default_branch": "main",
-            "issues": [
-                { "key": "w", "title": "Warn task", "body": "" },
-                { "key": "f", "title": "Fail task", "body": "" },
-                { "key": "c", "title": "Crash task", "body": "" },
-                { "key": "u", "title": "Unknown type task", "body": "" }
-            ]
-        })),
-    );
-    let project_id = created["project"]["id"].as_str().unwrap().to_string();
-    let iss_w = created["issues"][0]["id"].as_str().unwrap().to_string();
-    let iss_f = created["issues"][1]["id"].as_str().unwrap().to_string();
-    let iss_c = created["issues"][2]["id"].as_str().unwrap().to_string();
-    let iss_u = created["issues"][3]["id"].as_str().unwrap().to_string();
+    let create_approved_plan = |name: &str| -> String {
+        let (code, created) = h.request(
+            "POST",
+            "/projects",
+            Some(json!({
+                "name": name,
+                "spec": "spec",
+                "repo": h.repo_dir.to_str().unwrap(),
+                "default_branch": "main"
+            })),
+        );
+        assert_eq!(code, 201, "create plan {name}: {created}");
+        let id = created["id"].as_str().unwrap().to_string();
+        let (code, _) = h.request(
+            "POST",
+            &format!("/projects/{id}/approve"),
+            Some(json!({ "status": "approved" })),
+        );
+        assert_eq!(code, 200);
+        id
+    };
 
-    let (code, _) = h.request(
-        "POST",
-        &format!("/projects/{project_id}/approve"),
-        Some(json!({ "status": "approved" })),
-    );
-    assert_eq!(code, 200);
+    let proj_w = create_approved_plan("Warn Plan");
+    let proj_f = create_approved_plan("Fail Plan");
+    let proj_c = create_approved_plan("Crash Plan");
+    let proj_u = create_approved_plan("Unknown Type Plan");
 
-    let enqueue = |issue_id: &str, agent_name: &str| -> String {
+    let enqueue = |project_id: &str, agent_name: &str| -> String {
         let (code, wf) = h.request(
             "POST",
             "/workflows",
@@ -540,7 +712,7 @@ fn flag_error_crash_and_config_errors() {
                     "name": "Run",
                     "step_kind": "agent",
                     "agent_name": agent_name,
-                    "prompt_template": "Run {{issue.id}}",
+                    "prompt_template": "Run {{project.id}}",
                     "is_entry": true
                 }],
                 "edges": []
@@ -551,55 +723,61 @@ fn flag_error_crash_and_config_errors() {
         let (code, started) = h.request(
             "POST",
             &format!("/workflows/{wf_id}/start"),
-            Some(json!({ "issue_id": issue_id })),
+            Some(json!({ "project_id": project_id })),
         );
         assert_eq!(code, 201, "start workflow: {started}");
         started["run"]["id"]
             .as_str()
-            .or_else(|| started["entry_run"]["id"].as_str())
             .unwrap_or_else(|| panic!("no run id in {started}"))
             .to_string()
     };
 
     // Missing profile is skipped loudly pointing to Settings
-    let missing_run_id = enqueue(&iss_w, "no-such-profile");
+    let missing_run_id = enqueue(&proj_w, "no-such-profile");
     let missing_out = h.run_worker_once();
     let missing_stderr = String::from_utf8_lossy(&missing_out.stderr);
-    assert!(missing_stderr.contains("Settings"), "stderr: {missing_stderr}");
+    assert!(
+        missing_stderr.contains("Settings"),
+        "stderr: {missing_stderr}"
+    );
     let (_, missing_check) = h.request("GET", &format!("/runs/{missing_run_id}"), None);
     assert_eq!(missing_check["status"].as_str(), Some("queued"));
     h.request("POST", &format!("/runs/{missing_run_id}/cancel"), None);
 
-    // 1. flag-warning -> completed + warning comment
-    let r_warn_id = enqueue(&iss_w, &warn_id);
+    // 1. flag-warning -> completed + [warning] comment on plan
+    let r_warn_id = enqueue(&proj_w, &warn_id);
     h.run_worker_once();
     let (_, r_warn_after) = h.request("GET", &format!("/runs/{r_warn_id}"), None);
     assert_eq!(r_warn_after["status"].as_str(), Some("completed"));
-    let (_, w_comments) = h.request("GET", &format!("/issues/{iss_w}/comments"), None);
+    let (_, w_comments) = h.request("GET", &format!("/projects/{proj_w}/comments"), None);
     assert!(
         w_comments
             .as_array()
             .unwrap()
             .iter()
-            .any(|c| c["body"].as_str().unwrap_or("").contains("[FLAGGED WARNING]"))
+            .any(|c| c["body"].as_str().unwrap_or("").contains("[warning]")),
+        "expected [warning] comment: {w_comments}"
     );
 
-    // 2. flag-fail -> failed + single [FLAGGED ERROR] comment (no duplicate!)
-    let r_fail_id = enqueue(&iss_f, &fail_id);
+    // 2. flag-fail -> failed + single [error] comment (no duplicate!)
+    let r_fail_id = enqueue(&proj_f, &fail_id);
     h.run_worker_once();
     let (_, r_fail_after) = h.request("GET", &format!("/runs/{r_fail_id}"), None);
     assert_eq!(r_fail_after["status"].as_str(), Some("failed"));
-    let (_, f_comments) = h.request("GET", &format!("/issues/{iss_f}/comments"), None);
+    let (_, f_comments) = h.request("GET", &format!("/projects/{proj_f}/comments"), None);
     let flagged_count = f_comments
         .as_array()
         .unwrap()
         .iter()
-        .filter(|c| c["body"].as_str().unwrap_or("").contains("[FLAGGED ERROR]"))
+        .filter(|c| c["body"].as_str().unwrap_or("").contains("[error]"))
         .count();
-    assert_eq!(flagged_count, 1, "expected exactly 1 flagged error comment");
+    assert_eq!(
+        flagged_count, 1,
+        "expected exactly 1 flagged error comment: {f_comments}"
+    );
 
     // 3. crash -> failed with stderr sentinel
-    let r_crash_id = enqueue(&iss_c, &crash_id);
+    let r_crash_id = enqueue(&proj_c, &crash_id);
     h.run_worker_once();
     let (_, r_crash_after) = h.request("GET", &format!("/runs/{r_crash_id}"), None);
     assert_eq!(r_crash_after["status"].as_str(), Some("failed"));
@@ -616,7 +794,10 @@ fn flag_error_crash_and_config_errors() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|l| l["text"].as_str().unwrap_or("").contains("fatal dummy crash sentinel")),
+            .any(|l| l["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("fatal dummy crash sentinel")),
         "expected crash sentinel in in-memory logs: {logs_resp}"
     );
     let next_seq = logs_resp["next_seq"].as_u64().unwrap();
@@ -628,7 +809,7 @@ fn flag_error_crash_and_config_errors() {
     assert_eq!(empty_after["lines"].as_array().unwrap().len(), 0);
 
     // 4. unknown agent_type -> failed pointing to Settings
-    let r_unk_id = enqueue(&iss_u, &unknown_type_id);
+    let r_unk_id = enqueue(&proj_u, &unknown_type_id);
     h.run_worker_once();
     let (_, r_unk_after) = h.request("GET", &format!("/runs/{r_unk_id}"), None);
     assert_eq!(r_unk_after["status"].as_str(), Some("failed"));

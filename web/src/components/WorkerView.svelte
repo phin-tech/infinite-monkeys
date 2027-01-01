@@ -84,7 +84,6 @@
   }
 
   async function handleCancelRun(runId: string) {
-    if (!window.confirm(`Cancel run ${runId}?`)) return;
     cancelingRunId = runId;
     try {
       await api("POST", `/runs/${encodeURIComponent(runId)}/cancel`);

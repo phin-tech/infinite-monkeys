@@ -71,30 +71,6 @@ macro_rules! string_enum {
 }
 
 string_enum! {
-    /// Lifecycle state for an Issue.
-    pub enum IssueState, label = "issue state" {
-        Backlog => "backlog",
-        Todo => "todo",
-        InProgress => "in_progress",
-        InReview => "in_review",
-        Done => "done",
-        Canceled => "canceled",
-    }
-}
-
-impl IssueState {
-    /// Returns `true` when the Issue has finished normally (`done`).
-    pub const fn is_done(&self) -> bool {
-        matches!(self, Self::Done)
-    }
-
-    /// Returns `true` while the Issue is neither `done` nor `canceled`.
-    pub const fn is_open(&self) -> bool {
-        !matches!(self, Self::Done | Self::Canceled)
-    }
-}
-
-string_enum! {
     /// Lifecycle status for a Project.
     pub enum ProjectStatus, label = "project status" {
         Planned => "planned",
@@ -115,29 +91,9 @@ string_enum! {
 }
 
 string_enum! {
-    /// Integration status for a Milestone's branch and pull request.
-    pub enum IntegrationStatus, label = "integration status" {
-        Open => "open",
-        Integrating => "integrating",
-        PrOpen => "pr_open",
-        Merged => "merged",
-    }
-}
-
-string_enum! {
-    /// Relationship kind between two Issues.
-    pub enum LinkKind, label = "link kind" {
-        Blocks => "blocks",
-        Related => "related",
-        Duplicate => "duplicate",
-    }
-}
-
-string_enum! {
     /// Trigger kind for a Schedule.
     pub enum ScheduleKind, label = "schedule kind" {
         Cron => "cron",
-        StateTransition => "state_transition",
         Event => "event",
     }
 }
@@ -147,7 +103,7 @@ string_enum! {
     pub enum TriggerEventKind, label = "trigger event kind" {
         PlanApproved => "plan_approved",
         PlanChangesRequested => "plan_changes_requested",
-        IssueCreated => "issue_created",
+        PlanCompleted => "plan_completed",
         CommentCreated => "comment_created",
     }
 }
@@ -176,6 +132,7 @@ string_enum! {
     pub enum RunStatus, label = "run status" {
         Queued => "queued",
         Running => "running",
+        Completing => "completing",
         Completed => "completed",
         Failed => "failed",
         Canceled => "canceled",
@@ -187,15 +144,22 @@ impl RunStatus {
     ///
     /// Legal transitions:
     /// - `Queued -> Running | Canceled`
-    /// - `Running -> Queued | Running | Completed | Failed | Canceled`
+    /// - `Running -> Queued | Running | Completing | Completed | Failed | Canceled`
+    /// - `Completing -> Completed | Failed | Canceled`
     /// - Terminal states (`Completed`, `Failed`, `Canceled`) reject all transitions.
     pub fn transition(self, next: RunStatus) -> Result<RunStatus, WorkError> {
         match (self, next) {
             (Self::Queued, Self::Running | Self::Canceled)
             | (
                 Self::Running,
-                Self::Queued | Self::Running | Self::Completed | Self::Failed | Self::Canceled,
-            ) => Ok(next),
+                Self::Queued
+                | Self::Running
+                | Self::Completing
+                | Self::Completed
+                | Self::Failed
+                | Self::Canceled,
+            )
+            | (Self::Completing, Self::Completed | Self::Failed | Self::Canceled) => Ok(next),
             _ => Err(WorkError::Conflict(format!(
                 "cannot transition run status from '{self}' to '{next}'"
             ))),
@@ -212,6 +176,7 @@ string_enum! {
         Wait => "wait",
         Check => "check",
         SubWorkflow => "sub_workflow",
+        Swarm => "swarm",
     }
 }
 
@@ -219,12 +184,10 @@ string_enum! {
     /// Built-in deterministic check executed directly by the server for a `StepKind::Check` step.
     pub enum BuiltinCheck, label = "builtin check" {
         HasPr => "has_pr",
-        CriteriaComplete => "criteria_complete",
-        HasVerification => "has_verification",
-        NoOpenBlockers => "no_open_blockers",
-        PrChecksGreen => "pr_checks_green",
         CreatePr => "create_pr",
-        MilestoneComplete => "milestone_complete",
+        PrChecksGreen => "pr_checks_green",
+        PrGate => "pr_gate",
+        MergePr => "merge_pr",
     }
 }
 
@@ -235,6 +198,7 @@ string_enum! {
         Waiting => "waiting",
         Completed => "completed",
         Failed => "failed",
+        Paused => "paused",
         PausedMaxLoops => "paused_max_loops",
         PausedBudget => "paused_budget",
         Canceled => "canceled",
@@ -245,10 +209,10 @@ impl WorkflowRunStatus {
     /// Validates and returns the next state in the Workflow run lifecycle.
     ///
     /// Legal transitions:
-    /// - `Running -> Running | Waiting | Completed | Failed | PausedMaxLoops | PausedBudget | Canceled`
-    /// - `Waiting -> Running | Waiting | Completed | Failed | PausedMaxLoops | PausedBudget | Canceled`
-    /// - `PausedMaxLoops | PausedBudget -> Running | Canceled`
-    /// - Terminal states (`Completed`, `Failed`, `Canceled`) reject all transitions.
+    /// - `Running -> Running | Waiting | Completed | Failed | Paused | PausedMaxLoops | PausedBudget | Canceled`
+    /// - `Waiting -> Running | Waiting | Completed | Failed | Paused | PausedMaxLoops | PausedBudget | Canceled`
+    /// - `Paused | PausedMaxLoops | PausedBudget | Failed -> Running | Canceled`
+    /// - Terminal states (`Completed`, `Canceled`) reject all transitions.
     pub fn transition(self, next: WorkflowRunStatus) -> Result<WorkflowRunStatus, WorkError> {
         match (self, next) {
             (
@@ -257,13 +221,15 @@ impl WorkflowRunStatus {
                 | Self::Waiting
                 | Self::Completed
                 | Self::Failed
+                | Self::Paused
                 | Self::PausedMaxLoops
                 | Self::PausedBudget
                 | Self::Canceled,
             )
-            | (Self::PausedMaxLoops | Self::PausedBudget, Self::Running | Self::Canceled) => {
-                Ok(next)
-            }
+            | (
+                Self::Paused | Self::PausedMaxLoops | Self::PausedBudget | Self::Failed,
+                Self::Running | Self::Canceled,
+            ) => Ok(next),
             _ => Err(WorkError::Conflict(format!(
                 "cannot transition workflow run status from '{self}' to '{next}'"
             ))),
@@ -289,10 +255,8 @@ mod tests {
 
     #[test]
     fn all_state_enums_round_trip_through_serde_display_and_parse() {
-        assert_round_trip(IssueState::ALL);
         assert_round_trip(ProjectStatus::ALL);
         assert_round_trip(ApprovalStatus::ALL);
-        assert_round_trip(LinkKind::ALL);
         assert_round_trip(ScheduleKind::ALL);
         assert_round_trip(TriggerEventKind::ALL);
         assert_round_trip(WebhookSource::ALL);
@@ -302,17 +266,11 @@ mod tests {
         assert_round_trip(BuiltinCheck::ALL);
         assert_round_trip(WorkflowRunStatus::ALL);
 
-        for &s in IssueState::ALL {
-            assert_eq!(IssueState::parse(s.as_str()).unwrap(), s);
-        }
         for &s in ProjectStatus::ALL {
             assert_eq!(ProjectStatus::parse(s.as_str()).unwrap(), s);
         }
         for &s in ApprovalStatus::ALL {
             assert_eq!(ApprovalStatus::parse(s.as_str()).unwrap(), s);
-        }
-        for &s in LinkKind::ALL {
-            assert_eq!(LinkKind::parse(s.as_str()).unwrap(), s);
         }
         for &s in ScheduleKind::ALL {
             assert_eq!(ScheduleKind::parse(s.as_str()).unwrap(), s);
@@ -340,16 +298,14 @@ mod tests {
         }
 
         // Spot-check snake_case wire format spellings.
-        assert_eq!(IssueState::InProgress.as_str(), "in_progress");
-        assert_eq!(IssueState::InReview.as_str(), "in_review");
         assert_eq!(
             ApprovalStatus::ChangesRequested.as_str(),
             "changes_requested"
         );
-        assert_eq!(ScheduleKind::StateTransition.as_str(), "state_transition");
+        assert_eq!(ScheduleKind::Cron.as_str(), "cron");
         assert_eq!(ScheduleKind::Event.as_str(), "event");
         assert_eq!(TriggerEventKind::PlanApproved.as_str(), "plan_approved");
-        assert_eq!(TriggerEventKind::IssueCreated.as_str(), "issue_created");
+        assert_eq!(TriggerEventKind::PlanCompleted.as_str(), "plan_completed");
         assert_eq!(TriggerEventKind::CommentCreated.as_str(), "comment_created");
         assert_eq!(WebhookSource::Generic.as_str(), "generic");
         assert_eq!(WebhookSource::Github.as_str(), "github");
@@ -359,13 +315,13 @@ mod tests {
         assert_eq!(StepKind::Wait.as_str(), "wait");
         assert_eq!(StepKind::Check.as_str(), "check");
         assert_eq!(StepKind::SubWorkflow.as_str(), "sub_workflow");
+        assert_eq!(StepKind::Swarm.as_str(), "swarm");
         assert_eq!(StepKind::default(), StepKind::Agent);
         assert_eq!(BuiltinCheck::HasPr.as_str(), "has_pr");
-        assert_eq!(BuiltinCheck::CriteriaComplete.as_str(), "criteria_complete");
-        assert_eq!(BuiltinCheck::HasVerification.as_str(), "has_verification");
-        assert_eq!(BuiltinCheck::NoOpenBlockers.as_str(), "no_open_blockers");
-        assert_eq!(BuiltinCheck::PrChecksGreen.as_str(), "pr_checks_green");
         assert_eq!(BuiltinCheck::CreatePr.as_str(), "create_pr");
+        assert_eq!(BuiltinCheck::PrChecksGreen.as_str(), "pr_checks_green");
+        assert_eq!(BuiltinCheck::PrGate.as_str(), "pr_gate");
+        assert_eq!(BuiltinCheck::MergePr.as_str(), "merge_pr");
         assert_eq!(WorkflowRunStatus::Waiting.as_str(), "waiting");
         assert_eq!(
             WorkflowRunStatus::PausedMaxLoops.as_str(),
@@ -375,10 +331,6 @@ mod tests {
 
         // Invalid values are rejected with WorkError::Invalid.
         assert!(matches!(
-            IssueState::parse("limbo"),
-            Err(WorkError::Invalid(_))
-        ));
-        assert!(matches!(
             ProjectStatus::parse("shipped"),
             Err(WorkError::Invalid(_))
         ));
@@ -387,15 +339,11 @@ mod tests {
             Err(WorkError::Invalid(_))
         ));
         assert!(matches!(
-            LinkKind::parse("depends_on"),
+            ScheduleKind::parse("state_transition"),
             Err(WorkError::Invalid(_))
         ));
         assert!(matches!(
-            ScheduleKind::parse("manual"),
-            Err(WorkError::Invalid(_))
-        ));
-        assert!(matches!(
-            TriggerEventKind::parse("deleted"),
+            TriggerEventKind::parse("issue_created"),
             Err(WorkError::Invalid(_))
         ));
         assert!(matches!(
@@ -425,17 +373,6 @@ mod tests {
     }
 
     #[test]
-    fn issue_state_open_and_done_predicates_match_lifecycle() {
-        for &state in IssueState::ALL {
-            assert_eq!(state.is_done(), state == IssueState::Done);
-            assert_eq!(
-                state.is_open(),
-                !matches!(state, IssueState::Done | IssueState::Canceled)
-            );
-        }
-    }
-
-    #[test]
     fn run_status_transition_matrix_allows_only_legal_edges() {
         use RunStatus::*;
         for &from in RunStatus::ALL {
@@ -443,7 +380,11 @@ mod tests {
                 let expected = matches!(
                     (from, to),
                     (Queued, Running | Canceled)
-                        | (Running, Queued | Running | Completed | Failed | Canceled)
+                        | (
+                            Running,
+                            Queued | Running | Completing | Completed | Failed | Canceled
+                        )
+                        | (Completing, Completed | Failed | Canceled)
                 );
                 let result = from.transition(to);
                 if expected {
@@ -471,10 +412,14 @@ mod tests {
                             | Waiting
                             | Completed
                             | Failed
+                            | Paused
                             | PausedMaxLoops
                             | PausedBudget
                             | Canceled
-                    ) | (PausedMaxLoops | PausedBudget, Running | Canceled)
+                    ) | (
+                        Paused | PausedMaxLoops | PausedBudget | Failed,
+                        Running | Canceled
+                    )
                 );
                 let result = from.transition(to);
                 if expected {

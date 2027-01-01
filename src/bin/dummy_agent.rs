@@ -196,15 +196,6 @@ fn extract_project_id(prompt: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn count_unchecked_boxes(body: &str) -> usize {
-    body.lines()
-        .filter(|line| {
-            let t = line.trim_start();
-            t.starts_with("- [ ] ") || t.starts_with("* [ ] ")
-        })
-        .count()
-}
-
 fn main() {
     if let Err(err) = run() {
         eprintln!("{err}");
@@ -215,9 +206,12 @@ fn main() {
 fn run() -> Result<(), String> {
     let args = parse_args();
     let run_id = env::var("MONKEYS_RUN_ID").unwrap_or_default();
-    let issue_id = env::var("MONKEYS_ISSUE_ID").ok().filter(|s| !s.is_empty());
-    let socket = env::var("MONKEYS_MCP_SOCKET")
-        .map_err(|_| "MONKEYS_MCP_SOCKET is not set".to_string())?;
+    let project_id = env::var("MONKEYS_PROJECT_ID")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let branch = env::var("MONKEYS_BRANCH").ok().filter(|s| !s.is_empty());
+    let socket =
+        env::var("MONKEYS_MCP_SOCKET").map_err(|_| "MONKEYS_MCP_SOCKET is not set".to_string())?;
     let has_bearer_token = env::var("MONKEYS_TOKEN").is_ok_and(|v| !v.is_empty())
         || env::vars().any(|(_, v)| v.starts_with("imk_"));
     if has_bearer_token {
@@ -235,7 +229,8 @@ fn run() -> Result<(), String> {
         .unwrap_or_default();
     let invocation = json!({
         "run_id": run_id,
-        "issue_id": issue_id,
+        "project_id": project_id,
+        "branch": branch,
         "model": args.model,
         "cwd": cwd,
         "argv": args.raw,
@@ -256,37 +251,42 @@ fn run() -> Result<(), String> {
 
     match args.model.as_str() {
         "builder" => {
-            let iss = issue_id
+            let proj = project_id
                 .clone()
-                .ok_or("builder dummy requires MONKEYS_ISSUE_ID")?;
-            let attempt = next_counter(&state_dir, &format!("{iss}.build"));
-            let rel = format!("artifacts/{iss}-attempt-{attempt}.txt");
+                .ok_or("builder dummy requires MONKEYS_PROJECT_ID")?;
+            let key = branch
+                .as_deref()
+                .map(|b| b.replace('/', "_"))
+                .unwrap_or_else(|| proj.clone());
+            let attempt = next_counter(&state_dir, &format!("{key}.build"));
+            let rel = format!("artifacts/{key}-attempt-{attempt}.txt");
             git_commit_file(
                 &rel,
-                &format!("Built {iss} attempt {attempt} in {run_id}\n"),
-                &format!("dummy: implement {iss} (attempt {attempt})"),
+                &format!("Built {proj} ({key}) attempt {attempt} in {run_id}\n"),
+                &format!("dummy: implement {proj} (attempt {attempt})"),
             )?;
 
-            let shown = mcp.call_tool("show_issue", json!({ "id": iss }))?;
-            let body = shown
-                .get("issue")
-                .and_then(|i| i.get("body"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let box_count = count_unchecked_boxes(body);
-            for idx in 1..=box_count {
-                let _ = mcp.call_tool(
-                    "check_item",
-                    json!({ "id": iss, "item": idx.to_string(), "done": true }),
-                )?;
-            }
+            let shown = mcp.call_tool("show_project", json!({ "project": proj }))?;
+            let spec_version = shown
+                .get("project")
+                .and_then(|p| p.get("spec_version"))
+                .and_then(Value::as_i64)
+                .unwrap_or(1);
+            let _ = mcp.call_tool(
+                "comment_plan",
+                json!({
+                    "project": proj,
+                    "run_id": run_id,
+                    "body": format!("Implemented {proj} spec v{spec_version} (attempt {attempt})")
+                }),
+            )?;
 
             let _ = mcp.call_tool(
                 "finish_run",
                 json!({
                     "run_id": run_id,
                     "outcome": "done",
-                    "comment": format!("Implemented {iss} attempt {attempt}"),
+                    "comment": format!("Implemented {proj} attempt {attempt}"),
                     "usage": {
                         "model": "dummy-builder",
                         "input_tokens": 120,
@@ -298,10 +298,10 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         "code-reviewer-rework" => {
-            let iss = issue_id
+            let proj = project_id
                 .clone()
-                .ok_or("code-reviewer-rework dummy requires MONKEYS_ISSUE_ID")?;
-            let attempt = next_counter(&state_dir, &format!("{iss}.review"));
+                .ok_or("code-reviewer-rework dummy requires MONKEYS_PROJECT_ID")?;
+            let attempt = next_counter(&state_dir, &format!("{proj}.review"));
             if attempt == 1 {
                 let _ = mcp.call_tool(
                     "finish_run",
@@ -336,48 +336,16 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         "whole-spec" => {
-            let proj_id = extract_project_id(&args.prompt)
-                .ok_or("whole-spec dummy could not find PRJ-... id in prompt")?;
+            let proj_id = project_id
+                .clone()
+                .or_else(|| extract_project_id(&args.prompt))
+                .ok_or("whole-spec dummy could not determine PRJ-... id")?;
             git_commit_file(
                 "artifacts/whole-spec.txt",
                 &format!("Built entire spec {proj_id} in {run_id}\n"),
                 &format!("dummy: whole-spec build for {proj_id}"),
             )?;
-            let mut ids: Vec<String> = Vec::new();
-            let list = mcp.call_tool("list_issues", json!({ "project": proj_id }))?;
-            if let Some(arr) = list.get("issues").and_then(Value::as_array) {
-                for item in arr {
-                    let st = item.get("state").and_then(Value::as_str).unwrap_or("");
-                    if st != "done"
-                        && st != "canceled"
-                        && let Some(id) = item.get("id").and_then(Value::as_str)
-                    {
-                        ids.push(id.to_string());
-                    }
-                }
-            }
-            for iss in ids {
-                let shown = mcp.call_tool("show_issue", json!({ "id": iss }))?;
-                let body = shown
-                    .get("issue")
-                    .and_then(|i| i.get("body"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let total_boxes = body
-                    .lines()
-                    .filter(|line| {
-                        let t = line.trim_start();
-                        t.starts_with("- [ ] ") || t.starts_with("* [ ] ")
-                    })
-                    .count();
-                for idx in 1..=total_boxes {
-                    let _ = mcp.call_tool(
-                        "check_item",
-                        json!({ "id": iss, "item": idx.to_string(), "done": true }),
-                    )?;
-                }
-                let _ = mcp.call_tool("update_issue", json!({ "id": iss, "state": "done" }))?;
-            }
+            let _ = mcp.call_tool("show_project", json!({ "project": proj_id }))?;
             let _ = mcp.call_tool(
                 "finish_run",
                 json!({
@@ -394,7 +362,7 @@ fn run() -> Result<(), String> {
                 json!({
                     "severity": "warning",
                     "message": "Non-fatal lint warning",
-                    "issue": issue_id,
+                    "project": project_id,
                     "run_id": run_id,
                     "fail_run": false
                 }),
@@ -415,7 +383,7 @@ fn run() -> Result<(), String> {
                 json!({
                     "severity": "error",
                     "message": "Missing required fixture",
-                    "issue": issue_id,
+                    "project": project_id,
                     "run_id": run_id,
                     "fail_run": true
                 }),

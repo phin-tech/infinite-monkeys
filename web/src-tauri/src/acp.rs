@@ -47,6 +47,8 @@ pub struct AcpStartRequest {
     pub mcp_token: Option<String>,
     #[serde(default)]
     pub profile_id: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -75,6 +77,7 @@ pub struct AcpPermissionResponse {
 enum PendingKind {
     Initialize,
     SessionNew,
+    SetModel,
     Prompt,
 }
 
@@ -85,6 +88,7 @@ struct AcpInner {
     connected: bool,
     session_id: Option<String>,
     profile_id: Option<String>,
+    desired_model: Option<String>,
     agent_bin: Option<String>,
     cwd: Option<String>,
     last_error: Option<String>,
@@ -104,6 +108,7 @@ impl Default for AcpInner {
             connected: false,
             session_id: None,
             profile_id: None,
+            desired_model: None,
             agent_bin: None,
             cwd: None,
             last_error: None,
@@ -268,10 +273,19 @@ fn handle_stdout_line(
                     .and_then(Value::as_str)
                     .unwrap_or("ACP error")
                     .to_string();
-                inner.last_error = Some(message.clone());
-                push_event_locked(&mut inner, app, "error", json!({ "message": message }));
-                if kind == Some(PendingKind::Prompt) {
-                    push_event_locked(&mut inner, app, "turn_end", json!({ "error": message }));
+                if kind == Some(PendingKind::SetModel) {
+                    push_event_locked(
+                        &mut inner,
+                        app,
+                        "log",
+                        json!({ "text": format!("ACP session/set_model ignored: {message}") }),
+                    );
+                } else {
+                    inner.last_error = Some(message.clone());
+                    push_event_locked(&mut inner, app, "error", json!({ "message": message }));
+                    if kind == Some(PendingKind::Prompt) {
+                        push_event_locked(&mut inner, app, "turn_end", json!({ "error": message }));
+                    }
                 }
             } else {
                 let result = val.get("result").cloned().unwrap_or(Value::Null);
@@ -288,6 +302,25 @@ fn handle_stdout_line(
                         inner.session_id = sid.clone();
                         inner.connected = true;
                         inner.last_error = None;
+                        if let (Some(session_id), Some(model_id)) =
+                            (sid.as_deref(), inner.desired_model.clone())
+                        {
+                            let id = inner.next_rpc_id;
+                            inner.next_rpc_id += 1;
+                            let msg = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "method": "session/set_model",
+                                "params": {
+                                    "sessionId": session_id,
+                                    "modelId": model_id
+                                }
+                            });
+                            inner.pending.insert(id, PendingKind::SetModel);
+                            if let Some(stdin) = inner.stdin.as_mut() {
+                                let _ = write_rpc(stdin, &msg);
+                            }
+                        }
                         push_event_locked(
                             &mut inner,
                             app,
@@ -296,6 +329,7 @@ fn handle_stdout_line(
                         );
                         status_opt = Some(snapshot_locked(&mut inner));
                     }
+                    Some(PendingKind::SetModel) => {}
                     Some(PendingKind::Prompt) => {
                         push_event_locked(&mut inner, app, "turn_end", result);
                     }
@@ -460,6 +494,12 @@ pub fn acp_start_session(
     inner.events.clear();
     inner.next_seq = 1;
     inner.last_error = None;
+    inner.desired_model = req
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(ToOwned::to_owned);
 
     let path_env = augmented_path();
     let resolved_bin = resolve_agent_bin(&bin, &path_env);

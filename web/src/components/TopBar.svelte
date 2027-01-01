@@ -14,12 +14,14 @@
   let {
     activeTab,
     onTab,
+    activeRunCount = 0,
     me,
     onConnectToken,
     onLogout,
   }: {
     activeTab: TabId;
     onTab: (t: TabId) => void;
+    activeRunCount?: number;
     me: Identity | null;
     onConnectToken: (token: string) => Promise<string | null>;
     onLogout: () => Promise<void>;
@@ -43,6 +45,15 @@
     return "light";
   }
 
+  const TABS: { id: TabId; label: string }[] = [
+    { id: "plans", label: "Plans" },
+    { id: "schedules", label: "Triggers" },
+    { id: "workflows", label: "Workflows" },
+    { id: "runs", label: "Runs" },
+    { id: "worker", label: "Worker" },
+    { id: "settings", label: "Settings" },
+  ];
+
   let theme = $state<Theme>(initialTheme());
   let tokenDetails = $state<HTMLDetailsElement | null>(null);
   let serverUrlInput = $state(getServerUrl());
@@ -51,6 +62,44 @@
   let connecting = $state(false);
   let loggingOut = $state(false);
   const inTauri = isTauri();
+
+  let tabsNav = $state<HTMLElement | null>(null);
+  let tabButtons: Partial<Record<TabId, HTMLButtonElement>> = {};
+  let indicatorClip = $state<string | null>(null);
+  let indicatorAnimate = $state(false);
+
+  function updateIndicator() {
+    if (!tabsNav) return;
+    const btn = tabButtons[activeTab];
+    if (!btn) return;
+    const navW = tabsNav.clientWidth;
+    const navH = tabsNav.clientHeight;
+    if (navW === 0 || navH === 0) return;
+    const top = btn.offsetTop;
+    const left = btn.offsetLeft;
+    const right = Math.max(0, navW - (left + btn.offsetWidth));
+    const bottom = Math.max(0, navH - (top + btn.offsetHeight));
+    const firstMeasurement = indicatorClip === null;
+    indicatorClip = `inset(${top}px ${right}px ${bottom}px ${left}px round 6px)`;
+    if (firstMeasurement) {
+      requestAnimationFrame(() => {
+        indicatorAnimate = true;
+      });
+    }
+  }
+
+  $effect(() => {
+    void activeTab;
+    void activeRunCount;
+    updateIndicator();
+  });
+
+  $effect(() => {
+    if (!tabsNav || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => updateIndicator());
+    observer.observe(tabsNav);
+    return () => observer.disconnect();
+  });
 
   $effect(() => {
     document.documentElement.dataset.theme = theme;
@@ -140,52 +189,46 @@
     </div>
   </div>
 
-  <nav class="tabs" aria-label="Workspace views">
-    <button
-      type="button"
-      class="tab"
-      class:active={activeTab === "plans"}
-      aria-current={activeTab === "plans" ? "page" : undefined}
-      onclick={() => onTab("plans")}
-    >
-      Plans
-    </button>
-    <button
-      type="button"
-      class="tab"
-      class:active={activeTab === "schedules"}
-      aria-current={activeTab === "schedules" ? "page" : undefined}
-      onclick={() => onTab("schedules")}
-    >
-      Triggers
-    </button>
-    <button
-      type="button"
-      class="tab"
-      class:active={activeTab === "workflows"}
-      aria-current={activeTab === "workflows" ? "page" : undefined}
-      onclick={() => onTab("workflows")}
-    >
-      Workflows
-    </button>
-    <button
-      type="button"
-      class="tab"
-      class:active={activeTab === "worker"}
-      aria-current={activeTab === "worker" ? "page" : undefined}
-      onclick={() => onTab("worker")}
-    >
-      Worker
-    </button>
-    <button
-      type="button"
-      class="tab"
-      class:active={activeTab === "settings"}
-      aria-current={activeTab === "settings" ? "page" : undefined}
-      onclick={() => onTab("settings")}
-    >
-      Settings
-    </button>
+  <nav
+    class="tabs"
+    class:has-indicator={indicatorClip !== null}
+    aria-label="Workspace views"
+    bind:this={tabsNav}
+  >
+    {#each TABS as tab (tab.id)}
+      <button
+        type="button"
+        class="tab"
+        class:active={activeTab === tab.id}
+        data-onboarding-tab={tab.id}
+        aria-current={activeTab === tab.id ? "page" : undefined}
+        bind:this={tabButtons[tab.id]}
+        onclick={() => onTab(tab.id)}
+      >
+        {tab.label}
+        {#if tab.id === "runs" && activeRunCount > 0}
+          <span class="tab-run-badge">{activeRunCount}</span>
+        {/if}
+      </button>
+    {/each}
+
+    {#if indicatorClip !== null}
+      <div
+        class="tabs-active-overlay"
+        class:animate={indicatorAnimate}
+        aria-hidden="true"
+        style:clip-path={indicatorClip}
+      >
+        {#each TABS as tab (tab.id)}
+          <span class="tab tabs-active-item">
+            {tab.label}
+            {#if tab.id === "runs" && activeRunCount > 0}
+              <span class="tab-run-badge">{activeRunCount}</span>
+            {/if}
+          </span>
+        {/each}
+      </div>
+    {/if}
   </nav>
 
   <div class="header-right">
@@ -279,3 +322,51 @@
     </details>
   </div>
 </header>
+
+<style>
+  .tabs-active-overlay {
+    position: absolute;
+    inset: 0;
+    padding: 3px;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    pointer-events: none;
+    user-select: none;
+    background: var(--surface-pill-active);
+    border-radius: 8px;
+  }
+
+  .tabs-active-overlay.animate {
+    transition: clip-path 220ms var(--ease-in-out);
+  }
+
+  .tabs-active-item {
+    color: var(--text);
+    cursor: default;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .tabs-active-overlay.animate {
+      transition: none;
+    }
+  }
+
+  .tab-run-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 18px;
+    height: 17px;
+    padding: 0 5px;
+    margin-left: 2px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 650;
+    line-height: 1;
+    font-variant-numeric: tabular-nums;
+    background: var(--ok-bg);
+    color: var(--ok-text);
+    border: 1px solid var(--ok-border);
+  }
+</style>

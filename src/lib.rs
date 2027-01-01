@@ -17,18 +17,18 @@
 
 mod acp_bridge;
 mod automation;
-mod checklist;
 mod checks;
 mod cli;
 mod cost;
 mod cron;
 mod db;
-mod log_store;
 mod github;
 mod http;
+mod log_store;
 mod mcp;
 mod mcp_proxy;
 mod oidc;
+mod onboarding;
 
 pub use mcp_proxy::{RunMcpSocket, spawn_run_socket};
 mod plan;
@@ -72,6 +72,7 @@ pub fn cli_main() -> anyhow::Result<()> {
                 .or_else(|_| std::env::var("MONKEYS_MCP_SOCKET").map_err(anyhow::Error::from))?;
             mcp_proxy::run_stdio_proxy(Path::new(&sock))
         }
+        ["demo-agent", rest @ ..] => onboarding::run_demo_agent(rest),
         ["agent", "add", name, rest @ ..] => {
             let store = open_store(rest)?;
             let token = store.add_agent(name)?;
@@ -226,14 +227,20 @@ type SharedStore = Arc<(Mutex<Store>, Condvar)>;
 
 /// Answers each request on its own thread so long-polling workers never block other HTTP traffic, while a background
 /// thread wakes periodically for due cron Schedules.
-fn serve(store: Store, listen: &str, sign_in: SignIn) -> anyhow::Result<()> {
+fn serve(mut store: Store, listen: &str, sign_in: SignIn) -> anyhow::Result<()> {
     if sign_in.no_auth && !is_loopback_listen(listen) {
         bail!(
             "--no-auth / MONKEYS_NO_AUTH is only allowed on a loopback listen address \
              (127.0.0.1, localhost, or ::1), got {listen}"
         );
     }
+    let hub = Arc::new(mcp::EventHub::new());
+    let listener_hub = Arc::clone(&hub);
+    store.set_event_listener(move |event| {
+        listener_hub.publish(event.clone());
+    });
     let shared: SharedStore = Arc::new((Mutex::new(store), Condvar::new()));
+    hub.start_timer_thread(Arc::downgrade(&shared));
     let sign_in = Arc::new(sign_in);
     spawn_scheduler(Arc::clone(&shared));
 
@@ -251,8 +258,9 @@ fn serve(store: Store, listen: &str, sign_in: SignIn) -> anyhow::Result<()> {
     }
     for request in server.incoming_requests() {
         let shared = Arc::clone(&shared);
+        let hub = Arc::clone(&hub);
         let sign_in = Arc::clone(&sign_in);
-        std::thread::spawn(move || handle_request(request, &shared, &sign_in));
+        std::thread::spawn(move || handle_request(request, &shared, &hub, &sign_in));
     }
     Ok(())
 }
@@ -358,7 +366,52 @@ fn log_hub() -> &'static Mutex<LogHub> {
     HUB.get_or_init(|| Mutex::new(LogHub::default()))
 }
 
-fn handle_request(mut request: tiny_http::Request, shared: &SharedStore, sign_in: &SignIn) {
+const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+
+struct SseEventReader {
+    rx: std::sync::mpsc::Receiver<Value>,
+    buf: Vec<u8>,
+    pos: usize,
+    _guard: mcp::SseSubscriptionGuard,
+}
+
+impl std::io::Read for SseEventReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos >= self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+            match self.rx.recv_timeout(SSE_KEEPALIVE_INTERVAL) {
+                Ok(frame) => {
+                    let event_id = frame
+                        .pointer("/params/event/id")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    let chunk = if event_id > 0 {
+                        format!("id: {event_id}\nevent: message\ndata: {frame}\n\n")
+                    } else {
+                        format!("event: message\ndata: {frame}\n\n")
+                    };
+                    self.buf.extend_from_slice(chunk.as_bytes());
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    self.buf.extend_from_slice(b": keepalive\n\n");
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(0),
+            }
+        }
+        let n = (self.buf.len() - self.pos).min(out.len());
+        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+fn handle_request(
+    mut request: tiny_http::Request,
+    shared: &SharedStore,
+    hub: &Arc<mcp::EventHub>,
+    sign_in: &SignIn,
+) {
     let method = request.method().as_str().to_string();
     let url = request.url().to_string();
     let (path, query) = match url.split_once('?') {
@@ -447,7 +500,10 @@ fn handle_request(mut request: tiny_http::Request, shared: &SharedStore, sign_in
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
                             .push(run_id, &lines);
-                        json(200, &serde_json::json!({ "next_seq": next_seq }).to_string())
+                        json(
+                            200,
+                            &serde_json::json!({ "next_seq": next_seq }).to_string(),
+                        )
                     }
                     Ok(_) => {
                         let after_seq = query
@@ -493,6 +549,276 @@ fn handle_request(mut request: tiny_http::Request, shared: &SharedStore, sign_in
                     Ok(_) => json(200, "[]"),
                     Err(reply) => json(reply.status, &reply.body.to_string()),
                 };
+                if let Some(origin) = cors_origin {
+                    resp.add_header(header("Access-Control-Allow-Origin", origin));
+                    resp.add_header(header("Access-Control-Allow-Credentials", "true"));
+                    resp.add_header(header("Vary", "Origin"));
+                }
+                if let Err(error) = request.respond(resp) {
+                    eprintln!("could not answer {method} {path}: {error}");
+                }
+                return;
+            }
+            if method == "GET" && segments.as_slice() == ["mcp"] {
+                let auth = http::identify_with_mode(
+                    &locked,
+                    authorization.as_deref(),
+                    cookie.as_deref(),
+                    now(),
+                    sign_in.no_auth,
+                );
+                let agent = match auth {
+                    Ok((agent, _)) => agent,
+                    Err(reply) => {
+                        drop(locked);
+                        let mut resp = json(reply.status, &reply.body.to_string());
+                        if let Some(origin) = cors_origin {
+                            resp.add_header(header("Access-Control-Allow-Origin", origin));
+                            resp.add_header(header("Access-Control-Allow-Credentials", "true"));
+                            resp.add_header(header("Vary", "Origin"));
+                        }
+                        if let Err(error) = request.respond(resp) {
+                            eprintln!("could not answer {method} {path}: {error}");
+                        }
+                        return;
+                    }
+                };
+                let sub_id_param = header_value(&request, "Mcp-Session-Id")
+                    .or_else(|| http::query_param(&query, "subscription_id"))
+                    .filter(|s| !s.trim().is_empty());
+                let after_override = header_value(&request, "Last-Event-ID")
+                    .or_else(|| http::query_param(&query, "after_event_id"))
+                    .and_then(|s| s.trim().parse::<i64>().ok());
+
+                let attached = if let Some(sub_id) = sub_id_param {
+                    let Some((filter, saved_cursor)) = hub.get_subscription(&agent, &sub_id) else {
+                        drop(locked);
+                        let mut resp = json(404, r#"{"error":"event subscription not found"}"#);
+                        if let Some(origin) = cors_origin {
+                            resp.add_header(header("Access-Control-Allow-Origin", origin));
+                            resp.add_header(header("Access-Control-Allow-Credentials", "true"));
+                            resp.add_header(header("Vary", "Origin"));
+                        }
+                        if let Err(error) = request.respond(resp) {
+                            eprintln!("could not answer {method} {path}: {error}");
+                        }
+                        return;
+                    };
+                    let after_id = after_override.unwrap_or(saved_cursor);
+                    let replay = locked
+                        .events_after(
+                            after_id,
+                            filter.project_id.as_deref(),
+                            filter.workflow_run_id.as_deref(),
+                            &filter.event_kinds,
+                            100,
+                        )
+                        .unwrap_or_default();
+                    drop(locked);
+                    hub.attach_sse(&agent, &sub_id, replay)
+                        .map(|(rx, guard)| (sub_id, rx, guard))
+                } else {
+                    let filter = mcp::EventFilter {
+                        project_id: http::query_param(&query, "project_id")
+                            .filter(|s| !s.trim().is_empty()),
+                        workflow_run_id: http::query_param(&query, "workflow_run_id")
+                            .filter(|s| !s.trim().is_empty()),
+                        event_kinds: http::query_param(&query, "event_kinds")
+                            .map(|raw| {
+                                raw.split(',')
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                    };
+                    let after_id =
+                        after_override.unwrap_or_else(|| locked.latest_event_id().unwrap_or(0));
+                    let replay = if after_override.is_some() {
+                        locked
+                            .events_after(
+                                after_id,
+                                filter.project_id.as_deref(),
+                                filter.workflow_run_id.as_deref(),
+                                &filter.event_kinds,
+                                100,
+                            )
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    drop(locked);
+                    Some(hub.attach_ephemeral_sse(&agent, filter, after_id, replay))
+                };
+
+                let Some((session_id, rx, guard)) = attached else {
+                    let resp = json(404, r#"{"error":"event subscription not found"}"#);
+                    if let Err(error) = request.respond(resp) {
+                        eprintln!("could not answer {method} {path}: {error}");
+                    }
+                    return;
+                };
+                let reader = SseEventReader {
+                    rx,
+                    buf: b": connected\n\n".to_vec(),
+                    pos: 0,
+                    _guard: guard,
+                };
+                let mut headers = vec![
+                    header("Content-Type", "text/event-stream; charset=utf-8"),
+                    header("Cache-Control", "no-cache"),
+                    header("Connection", "keep-alive"),
+                    header("X-Accel-Buffering", "no"),
+                    header("Mcp-Session-Id", &session_id),
+                ];
+                if let Some(origin) = cors_origin {
+                    headers.push(header("Access-Control-Allow-Origin", origin));
+                    headers.push(header("Access-Control-Allow-Credentials", "true"));
+                    headers.push(header("Access-Control-Expose-Headers", "Mcp-Session-Id"));
+                    headers.push(header("Vary", "Origin"));
+                }
+                let resp = tiny_http::Response::new(
+                    tiny_http::StatusCode(200),
+                    headers,
+                    reader,
+                    None,
+                    None,
+                );
+                if let Err(error) = request.respond(resp) {
+                    eprintln!("could not answer {method} {path}: {error}");
+                }
+                return;
+            }
+            if method == "DELETE" && segments.as_slice() == ["mcp"] {
+                let auth = http::identify_with_mode(
+                    &locked,
+                    authorization.as_deref(),
+                    cookie.as_deref(),
+                    now(),
+                    sign_in.no_auth,
+                );
+                drop(locked);
+                let mut resp = match auth {
+                    Ok((agent, _)) => {
+                        if let Some(sub_id) = header_value(&request, "Mcp-Session-Id")
+                            .or_else(|| http::query_param(&query, "subscription_id"))
+                        {
+                            hub.unsubscribe(&agent, &sub_id);
+                        }
+                        tiny_http::Response::empty(204).boxed()
+                    }
+                    Err(reply) => json(reply.status, &reply.body.to_string()),
+                };
+                if let Some(origin) = cors_origin {
+                    resp.add_header(header("Access-Control-Allow-Origin", origin));
+                    resp.add_header(header("Access-Control-Allow-Credentials", "true"));
+                    resp.add_header(header("Vary", "Origin"));
+                }
+                if let Err(error) = request.respond(resp) {
+                    eprintln!("could not answer {method} {path}: {error}");
+                }
+                return;
+            }
+            let mcp_event_wait = (method == "POST" && segments.as_slice() == ["mcp"])
+                .then(|| mcp::parse_wait_for_event(&body))
+                .flatten();
+            if let Some(req) = mcp_event_wait {
+                let agent = match http::identify_with_mode(
+                    &locked,
+                    authorization.as_deref(),
+                    cookie.as_deref(),
+                    now(),
+                    sign_in.no_auth,
+                ) {
+                    Ok((agent, _)) => agent,
+                    Err(reply) => {
+                        drop(locked);
+                        let mut resp = json(reply.status, &reply.body.to_string());
+                        if let Some(origin) = cors_origin {
+                            resp.add_header(header("Access-Control-Allow-Origin", origin));
+                            resp.add_header(header("Access-Control-Allow-Credentials", "true"));
+                            resp.add_header(header("Vary", "Origin"));
+                        }
+                        if let Err(error) = request.respond(resp) {
+                            eprintln!("could not answer {method} {path}: {error}");
+                        }
+                        return;
+                    }
+                };
+                let (base_filter, base_cursor) = if let Some(ref sub_id) = req.subscription_id {
+                    match hub.get_subscription(&agent, sub_id) {
+                        Some(pair) => pair,
+                        None => {
+                            drop(locked);
+                            let body = mcp::format_wait_for_event_error(
+                                req.rpc_id,
+                                format!("event subscription not found: {sub_id}"),
+                            );
+                            let mut resp = json(200, &body.to_string());
+                            if let Some(origin) = cors_origin {
+                                resp.add_header(header("Access-Control-Allow-Origin", origin));
+                                resp.add_header(header("Access-Control-Allow-Credentials", "true"));
+                                resp.add_header(header("Vary", "Origin"));
+                            }
+                            if let Err(error) = request.respond(resp) {
+                                eprintln!("could not answer {method} {path}: {error}");
+                            }
+                            return;
+                        }
+                    }
+                } else {
+                    (
+                        mcp::EventFilter::default(),
+                        locked.latest_event_id().unwrap_or(0),
+                    )
+                };
+                let filter = mcp::EventFilter {
+                    project_id: req.project_id.or(base_filter.project_id),
+                    workflow_run_id: req.workflow_run_id.or(base_filter.workflow_run_id),
+                    event_kinds: req.event_kinds.unwrap_or(base_filter.event_kinds),
+                };
+                let after_event_id = req.after_event_id.unwrap_or(base_cursor);
+                let initial_events = locked
+                    .events_after(
+                        after_event_id,
+                        filter.project_id.as_deref(),
+                        filter.workflow_run_id.as_deref(),
+                        &filter.event_kinds,
+                        req.limit,
+                    )
+                    .unwrap_or_default();
+                drop(locked);
+
+                let events = if !initial_events.is_empty() || req.timeout_seconds == 0 {
+                    initial_events
+                } else {
+                    let deadline = Instant::now() + Duration::from_secs(req.timeout_seconds);
+                    hub.wait_for_matching_in_hub(after_event_id, &filter, deadline, req.limit)
+                };
+                let cursor = events.iter().map(|e| e.id).max().unwrap_or(after_event_id);
+                if let Some(ref sub_id) = req.subscription_id
+                    && !events.is_empty()
+                {
+                    hub.advance_subscription(&agent, sub_id, cursor);
+                }
+                let notifications: Vec<Value> = events
+                    .iter()
+                    .map(|ev| mcp::format_event_notification(ev, req.subscription_id.as_deref()))
+                    .collect();
+                let mut value = serde_json::json!({
+                    "timed_out": events.is_empty(),
+                    "cursor": cursor,
+                    "events": events,
+                    "notifications": notifications,
+                });
+                if let Some(ref sub_id) = req.subscription_id
+                    && let Some(map) = value.as_object_mut()
+                {
+                    map.insert("subscription_id".to_string(), serde_json::json!(sub_id));
+                }
+                let reply_body = mcp::format_wait_for_event_reply(req.rpc_id, &value);
+                let mut resp = json(200, &reply_body.to_string());
                 if let Some(origin) = cors_origin {
                     resp.add_header(header("Access-Control-Allow-Origin", origin));
                     resp.add_header(header("Access-Control-Allow-Credentials", "true"));
@@ -570,7 +896,35 @@ fn handle_request(mut request: tiny_http::Request, shared: &SharedStore, sign_in
                 }
                 return;
             }
-            let mut outcome = if method == "POST"
+            let mut outcome = if method == "POST" && segments.as_slice() == ["mcp"] {
+                match http::identify_with_mode(
+                    &locked,
+                    authorization.as_deref(),
+                    cookie.as_deref(),
+                    now(),
+                    sign_in.no_auth,
+                ) {
+                    Ok((agent, _)) => {
+                        let (status, response_body, webhooks, mutated) =
+                            mcp::handle_with_hub(&locked, Some(hub), &agent, &body, now());
+                        http::HttpOutcome {
+                            reply: http::Reply {
+                                status,
+                                body: response_body,
+                            },
+                            webhooks,
+                            mutated,
+                            wake_check_workflow_run_id: None,
+                        }
+                    }
+                    Err(reply) => http::HttpOutcome {
+                        reply,
+                        webhooks: Vec::new(),
+                        mutated: false,
+                        wake_check_workflow_run_id: None,
+                    },
+                }
+            } else if method == "POST"
                 && let ["webhooks", id, "receive"] = segments.as_slice()
             {
                 let github_sig = header_value(&request, "X-Hub-Signature-256");
@@ -628,9 +982,14 @@ fn handle_request(mut request: tiny_http::Request, shared: &SharedStore, sign_in
                 }
             }
             let should_notify = outcome.mutated;
+            let wake_check_wf = outcome.wake_check_workflow_run_id;
             drop(locked);
             if should_notify {
                 cvar.notify_all();
+            }
+            if let Some(wf_run_id) = wake_check_wf {
+                let shared_bg = Arc::clone(shared);
+                std::thread::spawn(move || poll_waiting_checks(&shared_bg, Some(&wf_run_id)));
             }
             dispatch_webhooks(outcome.webhooks);
             if outcome.reply.status == 204 {
@@ -650,7 +1009,9 @@ fn handle_request(mut request: tiny_http::Request, shared: &SharedStore, sign_in
     }
 }
 
-/// Wakes every `SCHEDULER_INTERVAL` to enqueue due cron Schedules, notify long-polling workers, and dispatch webhooks.
+/// Wakes every `SCHEDULER_INTERVAL` to requeue expired leases, enqueue due cron Schedules,
+/// re-evaluate waiting `StepKind::Check` steps (without holding `Mutex<Store>` during GitHub HTTP calls),
+/// notify long-polling workers, and dispatch webhooks.
 fn spawn_scheduler(shared: SharedStore) {
     std::thread::spawn(move || {
         loop {
@@ -711,8 +1072,59 @@ fn spawn_scheduler(shared: SharedStore) {
             for (url, payload) in webhooks {
                 send_webhook(&url, &payload);
             }
+            poll_waiting_checks(&shared, None);
         }
     });
+}
+
+/// Evaluates `Waiting` check steps outside `Mutex<Store>`, then re-acquires the lock to advance
+/// any run whose `(status, current_step)` is still unchanged.
+fn poll_waiting_checks(shared: &SharedStore, only_workflow_run_id: Option<&str>) {
+    let (store_lock, cvar) = &**shared;
+    let snapshots = {
+        let guard = store_lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        match automation::list_waiting_check_runs(&guard) {
+            Ok(all) => match only_workflow_run_id {
+                Some(target) => all
+                    .into_iter()
+                    .filter(|s| s.workflow_run_id == target)
+                    .collect(),
+                None => all,
+            },
+            Err(err) => {
+                eprintln!("check poller snapshot failed: {err}");
+                return;
+            }
+        }
+    };
+    if snapshots.is_empty() {
+        return;
+    }
+
+    let mut advanced_any = false;
+    for snap in snapshots {
+        // GitHub HTTP calls happen here with Mutex<Store> completely unlocked.
+        let result = checks::evaluate_builtin_check(snap.check_kind, &snap.ctx);
+        if matches!(result, checks::CheckResult::Pending { .. }) {
+            continue;
+        }
+        let guard = store_lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        match automation::apply_check_poll_result(&guard, &snap, result, now()) {
+            Ok(true) => advanced_any = true,
+            Ok(false) => {}
+            Err(err) => eprintln!(
+                "check poller apply failed for {} ({}): {err}",
+                snap.workflow_run_id, snap.step_key
+            ),
+        }
+    }
+    if advanced_any {
+        cvar.notify_all();
+    }
 }
 
 /// Fires outbound webhooks on a detached thread so HTTP requests never block on slow receivers.
@@ -922,7 +1334,7 @@ fn cors_preflight(origin: &str) -> Response {
         ))
         .with_header(header(
             "Access-Control-Allow-Headers",
-            "Authorization, Content-Type",
+            "Authorization, Content-Type, Mcp-Session-Id, Last-Event-ID",
         ))
         .with_header(header("Vary", "Origin"))
         .boxed()

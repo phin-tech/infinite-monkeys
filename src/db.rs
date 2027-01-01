@@ -16,9 +16,8 @@ use rusqlite::types::{ToSql as SqliteToSql, ToSqlOutput, Value as SqliteValue, V
 use rusqlite::{Connection, params_from_iter};
 
 use crate::state::{
-    ApprovalStatus, BuiltinCheck, IntegrationStatus, IssueState, LinkKind, ProjectStatus,
-    RunOutcome, RunStatus, ScheduleKind, StepKind, TriggerEventKind, WebhookSource,
-    WorkflowRunStatus,
+    ApprovalStatus, BuiltinCheck, ProjectStatus, RunOutcome, RunStatus, ScheduleKind, StepKind,
+    TriggerEventKind, WebhookSource, WorkflowRunStatus,
 };
 
 static NEXT_TX_ID: AtomicU64 = AtomicU64::new(1);
@@ -35,7 +34,7 @@ const POSTGRES_SCHEMA_MIGRATIONS: &str = "
     );
 ";
 
-const POSTGRES_V2_SCHEMA: &str = "
+const POSTGRES_SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS projects (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
@@ -52,13 +51,16 @@ const POSTGRES_V2_SCHEMA: &str = "
         archived_at BIGINT,
         repo TEXT,
         default_branch TEXT NOT NULL DEFAULT 'main',
+        branch TEXT,
+        pr_url TEXT,
+        workflow_id TEXT,
+        merge_method TEXT NOT NULL DEFAULT 'squash',
         spec_version BIGINT NOT NULL DEFAULT 1,
         review_agent TEXT,
-        build_agent TEXT,
-        auto_advance BIGINT NOT NULL DEFAULT 0
+        build_agent TEXT
     );
     CREATE TABLE IF NOT EXISTS project_spec_revisions (
-        project_id TEXT NOT NULL,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
         version BIGINT NOT NULL,
         spec TEXT NOT NULL,
         actor TEXT NOT NULL,
@@ -67,7 +69,7 @@ const POSTGRES_V2_SCHEMA: &str = "
     );
     CREATE TABLE IF NOT EXISTS spec_comments (
         id TEXT PRIMARY KEY,
-        project_id TEXT NOT NULL,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
         spec_version BIGINT NOT NULL,
         heading TEXT,
         quote TEXT,
@@ -113,44 +115,6 @@ const POSTGRES_V2_SCHEMA: &str = "
         created_at BIGINT NOT NULL,
         updated_at BIGINT NOT NULL
     );
-    CREATE TABLE IF NOT EXISTS milestones (
-        id TEXT PRIMARY KEY,
-        project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-        name TEXT NOT NULL,
-        description TEXT NOT NULL DEFAULT '',
-        position DOUBLE PRECISION NOT NULL DEFAULT 0,
-        target_date TEXT,
-        branch TEXT,
-        pr_url TEXT,
-        integration_status TEXT NOT NULL DEFAULT 'open',
-        created_at BIGINT NOT NULL,
-        updated_at BIGINT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS issues (
-        id TEXT PRIMARY KEY,
-        title TEXT NOT NULL,
-        body TEXT NOT NULL DEFAULT '',
-        project TEXT REFERENCES projects(id) ON DELETE SET NULL,
-        milestone TEXT REFERENCES milestones(id) ON DELETE SET NULL,
-        parent TEXT REFERENCES issues(id) ON DELETE SET NULL,
-        state TEXT NOT NULL DEFAULT 'todo',
-        priority BIGINT NOT NULL DEFAULT 0,
-        position DOUBLE PRECISION NOT NULL DEFAULT 0,
-        labels TEXT NOT NULL DEFAULT '[]',
-        verification TEXT NOT NULL DEFAULT '',
-        claimed_by TEXT,
-        lease_until BIGINT,
-        created_at BIGINT NOT NULL,
-        updated_at BIGINT NOT NULL,
-        archived_at BIGINT
-    );
-    CREATE TABLE IF NOT EXISTS comments (
-        id BIGSERIAL PRIMARY KEY,
-        issue TEXT NOT NULL REFERENCES issues(id),
-        agent TEXT NOT NULL,
-        body TEXT NOT NULL,
-        created_at BIGINT NOT NULL
-    );
     CREATE TABLE IF NOT EXISTS agents (
         name TEXT PRIMARY KEY,
         token_hash TEXT NOT NULL UNIQUE,
@@ -167,28 +131,121 @@ const POSTGRES_V2_SCHEMA: &str = "
         username TEXT NOT NULL,
         expires_at BIGINT NOT NULL
     );
-    CREATE TABLE IF NOT EXISTS links (
-        issue TEXT NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
-        other TEXT NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
-        kind TEXT NOT NULL,
-        PRIMARY KEY (issue, other, kind)
-    );
-    CREATE TABLE IF NOT EXISTS attachments (
-        id BIGSERIAL PRIMARY KEY,
-        issue TEXT NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
-        url TEXT NOT NULL,
-        label TEXT NOT NULL DEFAULT '',
-        added_by TEXT NOT NULL,
-        created_at BIGINT NOT NULL,
-        UNIQUE(issue, url)
-    );
     CREATE TABLE IF NOT EXISTS events (
         id BIGSERIAL PRIMARY KEY,
         project TEXT,
-        issue TEXT,
+        workflow_run_id TEXT,
+        run_id TEXT,
         actor TEXT NOT NULL,
         kind TEXT NOT NULL,
         detail TEXT NOT NULL DEFAULT '{}',
+        created_at BIGINT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS workflows (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        enabled BIGINT NOT NULL DEFAULT 1,
+        project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+        is_default BIGINT NOT NULL DEFAULT 0,
+        max_loops BIGINT NOT NULL DEFAULT 3,
+        budget_usd DOUBLE PRECISION,
+        version BIGINT NOT NULL DEFAULT 1,
+        created_by TEXT NOT NULL,
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS workflow_revisions (
+        id TEXT PRIMARY KEY,
+        workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+        version BIGINT NOT NULL,
+        snapshot_json TEXT NOT NULL,
+        created_by TEXT NOT NULL,
+        created_at BIGINT NOT NULL,
+        UNIQUE (workflow_id, version)
+    );
+    CREATE TABLE IF NOT EXISTS workflow_steps (
+        id TEXT PRIMARY KEY,
+        workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+        step_key TEXT NOT NULL,
+        name TEXT NOT NULL,
+        step_kind TEXT NOT NULL DEFAULT 'agent',
+        check_kind TEXT,
+        sub_workflow_id TEXT REFERENCES workflows(id) ON DELETE SET NULL,
+        agent_name TEXT NOT NULL,
+        prompt_template TEXT NOT NULL DEFAULT '',
+        is_entry BIGINT NOT NULL DEFAULT 0,
+        pos_x DOUBLE PRECISION NOT NULL DEFAULT 0,
+        pos_y DOUBLE PRECISION NOT NULL DEFAULT 0,
+        UNIQUE(workflow_id, step_key)
+    );
+    CREATE TABLE IF NOT EXISTS workflow_edges (
+        id TEXT PRIMARY KEY,
+        workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+        from_step TEXT NOT NULL,
+        to_step TEXT,
+        on_outcome TEXT NOT NULL,
+        set_project_status TEXT,
+        label TEXT NOT NULL DEFAULT '',
+        max_traversals BIGINT
+    );
+    CREATE TABLE IF NOT EXISTS workflow_runs (
+        id TEXT PRIMARY KEY,
+        workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+        workflow_version BIGINT NOT NULL DEFAULT 1,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        parent_workflow_run_id TEXT REFERENCES workflow_runs(id) ON DELETE SET NULL,
+        slice_key TEXT,
+        slice_title TEXT,
+        slice_prompt TEXT,
+        branch TEXT,
+        status TEXT NOT NULL,
+        current_step TEXT,
+        loop_count BIGINT NOT NULL DEFAULT 0,
+        total_input_tokens BIGINT NOT NULL DEFAULT 0,
+        total_output_tokens BIGINT NOT NULL DEFAULT 0,
+        total_cache_read_tokens BIGINT NOT NULL DEFAULT 0,
+        total_cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+        started_by TEXT NOT NULL,
+        started_at BIGINT NOT NULL,
+        finished_at BIGINT
+    );
+    CREATE TABLE IF NOT EXISTS runs (
+        id TEXT PRIMARY KEY,
+        trigger_kind TEXT NOT NULL,
+        trigger_id TEXT,
+        workflow_run_id TEXT REFERENCES workflow_runs(id) ON DELETE SET NULL,
+        step_key TEXT,
+        attempt BIGINT NOT NULL DEFAULT 1,
+        step_order BIGINT NOT NULL DEFAULT 0,
+        via_edge_id TEXT,
+        project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+        branch TEXT,
+        agent_name TEXT NOT NULL,
+        prompt TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'queued',
+        outcome TEXT,
+        claimed_by TEXT,
+        lease_until BIGINT,
+        model TEXT,
+        input_tokens BIGINT NOT NULL DEFAULT 0,
+        output_tokens BIGINT NOT NULL DEFAULT 0,
+        cache_read_tokens BIGINT NOT NULL DEFAULT 0,
+        cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+        comment_id BIGINT,
+        output_comment TEXT,
+        error TEXT,
+        created_at BIGINT NOT NULL,
+        started_at BIGINT,
+        finished_at BIGINT
+    );
+    CREATE TABLE IF NOT EXISTS comments (
+        id BIGSERIAL PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        workflow_run_id TEXT REFERENCES workflow_runs(id) ON DELETE SET NULL,
+        run_id TEXT REFERENCES runs(id) ON DELETE SET NULL,
+        agent TEXT NOT NULL,
+        body TEXT NOT NULL,
         created_at BIGINT NOT NULL
     );
     CREATE TABLE IF NOT EXISTS schedules (
@@ -197,9 +254,6 @@ const POSTGRES_V2_SCHEMA: &str = "
         enabled BIGINT NOT NULL DEFAULT 1,
         kind TEXT NOT NULL,
         cron_expr TEXT,
-        from_state TEXT,
-        to_state TEXT,
-        label_filter TEXT,
         project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
         agent_name TEXT NOT NULL,
         prompt_template TEXT NOT NULL DEFAULT '',
@@ -228,102 +282,6 @@ const POSTGRES_V2_SCHEMA: &str = "
         created_at BIGINT NOT NULL,
         updated_at BIGINT NOT NULL
     );
-    CREATE TABLE IF NOT EXISTS workflows (
-        id TEXT PRIMARY KEY,
-        name TEXT NOT NULL,
-        description TEXT NOT NULL DEFAULT '',
-        enabled BIGINT NOT NULL DEFAULT 1,
-        project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
-        trigger_state TEXT,
-        max_loops BIGINT NOT NULL DEFAULT 3,
-        budget_usd DOUBLE PRECISION,
-        version BIGINT NOT NULL DEFAULT 1,
-        created_by TEXT NOT NULL,
-        created_at BIGINT NOT NULL,
-        updated_at BIGINT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS workflow_revisions (
-        id TEXT PRIMARY KEY,
-        workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
-        version BIGINT NOT NULL,
-        snapshot_json TEXT NOT NULL,
-        created_by TEXT NOT NULL,
-        created_at BIGINT NOT NULL,
-        UNIQUE (workflow_id, version)
-    );
-    CREATE TABLE IF NOT EXISTS workflow_steps (
-        id TEXT PRIMARY KEY,
-        workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
-        step_key TEXT NOT NULL,
-        name TEXT NOT NULL,
-        step_kind TEXT NOT NULL DEFAULT 'agent',
-        check_kind TEXT,
-        sub_workflow_id TEXT REFERENCES workflows(id) ON DELETE SET NULL,
-        agent_name TEXT NOT NULL,
-        prompt_template TEXT NOT NULL DEFAULT '',
-        enter_state TEXT,
-        is_entry BIGINT NOT NULL DEFAULT 0,
-        pos_x DOUBLE PRECISION NOT NULL DEFAULT 0,
-        pos_y DOUBLE PRECISION NOT NULL DEFAULT 0,
-        UNIQUE(workflow_id, step_key)
-    );
-    CREATE TABLE IF NOT EXISTS workflow_edges (
-        id TEXT PRIMARY KEY,
-        workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
-        from_step TEXT NOT NULL,
-        to_step TEXT,
-        on_outcome TEXT NOT NULL,
-        set_state TEXT,
-        label TEXT NOT NULL DEFAULT '',
-        max_traversals BIGINT
-    );
-    CREATE TABLE IF NOT EXISTS workflow_runs (
-        id TEXT PRIMARY KEY,
-        workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
-        workflow_version BIGINT NOT NULL DEFAULT 1,
-        issue_id TEXT NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
-        milestone_id TEXT REFERENCES milestones(id) ON DELETE SET NULL,
-        parent_workflow_run_id TEXT REFERENCES workflow_runs(id) ON DELETE SET NULL,
-        status TEXT NOT NULL,
-        current_step TEXT,
-        loop_count BIGINT NOT NULL DEFAULT 0,
-        total_input_tokens BIGINT NOT NULL DEFAULT 0,
-        total_output_tokens BIGINT NOT NULL DEFAULT 0,
-        total_cache_read_tokens BIGINT NOT NULL DEFAULT 0,
-        total_cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0.0,
-        started_by TEXT NOT NULL,
-        started_at BIGINT NOT NULL,
-        finished_at BIGINT
-    );
-    CREATE TABLE IF NOT EXISTS runs (
-        id TEXT PRIMARY KEY,
-        trigger_kind TEXT NOT NULL,
-        trigger_id TEXT,
-        workflow_run_id TEXT REFERENCES workflow_runs(id) ON DELETE SET NULL,
-        step_key TEXT,
-        attempt BIGINT NOT NULL DEFAULT 1,
-        step_order BIGINT NOT NULL DEFAULT 0,
-        via_edge_id TEXT,
-        project_id TEXT,
-        milestone_id TEXT REFERENCES milestones(id) ON DELETE SET NULL,
-        issue_id TEXT,
-        agent_name TEXT NOT NULL,
-        prompt TEXT NOT NULL DEFAULT '',
-        status TEXT NOT NULL DEFAULT 'queued',
-        outcome TEXT,
-        claimed_by TEXT,
-        lease_until BIGINT,
-        model TEXT,
-        input_tokens BIGINT NOT NULL DEFAULT 0,
-        output_tokens BIGINT NOT NULL DEFAULT 0,
-        cache_read_tokens BIGINT NOT NULL DEFAULT 0,
-        cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0.0,
-        comment_id BIGINT,
-        error TEXT,
-        created_at BIGINT NOT NULL,
-        started_at BIGINT,
-        finished_at BIGINT
-    );
     CREATE TABLE IF NOT EXISTS workers (
         id TEXT PRIMARY KEY,
         owner TEXT NOT NULL,
@@ -335,17 +293,14 @@ const POSTGRES_V2_SCHEMA: &str = "
         created_at BIGINT NOT NULL,
         UNIQUE (owner, name)
     );
-    CREATE INDEX IF NOT EXISTS idx_milestones_project ON milestones(project);
-    CREATE INDEX IF NOT EXISTS idx_issues_project ON issues(project);
-    CREATE INDEX IF NOT EXISTS idx_issues_milestone ON issues(milestone);
-    CREATE INDEX IF NOT EXISTS idx_issues_state ON issues(state);
-    CREATE INDEX IF NOT EXISTS idx_links_other ON links(other);
-    CREATE INDEX IF NOT EXISTS idx_attachments_issue ON attachments(issue);
     CREATE INDEX IF NOT EXISTS idx_events_project ON events(project, id);
-    CREATE INDEX IF NOT EXISTS idx_events_issue ON events(issue, id);
+    CREATE INDEX IF NOT EXISTS idx_comments_project ON comments(project_id, id);
     CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status, created_at);
+    CREATE INDEX IF NOT EXISTS idx_runs_workflow_run ON runs(workflow_run_id, step_order);
     CREATE INDEX IF NOT EXISTS idx_workflow_runs_workflow ON workflow_runs(workflow_id);
-    CREATE INDEX IF NOT EXISTS idx_workflow_runs_issue ON workflow_runs(issue_id);
+    CREATE INDEX IF NOT EXISTS idx_workflow_runs_project ON workflow_runs(project_id);
+    CREATE INDEX IF NOT EXISTS idx_workflow_runs_parent ON workflow_runs(parent_workflow_run_id);
+    CREATE INDEX IF NOT EXISTS idx_workflow_runs_waiting ON workflow_runs(status);
 ";
 
 #[derive(Debug, thiserror::Error)]
@@ -470,11 +425,8 @@ macro_rules! impl_state_enum_into_dbval {
 }
 
 impl_state_enum_into_dbval!(
-    IssueState,
     ProjectStatus,
     ApprovalStatus,
-    IntegrationStatus,
-    LinkKind,
     ScheduleKind,
     TriggerEventKind,
     WebhookSource,
@@ -911,364 +863,21 @@ impl Db {
         }
     }
 
-    /// Creates all v2 tables and indexes in Postgres if version 2 has not yet been applied, then applies v4 through v18 migrations.
+    /// Creates the clean Plan-centric schema in Postgres if version 1 has not yet been applied.
     pub fn migrate_postgres(&self) -> Result<(), DbError> {
         self.execute_batch(POSTGRES_SCHEMA_MIGRATIONS)?;
         self.with_transaction(|tx| {
             let applied = tx.query_opt(
                 "SELECT version FROM schema_migrations WHERE version = ?1",
-                &[DbVal::Int(2)],
+                &[DbVal::Int(1)],
                 |row| row.get_i64(0),
             )?;
             if applied.is_none() {
-                tx.execute_batch(POSTGRES_V2_SCHEMA)?;
+                tx.execute_batch(POSTGRES_SCHEMA)?;
                 tx.execute_batch(crate::store::AGENT_TYPES_TABLE_AND_SEED_SQL)?;
                 tx.execute(
                     "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
-                    &[DbVal::Int(2)],
-                )?;
-            }
-            let v4_applied = tx.query_opt(
-                "SELECT version FROM schema_migrations WHERE version = ?1",
-                &[DbVal::Int(4)],
-                |row| row.get_i64(0),
-            )?;
-            if v4_applied.is_none() {
-                tx.execute_batch(
-                    "ALTER TABLE workflow_edges ADD COLUMN IF NOT EXISTS max_traversals BIGINT;
-                     ALTER TABLE runs ADD COLUMN IF NOT EXISTS via_edge_id TEXT;",
-                )?;
-                tx.execute(
-                    "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
-                    &[DbVal::Int(4)],
-                )?;
-            }
-            let v5_applied = tx.query_opt(
-                "SELECT version FROM schema_migrations WHERE version = ?1",
-                &[DbVal::Int(5)],
-                |row| row.get_i64(0),
-            )?;
-            if v5_applied.is_none() {
-                tx.execute_batch(
-                    "ALTER TABLE schedules ADD COLUMN IF NOT EXISTS workflow_id TEXT REFERENCES workflows(id) ON DELETE SET NULL;
-                     ALTER TABLE schedules ADD COLUMN IF NOT EXISTS event_kind TEXT;
-                     ALTER TABLE schedules ADD COLUMN IF NOT EXISTS mention_filter TEXT;
-                     CREATE TABLE IF NOT EXISTS webhooks (
-                         id TEXT PRIMARY KEY,
-                         name TEXT NOT NULL,
-                         enabled BIGINT NOT NULL DEFAULT 1,
-                         source TEXT NOT NULL DEFAULT 'generic',
-                         signing_secret TEXT NOT NULL,
-                         project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
-                         label_filter TEXT,
-                         workflow_id TEXT REFERENCES workflows(id) ON DELETE SET NULL,
-                         agent_name TEXT,
-                         prompt_template TEXT NOT NULL DEFAULT '',
-                         created_by TEXT NOT NULL,
-                         created_at BIGINT NOT NULL,
-                         updated_at BIGINT NOT NULL
-                     );",
-                )?;
-                tx.execute(
-                    "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
-                    &[DbVal::Int(5)],
-                )?;
-            }
-            let v6_applied = tx.query_opt(
-                "SELECT version FROM schema_migrations WHERE version = ?1",
-                &[DbVal::Int(6)],
-                |row| row.get_i64(0),
-            )?;
-            if v6_applied.is_none() {
-                tx.execute_batch(
-                    "ALTER TABLE workflow_steps ADD COLUMN IF NOT EXISTS step_kind TEXT NOT NULL DEFAULT 'agent';",
-                )?;
-                tx.execute(
-                    "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
-                    &[DbVal::Int(6)],
-                )?;
-            }
-            let v7_applied = tx.query_opt(
-                "SELECT version FROM schema_migrations WHERE version = ?1",
-                &[DbVal::Int(7)],
-                |row| row.get_i64(0),
-            )?;
-            if v7_applied.is_none() {
-                tx.execute_batch(
-                    "ALTER TABLE projects ADD COLUMN IF NOT EXISTS archived_at BIGINT;
-                     ALTER TABLE issues ADD COLUMN IF NOT EXISTS archived_at BIGINT;",
-                )?;
-                tx.execute(
-                    "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
-                    &[DbVal::Int(7)],
-                )?;
-            }
-            let v8_applied = tx.query_opt(
-                "SELECT version FROM schema_migrations WHERE version = ?1",
-                &[DbVal::Int(8)],
-                |row| row.get_i64(0),
-            )?;
-            if v8_applied.is_none() {
-                tx.execute_batch(
-                    "ALTER TABLE workflow_steps ADD COLUMN IF NOT EXISTS check_kind TEXT;",
-                )?;
-                tx.execute(
-                    "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
-                    &[DbVal::Int(8)],
-                )?;
-            }
-            let v9_applied = tx.query_opt(
-                "SELECT version FROM schema_migrations WHERE version = ?1",
-                &[DbVal::Int(9)],
-                |row| row.get_i64(0),
-            )?;
-            if v9_applied.is_none() {
-                tx.execute_batch(
-                    "ALTER TABLE projects ADD COLUMN IF NOT EXISTS repo TEXT;
-                     ALTER TABLE projects ADD COLUMN IF NOT EXISTS default_branch TEXT NOT NULL DEFAULT 'main';",
-                )?;
-                tx.execute(
-                    "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
-                    &[DbVal::Int(9)],
-                )?;
-            }
-            let v10_applied = tx.query_opt(
-                "SELECT version FROM schema_migrations WHERE version = ?1",
-                &[DbVal::Int(10)],
-                |row| row.get_i64(0),
-            )?;
-            if v10_applied.is_none() {
-                tx.execute_batch(
-                    "ALTER TABLE workflow_steps ADD COLUMN IF NOT EXISTS sub_workflow_id TEXT REFERENCES workflows(id) ON DELETE SET NULL;
-                     ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS parent_workflow_run_id TEXT REFERENCES workflow_runs(id) ON DELETE SET NULL;",
-                )?;
-                tx.execute(
-                    "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
-                    &[DbVal::Int(10)],
-                )?;
-            }
-            let v11_applied = tx.query_opt(
-                "SELECT version FROM schema_migrations WHERE version = ?1",
-                &[DbVal::Int(11)],
-                |row| row.get_i64(0),
-            )?;
-            if v11_applied.is_none() {
-                tx.execute_batch(
-                    "ALTER TABLE projects ADD COLUMN IF NOT EXISTS spec_version BIGINT NOT NULL DEFAULT 1;
-                     ALTER TABLE projects ADD COLUMN IF NOT EXISTS review_agent TEXT;
-                     CREATE TABLE IF NOT EXISTS project_spec_revisions (
-                         project_id TEXT NOT NULL,
-                         version BIGINT NOT NULL,
-                         spec TEXT NOT NULL,
-                         actor TEXT NOT NULL,
-                         created_at BIGINT NOT NULL,
-                         PRIMARY KEY (project_id, version)
-                     );
-                     CREATE TABLE IF NOT EXISTS spec_comments (
-                         id TEXT PRIMARY KEY,
-                         project_id TEXT NOT NULL,
-                         spec_version BIGINT NOT NULL,
-                         heading TEXT,
-                         quote TEXT,
-                         line_start BIGINT,
-                         body TEXT NOT NULL,
-                         author TEXT NOT NULL,
-                         status TEXT NOT NULL DEFAULT 'open',
-                         resolution_note TEXT,
-                         created_at BIGINT NOT NULL,
-                         resolved_at BIGINT,
-                         resolved_by TEXT
-                     );
-                     INSERT INTO project_spec_revisions (project_id, version, spec, actor, created_at)
-                     SELECT id, 1, spec, created_by, created_at FROM projects
-                     ON CONFLICT (project_id, version) DO NOTHING;",
-                )?;
-                tx.execute(
-                    "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
-                    &[DbVal::Int(11)],
-                )?;
-            }
-            let v12_applied = tx.query_opt(
-                "SELECT version FROM schema_migrations WHERE version = ?1",
-                &[DbVal::Int(12)],
-                |row| row.get_i64(0),
-            )?;
-            if v12_applied.is_none() {
-                tx.execute_batch(
-                    "CREATE TABLE IF NOT EXISTS agent_profiles (
-                         id TEXT PRIMARY KEY,
-                         label TEXT NOT NULL,
-                         plugin_id TEXT,
-                         agent TEXT NOT NULL,
-                         model TEXT,
-                         permission_mode TEXT NOT NULL DEFAULT 'ask',
-                         sandbox TEXT NOT NULL DEFAULT 'default',
-                         effort TEXT,
-                         is_default_review BIGINT NOT NULL DEFAULT 0,
-                         created_at BIGINT NOT NULL,
-                         updated_at BIGINT NOT NULL
-                     );",
-                )?;
-                tx.execute(
-                    "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
-                    &[DbVal::Int(12)],
-                )?;
-            }
-            let v13_applied = tx.query_opt(
-                "SELECT version FROM schema_migrations WHERE version = ?1",
-                &[DbVal::Int(13)],
-                |row| row.get_i64(0),
-            )?;
-            if v13_applied.is_none() {
-                tx.execute_batch(crate::store::AGENT_TYPES_TABLE_AND_SEED_SQL)?;
-                tx.execute(
-                    "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
-                    &[DbVal::Int(13)],
-                )?;
-            }
-            let v14_applied = tx.query_opt(
-                "SELECT version FROM schema_migrations WHERE version = ?1",
-                &[DbVal::Int(14)],
-                |row| row.get_i64(0),
-            )?;
-            if v14_applied.is_none() {
-                tx.execute_batch(
-                    "ALTER TABLE projects ADD COLUMN IF NOT EXISTS build_agent TEXT;
-                     ALTER TABLE agent_profiles ADD COLUMN IF NOT EXISTS default_roles_json TEXT NOT NULL DEFAULT '[]';
-                     UPDATE agent_profiles
-                     SET default_roles_json = '[\"plan_review\"]'
-                     WHERE is_default_review = 1 AND default_roles_json = '[]';",
-                )?;
-                tx.execute(
-                    "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
-                    &[DbVal::Int(14)],
-                )?;
-            }
-            let v15_applied = tx.query_opt(
-                "SELECT version FROM schema_migrations WHERE version = ?1",
-                &[DbVal::Int(15)],
-                |row| row.get_i64(0),
-            )?;
-            if v15_applied.is_none() {
-                tx.execute_batch(
-                    "ALTER TABLE projects ADD COLUMN IF NOT EXISTS auto_advance BIGINT NOT NULL DEFAULT 0;",
-                )?;
-                tx.execute(
-                    "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
-                    &[DbVal::Int(15)],
-                )?;
-            }
-            let v16_applied = tx.query_opt(
-                "SELECT version FROM schema_migrations WHERE version = ?1",
-                &[DbVal::Int(16)],
-                |row| row.get_i64(0),
-            )?;
-            if v16_applied.is_none() {
-                tx.execute_batch(
-                    "ALTER TABLE agent_types ADD COLUMN IF NOT EXISTS print_prompt_flag TEXT;
-                     UPDATE agent_types
-                     SET print_prompt_flag = '-p'
-                     WHERE print_prompt_flag IS NULL
-                       AND id IN ('claude', 'agy', 'pi', 'omp', 'cursor-agent');",
-                )?;
-                tx.execute(
-                    "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
-                    &[DbVal::Int(16)],
-                )?;
-            }
-            let v17_applied = tx.query_opt(
-                "SELECT version FROM schema_migrations WHERE version = ?1",
-                &[DbVal::Int(17)],
-                |row| row.get_i64(0),
-            )?;
-            if v17_applied.is_none() {
-                tx.execute_batch(
-                    "CREATE TABLE IF NOT EXISTS workers (
-                        id TEXT PRIMARY KEY,
-                        owner TEXT NOT NULL,
-                        name TEXT NOT NULL,
-                        kind TEXT NOT NULL DEFAULT 'herdr',
-                        repos_json TEXT NOT NULL DEFAULT '[]',
-                        status TEXT NOT NULL DEFAULT 'online',
-                        last_seen_at BIGINT NOT NULL,
-                        created_at BIGINT NOT NULL,
-                        UNIQUE (owner, name)
-                    );",
-                )?;
-                tx.execute(
-                    "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
-                    &[DbVal::Int(17)],
-                )?;
-            }
-            let v18_applied = tx.query_opt(
-                "SELECT version FROM schema_migrations WHERE version = ?1",
-                &[DbVal::Int(18)],
-                |row| row.get_i64(0),
-            )?;
-            if v18_applied.is_none() {
-                tx.execute_batch(
-                    "ALTER TABLE milestones ADD COLUMN IF NOT EXISTS branch TEXT;
-                     ALTER TABLE milestones ADD COLUMN IF NOT EXISTS pr_url TEXT;
-                     ALTER TABLE milestones ADD COLUMN IF NOT EXISTS integration_status TEXT NOT NULL DEFAULT 'open';",
-                )?;
-                tx.execute(
-                    "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
-                    &[DbVal::Int(18)],
-                )?;
-            }
-            let v19_applied = tx.query_opt(
-                "SELECT version FROM schema_migrations WHERE version = ?1",
-                &[DbVal::Int(19)],
-                |row| row.get_i64(0),
-            )?;
-            if v19_applied.is_none() {
-                tx.execute_batch(
-                    "ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS milestone_id TEXT REFERENCES milestones(id) ON DELETE SET NULL;
-                     ALTER TABLE runs ADD COLUMN IF NOT EXISTS milestone_id TEXT REFERENCES milestones(id) ON DELETE SET NULL;",
-                )?;
-                tx.execute(
-                    "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
-                    &[DbVal::Int(19)],
-                )?;
-            }
-            let v20_applied = tx.query_opt(
-                "SELECT version FROM schema_migrations WHERE version = ?1",
-                &[DbVal::Int(20)],
-                |row| row.get_i64(0),
-            )?;
-            if v20_applied.is_none() {
-                tx.execute_batch(
-                    "ALTER TABLE workflows ADD COLUMN IF NOT EXISTS version BIGINT NOT NULL DEFAULT 1;
-                     ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS workflow_version BIGINT NOT NULL DEFAULT 1;
-                     CREATE TABLE IF NOT EXISTS workflow_revisions (
-                         id TEXT PRIMARY KEY,
-                         workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
-                         version BIGINT NOT NULL,
-                         snapshot_json TEXT NOT NULL,
-                         created_by TEXT NOT NULL,
-                         created_at BIGINT NOT NULL,
-                         UNIQUE (workflow_id, version)
-                     );",
-                )?;
-                tx.execute(
-                    "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
-                    &[DbVal::Int(20)],
-                )?;
-            }
-            let v21_applied = tx.query_opt(
-                "SELECT version FROM schema_migrations WHERE version = ?1",
-                &[DbVal::Int(21)],
-                |row| row.get_i64(0),
-            )?;
-            if v21_applied.is_none() {
-                tx.execute_batch(
-                    "ALTER TABLE agent_types ADD COLUMN IF NOT EXISTS acp_args_json TEXT NOT NULL DEFAULT '[]';
-                     UPDATE agent_types SET acp_args_json = '[\"--mode=acp\"]' WHERE id = 'omp' AND acp_args_json = '[]';
-                     UPDATE agent_types SET acp_args_json = '[\"acp\"]' WHERE id = 'agy' AND acp_args_json = '[]';",
-                )?;
-                tx.execute(
-                    "INSERT INTO schema_migrations (version) VALUES (?1) ON CONFLICT (version) DO NOTHING",
-                    &[DbVal::Int(21)],
+                    &[DbVal::Int(1)],
                 )?;
             }
             Ok::<(), DbError>(())

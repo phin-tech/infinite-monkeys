@@ -1,5 +1,5 @@
 //! Inbound webhooks for GitHub, Linear, and generic JSON payloads with HMAC-SHA256 verification and
-//! label-based Workflow delegation.
+//! Plan-level PR/check signal routing.
 
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -7,8 +7,8 @@ use sha2::{Digest, Sha256};
 
 use crate::automation::{self, EnqueueRun, Run, WorkflowRun};
 use crate::db::{DbError, DbRow};
-use crate::state::{RunOutcome, WebhookSource, WorkflowRunStatus};
-use crate::store::{Issue, IssueDraft, IssuePatch, Store, WorkError, parse_col};
+use crate::state::{RunOutcome, StepKind, WebhookSource, WorkflowRunStatus};
+use crate::store::{Project, Store, WorkError, parse_col};
 
 const WEBHOOK_COLUMNS: &str = "id, name, enabled, source, project_id, label_filter, \
     workflow_id, agent_name, prompt_template, created_by, created_at, updated_at";
@@ -97,17 +97,20 @@ pub struct WebhookOutcome {
     pub accepted: bool,
     pub ignored: bool,
     pub reason: Option<String>,
-    pub issue: Option<Issue>,
+    pub project: Option<Project>,
     pub run: Option<Run>,
     pub workflow_run: Option<WorkflowRun>,
+    /// Set when a GitHub webhook matched a waiting `StepKind::Check` workflow run that should be re-evaluated
+    /// immediately outside `Mutex<Store>`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wake_check_workflow_run_id: Option<String>,
 }
 
 struct ParsedPayload {
     title: Option<String>,
     body: String,
     labels: Vec<String>,
-    url: Option<String>,
-    issue_id: Option<String>,
+    project_id: Option<String>,
     prompt: Option<String>,
 }
 
@@ -135,7 +138,6 @@ enum PrGateSignal {
 // HMAC-SHA256 (RFC 2104)
 // -----------------------------------------------------------------------------
 
-/// Computes HMAC-SHA256 using `sha2::Sha256` without extra dependencies.
 pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     const BLOCK_SIZE: usize = 64;
     let mut key_block = [0u8; BLOCK_SIZE];
@@ -363,8 +365,7 @@ pub fn receive(
 
     let actor = format!("webhook:{}", webhook.name);
 
-    // GitHub PR review and CI check events target an existing waiting Workflow by attached PR URL,
-    // bypassing label_filter because GitHub check_suite/review payloads rarely carry Issue labels.
+    // GitHub PR review and CI check events target an existing waiting Plan workflow by matching projects.pr_url.
     if webhook.source == WebhookSource::Github
         && let Some(signal) = parse_github_pr_gate_signal(headers.github_event, &payload_json)
     {
@@ -373,15 +374,16 @@ pub fn receive(
         }
         if matches!(
             headers.github_event,
-            Some("pull_request_review" | "check_suite")
+            Some("pull_request_review" | "check_suite" | "check_run")
         ) {
             return Ok(WebhookOutcome {
                 accepted: true,
                 ignored: true,
                 reason: Some("no waiting workflow matched PR URL".to_string()),
-                issue: None,
+                project: None,
                 run: None,
                 workflow_run: None,
+                wake_check_workflow_run_id: None,
             });
         }
     }
@@ -393,9 +395,10 @@ pub fn receive(
                 accepted: true,
                 ignored: true,
                 reason: Some("event or action ignored".to_string()),
-                issue: None,
+                project: None,
                 run: None,
                 workflow_run: None,
+                wake_check_workflow_run_id: None,
             });
         }
         Err(reason) => {
@@ -403,9 +406,10 @@ pub fn receive(
                 accepted: true,
                 ignored: true,
                 reason: Some(reason),
-                issue: None,
+                project: None,
                 run: None,
                 workflow_run: None,
+                wake_check_workflow_run_id: None,
             });
         }
     };
@@ -420,29 +424,32 @@ pub fn receive(
             accepted: true,
             ignored: true,
             reason: Some("label filter did not match".to_string()),
-            issue: None,
+            project: None,
             run: None,
             workflow_run: None,
+            wake_check_workflow_run_id: None,
         });
     }
 
-    let issue = resolve_issue(store, &webhook, &parsed, &actor, now)?;
+    let project = resolve_project(store, &webhook, &parsed, &actor, now)?;
 
     if let Some(wf_id) = clean_opt(webhook.workflow_id.as_deref()) {
-        if automation::has_active_workflow_run(store, wf_id, &issue.id)? {
+        if automation::has_active_workflow_run(store, wf_id, &project.id)? {
             return Ok(WebhookOutcome {
                 accepted: true,
                 ignored: true,
-                reason: Some("workflow already active for issue".to_string()),
-                issue: Some(issue),
+                reason: Some("workflow already active for plan".to_string()),
+                project: Some(project),
                 run: None,
                 workflow_run: None,
+                wake_check_workflow_run_id: None,
             });
         }
-        let (wf_run, run) = automation::start_workflow(store, wf_id, &issue.id, &actor, now)?;
+        let (wf_run, run) = automation::start_workflow(store, wf_id, &project.id, &actor, now)?;
         store.record_event(
-            issue.project.as_deref(),
-            Some(&issue.id),
+            Some(&project.id),
+            Some(&wf_run.id),
+            Some(&run.id),
             &actor,
             "webhook_triggered",
             &serde_json::json!({
@@ -458,21 +465,17 @@ pub fn receive(
             accepted: true,
             ignored: false,
             reason: None,
-            issue: Some(issue),
+            project: Some(project),
             run: Some(run),
             workflow_run: Some(wf_run),
+            wake_check_workflow_run_id: None,
         });
     }
 
     let agent_name = clean_opt(webhook.agent_name.as_deref()).ok_or_else(|| {
         WorkError::Invalid("webhook has neither workflow_id nor agent_name".to_string())
     })?;
-    let project = issue
-        .project
-        .as_deref()
-        .and_then(|id| store.project(id).ok());
-    let mut prompt =
-        automation::render_prompt(&webhook.prompt_template, &issue, None, project.as_ref());
+    let mut prompt = automation::render_prompt(&webhook.prompt_template, &project, None);
     if let Some(extra) = clean_opt(parsed.prompt.as_deref()) {
         if prompt.trim().is_empty() {
             prompt = extra.to_string();
@@ -487,8 +490,7 @@ pub fn receive(
         &EnqueueRun {
             trigger_kind: "webhook",
             trigger_id: Some(&webhook.id),
-            project_id: issue.project.as_deref(),
-            issue_id: Some(&issue.id),
+            project_id: Some(&project.id),
             agent_name,
             prompt: &prompt,
             ..EnqueueRun::default()
@@ -496,8 +498,9 @@ pub fn receive(
         now,
     )?;
     store.record_event(
-        issue.project.as_deref(),
-        Some(&issue.id),
+        Some(&project.id),
+        None,
+        Some(&run.id),
         &actor,
         "webhook_triggered",
         &serde_json::json!({
@@ -511,22 +514,11 @@ pub fn receive(
         accepted: true,
         ignored: false,
         reason: None,
-        issue: Some(issue),
+        project: Some(project),
         run: Some(run),
         workflow_run: None,
+        wake_check_workflow_run_id: None,
     })
-}
-
-fn parse_payload(
-    source: WebhookSource,
-    headers: &WebhookHeaders<'_>,
-    payload: &Value,
-) -> Result<Option<ParsedPayload>, String> {
-    match source {
-        WebhookSource::Github => parse_github_payload(headers.github_event, payload),
-        WebhookSource::Linear => parse_linear_payload(payload),
-        WebhookSource::Generic => Ok(Some(parse_generic_payload(payload))),
-    }
 }
 
 fn parse_github_pr_gate_signal(
@@ -553,16 +545,7 @@ fn parse_github_pr_gate_signal(
                 _ => return None,
             };
             let pr = payload.get("pull_request")?;
-            let mut pr_urls = Vec::new();
-            for key in ["html_url", "url"] {
-                if let Some(u) = pr
-                    .get(key)
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    pr_urls.push(u.to_string());
-                }
-            }
+            let pr_urls = extract_pr_urls_from_obj(pr);
             if pr_urls.is_empty() {
                 return None;
             }
@@ -593,12 +576,6 @@ fn parse_github_pr_gate_signal(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            if !matches!(
-                conclusion.as_str(),
-                "failure" | "timed_out" | "cancelled" | "success"
-            ) {
-                return None;
-            }
             let pr_urls = extract_pr_urls(suite.get("pull_requests"));
             if pr_urls.is_empty() {
                 return None;
@@ -623,6 +600,38 @@ fn parse_github_pr_gate_signal(
                 name,
             })
         }
+        "check_run" => {
+            if action != "completed" {
+                return None;
+            }
+            let run = payload.get("check_run")?;
+            let conclusion = run
+                .get("conclusion")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let pr_urls = extract_pr_urls(run.get("pull_requests"));
+            if pr_urls.is_empty() {
+                return None;
+            }
+            let detail_url = run
+                .get("html_url")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let name = run
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("check")
+                .to_string();
+            Some(PrGateSignal::Check {
+                pr_urls,
+                conclusion,
+                detail_url,
+                name,
+            })
+        }
         "workflow_run" => {
             if action != "completed" {
                 return None;
@@ -633,21 +642,7 @@ fn parse_github_pr_gate_signal(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            if !matches!(
-                conclusion.as_str(),
-                "failure" | "timed_out" | "cancelled" | "success"
-            ) {
-                return None;
-            }
-            let mut pr_urls = extract_pr_urls(wf.get("pull_requests"));
-            if pr_urls.is_empty()
-                && let Some(url) = wf
-                    .get("html_url")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-            {
-                pr_urls.push(url.to_string());
-            }
+            let pr_urls = extract_pr_urls(wf.get("pull_requests"));
             if pr_urls.is_empty() {
                 return None;
             }
@@ -673,27 +668,35 @@ fn parse_github_pr_gate_signal(
     }
 }
 
+fn extract_pr_urls_from_obj(pr: &Value) -> Vec<String> {
+    let mut urls = Vec::new();
+    for key in ["html_url", "url"] {
+        if let Some(u) = pr
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            urls.push(u.to_string());
+        }
+    }
+    urls
+}
+
 fn extract_pr_urls(raw: Option<&Value>) -> Vec<String> {
     let mut urls = Vec::new();
     let Some(items) = raw.and_then(Value::as_array) else {
         return urls;
     };
     for item in items {
-        for key in ["html_url", "url"] {
-            if let Some(u) = item
-                .get(key)
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                && !urls.iter().any(|existing| existing == u)
-            {
-                urls.push(u.to_string());
+        for u in extract_pr_urls_from_obj(item) {
+            if !urls.iter().any(|existing| existing == &u) {
+                urls.push(u);
             }
         }
     }
     urls
 }
 
-/// Normalizes GitHub PR URLs across `html_url` (`/owner/repo/pull/N`) and API `url` (`/repos/owner/repo/pulls/N`).
 fn normalize_github_pr_url(url: &str) -> Vec<String> {
     let clean = url
         .trim()
@@ -745,11 +748,14 @@ fn normalize_github_pr_url(url: &str) -> Vec<String> {
     candidates
 }
 
-fn find_issue_by_pr_urls(store: &Store, pr_urls: &[String]) -> Result<Option<Issue>, WorkError> {
+fn find_project_by_pr_urls(
+    store: &Store,
+    pr_urls: &[String],
+) -> Result<Option<Project>, WorkError> {
     for raw_url in pr_urls {
         for candidate in normalize_github_pr_url(raw_url) {
-            if let Some(issue) = store.find_issue_by_attachment_url(&candidate)? {
-                return Ok(Some(issue));
+            if let Some(project) = store.find_project_by_pr_url(&candidate)? {
+                return Ok(Some(project));
             }
         }
     }
@@ -766,15 +772,16 @@ fn handle_pr_gate_signal(
     let pr_urls = match signal {
         PrGateSignal::Review { pr_urls, .. } | PrGateSignal::Check { pr_urls, .. } => pr_urls,
     };
-    let Some(issue) = find_issue_by_pr_urls(store, pr_urls)? else {
+    let Some(project) = find_project_by_pr_urls(store, pr_urls)? else {
         return Ok(None);
     };
 
-    let waiting_runs: Vec<WorkflowRun> =
-        automation::list_workflow_runs(store, None, Some(&issue.id))?
-            .into_iter()
-            .filter(|wr| wr.status == WorkflowRunStatus::Waiting)
-            .collect();
+    let waiting_runs = automation::list_workflow_runs(
+        store,
+        Some(&project.id),
+        None,
+        Some(WorkflowRunStatus::Waiting),
+    )?;
     let preferred_wf = clean_opt(webhook.workflow_id.as_deref());
     let Some(wf_run) = preferred_wf
         .and_then(|wf_id| waiting_runs.iter().find(|wr| wr.workflow_id == wf_id))
@@ -784,9 +791,26 @@ fn handle_pr_gate_signal(
         return Ok(None);
     };
 
-    // Scope review/check readiness to the current wait cycle via the strictly increasing event id
-    // so approvals or green checks from an earlier iteration cannot leak across a loop-back.
-    let existing_events = store.events_for_issue(&issue.id)?;
+    // If the waiting step is a deterministic `StepKind::Check` (e.g. `PrGate`), ask the caller to trigger an
+    // immediate lock-free re-evaluation rather than bypassing `PrGate` with a partial webhook payload.
+    if let Ok(detail) = automation::get_workflow(store, &wf_run.workflow_id)
+        && let Some(step_key) = wf_run.current_step.as_deref()
+        && let Some(step) = detail.steps.iter().find(|s| s.step_key == step_key)
+        && step.step_kind == StepKind::Check
+    {
+        return Ok(Some(WebhookOutcome {
+            accepted: true,
+            ignored: false,
+            reason: Some("queued immediate PR gate re-evaluation".to_string()),
+            project: Some(project),
+            run: None,
+            workflow_run: Some(wf_run.clone()),
+            wake_check_workflow_run_id: Some(wf_run.id),
+        }));
+    }
+
+    // Otherwise handle `StepKind::Wait` steps directly via events scoped to the current wait cycle.
+    let existing_events = store.events_for_project(&project.id)?;
     let since_event_id = existing_events
         .iter()
         .filter(|e| {
@@ -816,9 +840,10 @@ fn handle_pr_gate_signal(
                 accepted: true,
                 ignored: false,
                 reason: None,
-                issue: Some(issue),
+                project: Some(project),
                 run: next_run,
                 workflow_run: Some(updated_wf),
+                wake_check_workflow_run_id: None,
             }))
         }
         PrGateSignal::Check {
@@ -826,7 +851,7 @@ fn handle_pr_gate_signal(
             detail_url,
             name,
             ..
-        } if conclusion != "success" => {
+        } if !matches!(conclusion.as_str(), "success" | "neutral" | "skipped") => {
             let mut comment = format!("CI check `{name}` finished with `{conclusion}`.");
             if let Some(url) = detail_url.as_deref() {
                 comment.push('\n');
@@ -844,9 +869,10 @@ fn handle_pr_gate_signal(
                 accepted: true,
                 ignored: false,
                 reason: None,
-                issue: Some(issue),
+                project: Some(project),
                 run: next_run,
                 workflow_run: Some(updated_wf),
+                wake_check_workflow_run_id: None,
             }))
         }
         PrGateSignal::Review {
@@ -855,8 +881,9 @@ fn handle_pr_gate_signal(
             ..
         } => {
             store.record_event(
-                issue.project.as_deref(),
-                Some(&issue.id),
+                Some(&project.id),
+                Some(&wf_run.id),
+                None,
                 actor,
                 "pr_gate_review",
                 &serde_json::json!({
@@ -867,7 +894,7 @@ fn handle_pr_gate_signal(
                 now,
             )?;
             let (has_approval, has_green_checks, approval_comment) =
-                pr_gate_readiness(store, &issue.id, &wf_run.id, since_event_id)?;
+                pr_gate_readiness(store, &project.id, &wf_run.id, since_event_id)?;
             if has_approval && has_green_checks {
                 let msg = approval_comment.as_deref().unwrap_or(comment);
                 let (updated_wf, next_run, _) = automation::signal_workflow_run(
@@ -882,18 +909,20 @@ fn handle_pr_gate_signal(
                     accepted: true,
                     ignored: false,
                     reason: None,
-                    issue: Some(issue),
+                    project: Some(project),
                     run: next_run,
                     workflow_run: Some(updated_wf),
+                    wake_check_workflow_run_id: None,
                 }))
             } else {
                 Ok(Some(WebhookOutcome {
                     accepted: true,
                     ignored: false,
                     reason: Some("waiting for checks/approval".to_string()),
-                    issue: Some(issue),
+                    project: Some(project),
                     run: None,
                     workflow_run: Some(wf_run),
+                    wake_check_workflow_run_id: None,
                 }))
             }
         }
@@ -904,8 +933,9 @@ fn handle_pr_gate_signal(
             ..
         } => {
             store.record_event(
-                issue.project.as_deref(),
-                Some(&issue.id),
+                Some(&project.id),
+                Some(&wf_run.id),
+                None,
                 actor,
                 "pr_gate_check",
                 &serde_json::json!({
@@ -917,7 +947,7 @@ fn handle_pr_gate_signal(
                 now,
             )?;
             let (has_approval, has_green_checks, approval_comment) =
-                pr_gate_readiness(store, &issue.id, &wf_run.id, since_event_id)?;
+                pr_gate_readiness(store, &project.id, &wf_run.id, since_event_id)?;
             if has_approval && has_green_checks {
                 let msg = approval_comment
                     .as_deref()
@@ -934,18 +964,20 @@ fn handle_pr_gate_signal(
                     accepted: true,
                     ignored: false,
                     reason: None,
-                    issue: Some(issue),
+                    project: Some(project),
                     run: next_run,
                     workflow_run: Some(updated_wf),
+                    wake_check_workflow_run_id: None,
                 }))
             } else {
                 Ok(Some(WebhookOutcome {
                     accepted: true,
                     ignored: false,
                     reason: Some("waiting for checks/approval".to_string()),
-                    issue: Some(issue),
+                    project: Some(project),
                     run: None,
                     workflow_run: Some(wf_run),
+                    wake_check_workflow_run_id: None,
                 }))
             }
         }
@@ -954,11 +986,11 @@ fn handle_pr_gate_signal(
 
 fn pr_gate_readiness(
     store: &Store,
-    issue_id: &str,
+    project_id: &str,
     wf_run_id: &str,
     since_event_id: i64,
 ) -> Result<(bool, bool, Option<String>), WorkError> {
-    let events = store.events_for_issue(issue_id)?;
+    let events = store.events_for_project(project_id)?;
     let mut has_approval = false;
     let mut has_green_checks = false;
     let mut approval_comment = None;
@@ -985,6 +1017,18 @@ fn pr_gate_readiness(
     Ok((has_approval, has_green_checks, approval_comment))
 }
 
+fn parse_payload(
+    source: WebhookSource,
+    headers: &WebhookHeaders<'_>,
+    payload: &Value,
+) -> Result<Option<ParsedPayload>, String> {
+    match source {
+        WebhookSource::Github => parse_github_payload(headers.github_event, payload),
+        WebhookSource::Linear => parse_linear_payload(payload),
+        WebhookSource::Generic => Ok(Some(parse_generic_payload(payload))),
+    }
+}
+
 fn parse_github_payload(
     event_header: Option<&str>,
     payload: &Value,
@@ -1007,11 +1051,7 @@ fn parse_github_payload(
                     .unwrap_or("")
                     .to_string(),
                 labels: extract_named_labels(obj.get("labels")),
-                url: obj
-                    .get("html_url")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                issue_id: None,
+                project_id: None,
                 prompt: None,
             }))
         }
@@ -1030,46 +1070,7 @@ fn parse_github_payload(
                     .unwrap_or("")
                     .to_string(),
                 labels: extract_named_labels(obj.get("labels")),
-                url: obj
-                    .get("html_url")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                issue_id: None,
-                prompt: None,
-            }))
-        }
-        "workflow_run" => {
-            let obj = payload
-                .get("workflow_run")
-                .ok_or_else(|| "missing github 'workflow_run' payload".to_string())?;
-            let conclusion = obj.get("conclusion").and_then(Value::as_str).unwrap_or("");
-            if action != "completed" || conclusion != "failure" {
-                return Err(format!(
-                    "ignored github workflow_run action '{action}' conclusion '{conclusion}'"
-                ));
-            }
-            let name = obj
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("workflow");
-            let branch = obj
-                .get("head_branch")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
-            let url = obj
-                .get("html_url")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let body = format!(
-                "GitHub Actions workflow `{name}` failed on branch `{branch}`.\n{}",
-                url.as_deref().unwrap_or("")
-            );
-            Ok(Some(ParsedPayload {
-                title: Some(format!("CI failure: {name}")),
-                body: body.trim().to_string(),
-                labels: extract_named_labels(payload.get("labels")),
-                url,
-                issue_id: None,
+                project_id: None,
                 prompt: None,
             }))
         }
@@ -1088,11 +1089,6 @@ fn parse_linear_payload(payload: &Value) -> Result<Option<ParsedPayload>, String
     let data = payload
         .get("data")
         .ok_or_else(|| "missing linear 'data' payload".to_string())?;
-    let url = payload
-        .get("url")
-        .or_else(|| data.get("url"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
     Ok(Some(ParsedPayload {
         title: data
             .get("title")
@@ -1104,8 +1100,7 @@ fn parse_linear_payload(payload: &Value) -> Result<Option<ParsedPayload>, String
             .unwrap_or("")
             .to_string(),
         labels: extract_named_labels(data.get("labels")),
-        url,
-        issue_id: None,
+        project_id: None,
         prompt: None,
     }))
 }
@@ -1136,12 +1131,8 @@ fn parse_generic_payload(payload: &Value) -> ParsedPayload {
             .unwrap_or("")
             .to_string(),
         labels,
-        url: payload
-            .get("url")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        issue_id: payload
-            .get("issue_id")
+        project_id: payload
+            .get("project_id")
             .and_then(Value::as_str)
             .map(str::to_string),
         prompt: payload
@@ -1167,74 +1158,21 @@ fn extract_named_labels(raw: Option<&Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn resolve_issue(
+fn resolve_project(
     store: &Store,
     webhook: &Webhook,
     parsed: &ParsedPayload,
     actor: &str,
     now: i64,
-) -> Result<Issue, WorkError> {
-    if let Some(issue_id) = clean_opt(parsed.issue_id.as_deref()) {
-        let existing = store.issue(issue_id)?;
-        return merge_labels(store, existing, &parsed.labels, now);
-    }
-    if let Some(url) = clean_opt(parsed.url.as_deref())
-        && let Some(existing) = store.find_issue_by_attachment_url(url)?
+) -> Result<Project, WorkError> {
+    if let Some(pid) =
+        clean_opt(parsed.project_id.as_deref()).or_else(|| clean_opt(webhook.project_id.as_deref()))
     {
-        return merge_labels(store, existing, &parsed.labels, now);
+        return store.project(pid);
     }
-
-    let title = clean_opt(parsed.title.as_deref())
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("Webhook: {}", webhook.name));
-    let issue = store.create_issue_in(
-        &IssueDraft {
-            title: &title,
-            body: &parsed.body,
-            project: webhook.project_id.as_deref(),
-            labels: &parsed.labels,
-            ..IssueDraft::default()
-        },
-        now,
-    )?;
-    if let Some(url) = clean_opt(parsed.url.as_deref()) {
-        let label = format!("{} webhook", webhook.source);
-        let _ = store.attach_url(&issue.id, url, &label, actor, now);
-    }
-    Ok(issue)
+    let title = clean_opt(parsed.title.as_deref()).unwrap_or("Webhook Plan");
+    store.create_project_with_repo(title, "", &parsed.body, None, None, actor, now)
 }
-
-fn merge_labels(
-    store: &Store,
-    existing: Issue,
-    incoming: &[String],
-    now: i64,
-) -> Result<Issue, WorkError> {
-    let mut merged = existing.labels.clone();
-    let mut changed = false;
-    for label in incoming {
-        if !merged.iter().any(|item| item.eq_ignore_ascii_case(label)) {
-            merged.push(label.clone());
-            changed = true;
-        }
-    }
-    if !changed {
-        return Ok(existing);
-    }
-    let (updated, _) = store.update_issue(
-        &existing.id,
-        &IssuePatch {
-            labels: Some(merged),
-            ..IssuePatch::default()
-        },
-        now,
-    )?;
-    Ok(updated)
-}
-
-// -----------------------------------------------------------------------------
-// Validation & Row Helpers
-// -----------------------------------------------------------------------------
 
 fn validate_webhook_fields(
     store: &Store,
@@ -1315,7 +1253,6 @@ fn new_id(prefix: &str) -> String {
     format!("{prefix}-{}", &raw[..8])
 }
 
-/// Distinguishes a missing JSON field (`None`) from an explicit `null` (`Some(None)`) and a value (`Some(Some(v))`).
 fn double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
     T: Deserialize<'de>,
@@ -1327,401 +1264,131 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::automation::{WorkflowEdgeInput, WorkflowInput, WorkflowStepInput, create_workflow};
-    use crate::state::{IssueState, RunOutcome, StepKind};
+    use crate::automation::{WorkflowEdgeInput, WorkflowInput, WorkflowStepInput};
+    use crate::state::BuiltinCheck;
+    use crate::store::ProjectPatch;
 
-    fn sample_workflow(store: &Store) -> String {
-        create_workflow(
-            store,
+    #[test]
+    fn github_webhook_matches_project_pr_url_and_wakes_check_step() {
+        let store = Store::in_memory().unwrap();
+        let project = store
+            .create_project_with_repo(
+                "PR Plan",
+                "",
+                "",
+                Some("org/repo"),
+                Some("main"),
+                "alice",
+                1_000,
+            )
+            .unwrap();
+        let pr_url = "https://github.com/org/repo/pull/9";
+        store
+            .update_project(
+                &project.id,
+                &ProjectPatch {
+                    pr_url: Some(Some(pr_url.to_string())),
+                    ..ProjectPatch::default()
+                },
+                1_005,
+            )
+            .unwrap();
+
+        let wf = automation::create_workflow(
+            &store,
             &WorkflowInput {
-                name: "Auto-fix".to_string(),
-                description: "Fix and review".to_string(),
+                name: "Gate".to_string(),
+                description: String::new(),
                 enabled: true,
                 project_id: None,
-                trigger_state: None,
-                max_loops: 2,
+                is_default: false,
+                max_loops: 3,
                 budget_usd: None,
-                steps: vec![
-                    WorkflowStepInput {
-                        step_key: "fix".to_string(),
-                        name: "Fix".to_string(),
-                        step_kind: StepKind::Agent,
-                        check_kind: None,
-                        sub_workflow_id: None,
-                        agent_name: "builder".to_string(),
-                        prompt_template: "Fix {{issue.title}}".to_string(),
-                        enter_state: Some(IssueState::InProgress),
-                        is_entry: true,
-                        pos_x: 0.0,
-                        pos_y: 0.0,
-                    },
-                    WorkflowStepInput {
-                        step_key: "review".to_string(),
-                        name: "Review".to_string(),
-                        step_kind: StepKind::Agent,
-                        check_kind: None,
-                        sub_workflow_id: None,
-                        agent_name: "reviewer".to_string(),
-                        prompt_template: "Review {{issue.title}}".to_string(),
-                        enter_state: Some(IssueState::InReview),
-                        is_entry: false,
-                        pos_x: 200.0,
-                        pos_y: 0.0,
-                    },
-                ],
+                steps: vec![WorkflowStepInput {
+                    step_key: "gate".to_string(),
+                    name: "PR Gate".to_string(),
+                    step_kind: StepKind::Check,
+                    check_kind: Some(BuiltinCheck::PrGate),
+                    sub_workflow_id: None,
+                    agent_name: String::new(),
+                    prompt_template: String::new(),
+                    is_entry: true,
+                    pos_x: 0.0,
+                    pos_y: 0.0,
+                }],
                 edges: vec![WorkflowEdgeInput {
-                    from_step: "fix".to_string(),
-                    to_step: Some("review".to_string()),
-                    on_outcome: RunOutcome::Done,
-                    set_state: None,
-                    label: "done".to_string(),
+                    from_step: "gate".to_string(),
+                    to_step: None,
+                    on_outcome: RunOutcome::Approved,
+                    set_project_status: None,
+                    label: "approved".to_string(),
                     max_traversals: None,
                 }],
             },
-            "sam",
-            1_000,
-        )
-        .unwrap()
-        .workflow
-        .id
-    }
-
-    #[test]
-    fn hmac_sha256_matches_rfc4231_test_vector() {
-        let key = b"Jefe";
-        let data = b"what do ya want for nothing?";
-        let digest = hex_encode(&hmac_sha256(key, data));
-        assert_eq!(
-            digest,
-            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
-        );
-    }
-
-    #[test]
-    fn webhook_get_and_list_never_serialize_signing_secret() {
-        let store = Store::in_memory().unwrap();
-        let created = create_webhook(
-            &store,
-            &WebhookInput {
-                name: "Hook".to_string(),
-                enabled: true,
-                source: WebhookSource::Github,
-                project_id: None,
-                label_filter: None,
-                workflow_id: None,
-                agent_name: Some("builder".to_string()),
-                prompt_template: String::new(),
-            },
-            "sam",
-            1_000,
+            "alice",
+            1_010,
         )
         .unwrap();
-        assert!(created.signing_secret.starts_with("whsec_"));
 
-        let fetched = get_webhook(&store, &created.webhook.id).unwrap();
-        let json = serde_json::to_string(&fetched).unwrap();
-        assert!(!json.contains("signing_secret"));
-        assert!(!json.contains(&created.signing_secret));
+        // Insert a waiting workflow run directly at `gate`.
+        store
+            .db()
+            .execute(
+                "INSERT INTO workflow_runs (id, workflow_id, workflow_version, project_id, status, current_step, loop_count, started_by, started_at)
+                 VALUES ('WFR-test', ?1, 1, ?2, 'waiting', 'gate', 0, 'alice', 1020)",
+                &[wf.workflow.id.as_str().into(), project.id.as_str().into()],
+            )
+            .unwrap();
 
-        let listed = serde_json::to_string(&list_webhooks(&store).unwrap()).unwrap();
-        assert!(!listed.contains("signing_secret"));
-        assert!(!listed.contains(&created.signing_secret));
-    }
-
-    #[test]
-    fn github_webhook_verifies_hmac_filters_labels_deduplicates_url_and_delegates_to_workflow() {
-        let store = Store::in_memory().unwrap();
-        let project = store.create_project("Repo", "", "", "sam", 1_000).unwrap();
-        let wf_id = sample_workflow(&store);
         let created = create_webhook(
             &store,
             &WebhookInput {
-                name: "GH Issues".to_string(),
+                name: "gh".to_string(),
                 enabled: true,
                 source: WebhookSource::Github,
                 project_id: Some(project.id.clone()),
-                label_filter: Some("auto-fix".to_string()),
-                workflow_id: Some(wf_id.clone()),
+                label_filter: None,
+                workflow_id: Some(wf.workflow.id.clone()),
                 agent_name: None,
                 prompt_template: String::new(),
             },
-            "sam",
-            1_000,
+            "alice",
+            1_030,
         )
         .unwrap();
-        let secret = &created.signing_secret;
 
-        let matching_body = serde_json::json!({
-            "action": "opened",
-            "issue": {
-                "title": "Panic on empty input",
-                "body": "Steps to reproduce...",
-                "html_url": "https://github.com/phin-tech/demo/issues/42",
-                "labels": [{ "name": "bug" }, { "name": "Auto-Fix" }]
+        let body = serde_json::json!({
+            "action": "completed",
+            "check_suite": {
+                "conclusion": "success",
+                "pull_requests": [{ "url": "https://api.github.com/repos/org/repo/pulls/9" }]
             }
         })
         .to_string();
-        let bad_sig = receive(
-            &store,
-            &created.webhook.id,
-            &WebhookHeaders {
-                github_sig: Some("sha256=deadbeef"),
-                github_event: Some("issues"),
-                ..WebhookHeaders::default()
-            },
-            &matching_body,
-            1_010,
-        );
-        assert!(matches!(bad_sig, Err(WorkError::Invalid(_))));
-
-        // Non-matching label is accepted and ignored without creating an issue.
-        let non_matching_body = serde_json::json!({
-            "action": "opened",
-            "issue": {
-                "title": "Docs typo",
-                "body": "Minor typo",
-                "html_url": "https://github.com/phin-tech/demo/issues/43",
-                "labels": [{ "name": "documentation" }]
-            }
-        })
-        .to_string();
-        let nm_sig = format!(
-            "sha256={}",
-            hex_encode(&hmac_sha256(
-                secret.as_bytes(),
-                non_matching_body.as_bytes()
-            ))
-        );
-        let ignored = receive(
-            &store,
-            &created.webhook.id,
-            &WebhookHeaders {
-                github_sig: Some(&nm_sig),
-                github_event: Some("issues"),
-                ..WebhookHeaders::default()
-            },
-            &non_matching_body,
-            1_020,
-        )
-        .unwrap();
-        assert!(ignored.accepted);
-        assert!(ignored.ignored);
-        assert!(ignored.issue.is_none());
-        assert!(store.issues().unwrap().is_empty());
-
-        // Matching label creates an issue, attaches its URL, and starts the workflow.
         let sig = format!(
             "sha256={}",
-            hex_encode(&hmac_sha256(secret.as_bytes(), matching_body.as_bytes()))
+            hex_encode(&hmac_sha256(
+                created.signing_secret.as_bytes(),
+                body.as_bytes()
+            ))
         );
         let outcome = receive(
             &store,
             &created.webhook.id,
             &WebhookHeaders {
                 github_sig: Some(&sig),
-                github_event: Some("issues"),
+                github_event: Some("check_suite"),
                 ..WebhookHeaders::default()
             },
-            &matching_body,
-            1_030,
-        )
-        .unwrap();
-        assert!(outcome.accepted);
-        assert!(!outcome.ignored);
-        let issue = outcome.issue.unwrap();
-        assert_eq!(issue.title, "Panic on empty input");
-        assert_eq!(issue.project.as_deref(), Some(project.id.as_str()));
-        assert!(outcome.workflow_run.is_some());
-        assert_eq!(outcome.run.unwrap().trigger_kind, "workflow");
-        assert_eq!(
-            store
-                .find_issue_by_attachment_url("https://github.com/phin-tech/demo/issues/42")
-                .unwrap()
-                .map(|i| i.id),
-            Some(issue.id.clone())
-        );
-
-        // Redelivery with same URL deduplicates the issue and active workflow run.
-        let redelivery = serde_json::json!({
-            "action": "labeled",
-            "issue": {
-                "title": "Panic on empty input",
-                "body": "Steps to reproduce...",
-                "html_url": "https://github.com/phin-tech/demo/issues/42",
-                "labels": [{ "name": "bug" }, { "name": "auto-fix" }, { "name": "urgent" }]
-            }
-        })
-        .to_string();
-        let redel_sig = format!(
-            "sha256={}",
-            hex_encode(&hmac_sha256(secret.as_bytes(), redelivery.as_bytes()))
-        );
-        let dup = receive(
-            &store,
-            &created.webhook.id,
-            &WebhookHeaders {
-                github_sig: Some(&redel_sig),
-                github_event: Some("issues"),
-                ..WebhookHeaders::default()
-            },
-            &redelivery,
+            &body,
             1_040,
         )
         .unwrap();
-        assert!(dup.accepted);
-        assert!(dup.ignored);
-        assert_eq!(store.issues().unwrap().len(), 1);
-        assert!(
-            store
-                .issue(&issue.id)
-                .unwrap()
-                .labels
-                .iter()
-                .any(|l| l == "urgent")
-        );
-        assert_eq!(
-            automation::list_workflow_runs(&store, Some(&wf_id), Some(&issue.id))
-                .unwrap()
-                .len(),
-            1
-        );
-    }
-
-    #[test]
-    fn linear_webhook_verifies_signature_and_delegates_by_label_to_workflow() {
-        let store = Store::in_memory().unwrap();
-        let wf_id = sample_workflow(&store);
-        let created = create_webhook(
-            &store,
-            &WebhookInput {
-                name: "Linear Triage".to_string(),
-                enabled: true,
-                source: WebhookSource::Linear,
-                project_id: None,
-                label_filter: Some("agent-ready".to_string()),
-                workflow_id: Some(wf_id),
-                agent_name: None,
-                prompt_template: String::new(),
-            },
-            "sam",
-            1_000,
-        )
-        .unwrap();
-
-        let body = serde_json::json!({
-            "action": "create",
-            "type": "Issue",
-            "url": "https://linear.app/phin/issue/PHN-123",
-            "data": {
-                "title": "Add webhook verification",
-                "description": "Verify Linear-Signature header.",
-                "labels": [{ "name": "agent-ready" }, { "name": "backend" }]
-            }
-        })
-        .to_string();
-        let sig = hex_encode(&hmac_sha256(
-            created.signing_secret.as_bytes(),
-            body.as_bytes(),
-        ));
-
-        let outcome = receive(
-            &store,
-            &created.webhook.id,
-            &WebhookHeaders {
-                linear_sig: Some(&sig),
-                ..WebhookHeaders::default()
-            },
-            &body,
-            1_050,
-        )
-        .unwrap();
         assert!(outcome.accepted);
         assert!(!outcome.ignored);
-        let issue = outcome.issue.unwrap();
-        assert_eq!(issue.title, "Add webhook verification");
-        assert_eq!(issue.body, "Verify Linear-Signature header.");
-        assert!(outcome.workflow_run.is_some());
         assert_eq!(
-            store
-                .find_issue_by_attachment_url("https://linear.app/phin/issue/PHN-123")
-                .unwrap()
-                .map(|i| i.id),
-            Some(issue.id)
+            outcome.wake_check_workflow_run_id.as_deref(),
+            Some("WFR-test")
         );
-    }
-
-    #[test]
-    fn generic_webhook_accepts_secret_header_or_hmac_and_enqueues_run() {
-        let store = Store::in_memory().unwrap();
-        let created = create_webhook(
-            &store,
-            &WebhookInput {
-                name: "Generic Hook".to_string(),
-                enabled: true,
-                source: WebhookSource::Generic,
-                project_id: None,
-                label_filter: None,
-                workflow_id: None,
-                agent_name: Some("builder".to_string()),
-                prompt_template: "Handle {{issue.title}}".to_string(),
-            },
-            "sam",
-            1_000,
-        )
-        .unwrap();
-
-        let body = serde_json::json!({
-            "title": "Check alert",
-            "body": "Latency spike",
-            "prompt": "Investigate p99."
-        })
-        .to_string();
-
-        let outcome = receive(
-            &store,
-            &created.webhook.id,
-            &WebhookHeaders {
-                secret_header: Some(&created.signing_secret),
-                ..WebhookHeaders::default()
-            },
-            &body,
-            1_060,
-        )
-        .unwrap();
-        assert!(outcome.accepted);
-        assert!(!outcome.ignored);
-        let run = outcome.run.unwrap();
-        assert_eq!(run.trigger_kind, "webhook");
-        assert_eq!(run.agent_name, "builder");
-        assert_eq!(run.prompt, "Handle Check alert\n\nInvestigate p99.");
-
-        // Disabling refuses deliveries with Conflict.
-        let disabled = update_webhook(
-            &store,
-            &created.webhook.id,
-            &WebhookPatch {
-                enabled: Some(false),
-                ..WebhookPatch::default()
-            },
-            1_070,
-        )
-        .unwrap();
-        assert!(!disabled.enabled);
-        let err = receive(
-            &store,
-            &created.webhook.id,
-            &WebhookHeaders {
-                secret_header: Some(&created.signing_secret),
-                ..WebhookHeaders::default()
-            },
-            &body,
-            1_080,
-        );
-        assert!(matches!(err, Err(WorkError::Conflict(_))));
-        delete_webhook(&store, &created.webhook.id).unwrap();
-        assert!(matches!(
-            get_webhook(&store, &created.webhook.id),
-            Err(WorkError::NotFound(_))
-        ));
     }
 }

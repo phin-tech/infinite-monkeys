@@ -121,25 +121,25 @@ impl TestServer {
         post_json(&self.client, &self.base_url, path, token, payload)
     }
 
+    fn patch(&self, path: &str, token: Option<&str>, payload: &Value) -> (u16, Value) {
+        let url = format!("{}{path}", self.base_url);
+        let mut req = self.client.patch(&url);
+        if let Some(tok) = token {
+            req = req.header("Authorization", &format!("Bearer {tok}"));
+        }
+        let mut resp = req
+            .send_json(payload)
+            .unwrap_or_else(|e| panic!("PATCH {url} failed: {e}"));
+        let status = resp.status().as_u16();
+        let body: Value = resp
+            .body_mut()
+            .read_json()
+            .unwrap_or_else(|e| panic!("PATCH {url} invalid JSON (status {status}): {e}"));
+        (status, body)
+    }
+
     fn mcp(&self, token: &str, id: u64, method: &str, params: Value) -> Value {
-        let (status, body) = self.post(
-            "/mcp",
-            Some(token),
-            &json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "method": method,
-                "params": params,
-            }),
-        );
-        assert_eq!(status, 200, "MCP {method} HTTP status, body: {body}");
-        assert_eq!(body["jsonrpc"], "2.0");
-        assert_eq!(body["id"], id);
-        assert!(
-            body.get("error").is_none(),
-            "MCP {method} returned JSON-RPC error: {body}"
-        );
-        body["result"].clone()
+        mcp_call(&self.client, &self.base_url, token, id, method, params)
     }
 }
 
@@ -172,6 +172,36 @@ fn post_json(
         .read_json()
         .unwrap_or_else(|e| panic!("POST {url} invalid JSON (status {status}): {e}"));
     (status, body)
+}
+
+fn mcp_call(
+    client: &Agent,
+    base_url: &str,
+    token: &str,
+    id: u64,
+    method: &str,
+    params: Value,
+) -> Value {
+    let (status, body) = post_json(
+        client,
+        base_url,
+        "/mcp",
+        Some(token),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }),
+    );
+    assert_eq!(status, 200, "MCP {method} HTTP status, body: {body}");
+    assert_eq!(body["jsonrpc"], "2.0");
+    assert_eq!(body["id"], id);
+    assert!(
+        body.get("error").is_none(),
+        "MCP {method} returned JSON-RPC error: {body}"
+    );
+    body["result"].clone()
 }
 
 fn pick_free_port() -> u16 {
@@ -207,33 +237,20 @@ fn workers_long_poll_grab_runs_and_complete_a_multi_agent_workflow_loop() {
     assert_eq!(status, 200);
     assert_eq!(health, json!({ "ok": true }));
 
-    // Create a Project/Plan + Issue via POST /projects.
-    let (status, plan) = server.post(
+    // Create a Plan via POST /projects (returns the project directly).
+    let (status, project) = server.post(
         "/projects",
         Some(&server.admin_token),
         &json!({
             "name": "Workflow Loop E2E",
             "summary": "Verify live long-polling and loop-back over HTTP.",
-            "issues": [
-                {
-                    "ref": "target",
-                    "title": "Add nil guard in handler",
-                    "body": "Guard against nil input before dereferencing."
-                }
-            ]
+            "spec": "Guard against nil input before dereferencing."
         }),
     );
-    assert_eq!(status, 201, "create project: {plan}");
-    let project_id = plan["project"]["id"]
-        .as_str()
-        .expect("project id")
-        .to_string();
-    let issue_id = plan["refs"]["target"]
-        .as_str()
-        .expect("issue id")
-        .to_string();
+    assert_eq!(status, 201, "create project: {project}");
+    let project_id = project["id"].as_str().expect("project id").to_string();
 
-    // Create a 2-step Workflow: implement (builder) -> review (reviewer), with loop-back on changes_requested.
+    // Create a 2-step Plan Workflow: implement (builder) -> review (reviewer), with loop-back on changes_requested.
     let (status, workflow) = server.post(
         "/workflows",
         Some(&server.admin_token),
@@ -246,16 +263,14 @@ fn workers_long_poll_grab_runs_and_complete_a_multi_agent_workflow_loop() {
                     "step_key": "implement",
                     "name": "Implement",
                     "agent_name": "builder",
-                    "prompt_template": "Implement {{title}}",
-                    "enter_state": "in_progress",
+                    "prompt_template": "Implement {{project.name}}: {{project.spec}}",
                     "is_entry": true
                 },
                 {
                     "step_key": "review",
                     "name": "Review",
                     "agent_name": "reviewer",
-                    "prompt_template": "Review {{title}}",
-                    "enter_state": "in_review",
+                    "prompt_template": "Review {{project.name}}",
                     "is_entry": false
                 }
             ],
@@ -274,7 +289,7 @@ fn workers_long_poll_grab_runs_and_complete_a_multi_agent_workflow_loop() {
                     "from_step": "review",
                     "to_step": null,
                     "on_outcome": "approved",
-                    "set_state": "done"
+                    "set_project_status": "completed"
                 }
             ]
         }),
@@ -304,11 +319,11 @@ fn workers_long_poll_grab_runs_and_complete_a_multi_agent_workflow_loop() {
     // Give the long-poll request time to block on the server's Condvar.
     thread::sleep(Duration::from_millis(150));
 
-    // Start the workflow via the native workflow start endpoint.
+    // Start the workflow via the native Plan-centric workflow start endpoint.
     let (status, started_run) = server.post(
         &format!("/workflows/{wf_id}/start"),
         Some(&server.admin_token),
-        &json!({ "issue_id": issue_id }),
+        &json!({ "project_id": project_id }),
     );
     assert_eq!(status, 201, "start workflow: {started_run}");
     let wf_run_id = started_run["workflow_run"]["id"]
@@ -436,7 +451,7 @@ fn workers_long_poll_grab_runs_and_complete_a_multi_agent_workflow_loop() {
     assert_eq!(status, 200, "finish rev2: {rev2_done}");
     assert_eq!(rev2_done["workflow_run"]["status"], "completed");
 
-    // Verify final workflow run rollup and issue state over HTTP.
+    // Verify final workflow run rollup and Plan status over HTTP.
     let (status, detail) = server.get(
         &format!("/workflow-runs/{wf_run_id}"),
         Some(&server.admin_token),
@@ -460,9 +475,12 @@ fn workers_long_poll_grab_runs_and_complete_a_multi_agent_workflow_loop() {
         4
     );
 
-    let (status, issue) = server.get(&format!("/issues/{issue_id}"), Some(&server.admin_token));
-    assert_eq!(status, 200, "get issue: {issue}");
-    assert_eq!(issue["state"], "done");
+    let (status, proj_detail) = server.get(
+        &format!("/projects/{project_id}"),
+        Some(&server.admin_token),
+    );
+    assert_eq!(status, 200, "get project: {proj_detail}");
+    assert_eq!(proj_detail["project"]["status"], "completed");
 }
 
 #[test]
@@ -483,8 +501,9 @@ fn mcp_and_plan_lifecycle_work_over_live_http() {
     assert_eq!(init["serverInfo"]["name"], "infinite-monkeys");
     assert!(init["capabilities"]["tools"].is_object());
     assert!(init["capabilities"]["resources"].is_object());
+    assert!(init["capabilities"]["experimental"]["events"].is_object());
 
-    // create_plan with two dependent steps
+    // create_plan returns the Project directly in structuredContent.
     let created = server.mcp(
         &server.admin_token,
         2,
@@ -493,104 +512,147 @@ fn mcp_and_plan_lifecycle_work_over_live_http() {
             "name": "create_plan",
             "arguments": {
                 "name": "MCP Live Plan",
-                "summary": "Verify plan lifecycle through live MCP HTTP endpoint.",
-                "milestones": [{ "name": "Phase 1" }],
-                "issues": [
-                    {
-                        "ref": "step_a",
-                        "title": "Design API contract",
-                        "body": "- [ ] Write schema\n- [ ] Confirm status codes",
-                        "milestone": "Phase 1",
-                        "priority": 1
-                    },
-                    {
-                        "ref": "step_b",
-                        "title": "Implement endpoints",
-                        "body": "- [ ] Add routes",
-                        "milestone": "Phase 1",
-                        "priority": 2,
-                        "blocked_by": ["step_a"]
-                    }
-                ]
+                "summary": "Verify Plan lifecycle through live MCP HTTP endpoint.",
+                "spec": "# Contract\n\nInitial draft schema.",
+                "repo": "phin-tech/demo",
+                "default_branch": "main"
             }
         }),
     );
     assert_eq!(created["isError"], false, "create_plan: {created}");
-    let project_id = created["structuredContent"]["project"]["id"]
+    let project_id = created["structuredContent"]["id"]
         .as_str()
         .expect("project id")
         .to_string();
-    let step_a_id = created["structuredContent"]["refs"]["step_a"]
-        .as_str()
-        .expect("step_a id")
-        .to_string();
-    let step_b_id = created["structuredContent"]["refs"]["step_b"]
-        .as_str()
-        .expect("step_b id")
-        .to_string();
+
+    // submit_plan_spec advances to v2 with optimistic concurrency
+    let revised = server.mcp(
+        &server.builder_token,
+        3,
+        "tools/call",
+        json!({
+            "name": "submit_plan_spec",
+            "arguments": {
+                "project": project_id,
+                "base_spec_version": 1,
+                "spec": "# Contract\n\nRevised v2 schema with status codes.",
+                "note": "Clarified HTTP status codes"
+            }
+        }),
+    );
+    assert_eq!(revised["isError"], false, "submit_plan_spec: {revised}");
+    assert_eq!(revised["structuredContent"]["project"]["spec_version"], 2);
+
+    // get_plan_review returns unified diff from v1
+    let review_view = server.mcp(
+        &server.reviewer_token,
+        4,
+        "tools/call",
+        json!({
+            "name": "get_plan_review",
+            "arguments": {
+                "project": project_id,
+                "after_version": 1
+            }
+        }),
+    );
+    assert_eq!(
+        review_view["isError"], false,
+        "get_plan_review: {review_view}"
+    );
+    assert!(
+        review_view["structuredContent"]["spec_diff"]
+            .as_str()
+            .unwrap_or("")
+            .contains("+Revised v2 schema with status codes.")
+    );
 
     // approve_plan
     let approved = server.mcp(
         &server.reviewer_token,
-        3,
+        5,
         "tools/call",
         json!({
             "name": "approve_plan",
             "arguments": {
                 "project": project_id,
-                "approval_status": "approved",
+                "status": "approved",
                 "note": "Ready to execute"
             }
         }),
     );
     assert_eq!(approved["isError"], false, "approve_plan: {approved}");
-    assert_eq!(approved["structuredContent"]["approval_status"], "approved");
-
-    // next_step claims step_a
-    let next = server.mcp(
-        &server.builder_token,
-        4,
-        "tools/call",
-        json!({
-            "name": "next_step",
-            "arguments": {
-                "project": project_id,
-                "lease_seconds": 300
-            }
-        }),
+    assert_eq!(
+        approved["structuredContent"]["project"]["approval_status"],
+        "approved"
     );
-    assert_eq!(next["isError"], false, "next_step: {next}");
-    assert_eq!(next["structuredContent"]["issue"]["id"], step_a_id);
-    assert_eq!(next["structuredContent"]["issue"]["state"], "in_progress");
 
-    // complete_step ticks criteria, closes step_a, and reports step_b as newly_ready
-    let completed = server.mcp(
-        &server.builder_token,
-        5,
-        "tools/call",
-        json!({
-            "name": "complete_step",
-            "arguments": {
-                "issue": step_a_id,
-                "check_all": true,
-                "verification": "Schema reviewed and status codes confirmed"
-            }
-        }),
-    );
-    assert_eq!(completed["isError"], false, "complete_step: {completed}");
-    assert_eq!(completed["structuredContent"]["issue"]["state"], "done");
-    let newly_ready = completed["structuredContent"]["newly_ready"]
-        .as_array()
-        .expect("newly_ready array");
-    assert_eq!(newly_ready.len(), 1);
-    assert_eq!(newly_ready[0]["id"], step_b_id);
-
-    // resources/read returns rendered Markdown for monkeys://plan/{id}
-    let resource = server.mcp(
+    // comment_plan
+    let commented = server.mcp(
         &server.builder_token,
         6,
+        "tools/call",
+        json!({
+            "name": "comment_plan",
+            "arguments": {
+                "project": project_id,
+                "body": "Kicking off Plan build"
+            }
+        }),
+    );
+    assert_eq!(commented["isError"], false, "comment_plan: {commented}");
+    assert_eq!(
+        commented["structuredContent"]["body"],
+        "Kicking off Plan build"
+    );
+
+    // start_build seeds Default Plan Workflow and launches implement step
+    let started = server.mcp(
+        &server.builder_token,
+        7,
+        "tools/call",
+        json!({
+            "name": "start_build",
+            "arguments": {
+                "project": project_id
+            }
+        }),
+    );
+    assert_eq!(started["isError"], false, "start_build: {started}");
+    assert_eq!(started["structuredContent"]["already_active"], false);
+    assert_eq!(
+        started["structuredContent"]["workflow_run"]["project_id"],
+        project_id
+    );
+    assert_eq!(started["structuredContent"]["run"]["step_key"], "implement");
+
+    // list_workflow_runs filtered by project_id returns the active WorkflowRun
+    let wf_runs = server.mcp(
+        &server.admin_token,
+        8,
+        "tools/call",
+        json!({
+            "name": "list_workflow_runs",
+            "arguments": {
+                "project_id": project_id
+            }
+        }),
+    );
+    assert_eq!(wf_runs["isError"], false, "list_workflow_runs: {wf_runs}");
+    assert_eq!(
+        wf_runs["structuredContent"]
+            .as_array()
+            .expect("workflow_runs array")
+            .len(),
+        1
+    );
+
+    // resources/read returns rendered Markdown for monkeys://plans/{id}
+    let resource = server.mcp(
+        &server.builder_token,
+        9,
         "resources/read",
-        json!({ "uri": format!("monkeys://plan/{project_id}") }),
+        json!({ "uri": format!("monkeys://plans/{project_id}") }),
     );
     let contents = resource["contents"].as_array().expect("resource contents");
     assert_eq!(contents.len(), 1);
@@ -601,14 +663,216 @@ fn mcp_and_plan_lifecycle_work_over_live_http() {
         "got markdown:\n{markdown}"
     );
     assert!(
-        markdown.contains("Design API contract"),
+        markdown.contains("Revised v2 schema with status codes."),
         "got markdown:\n{markdown}"
     );
     assert!(
-        markdown.contains("Implement endpoints"),
+        markdown.contains("Kicking off Plan build"),
         "got markdown:\n{markdown}"
     );
-    assert!(markdown.contains("Phase 1"), "got markdown:\n{markdown}");
+}
+
+#[test]
+fn mcp_events_subscribe_wait_and_wakeup_timer_over_live_http() {
+    let server = TestServer::start();
+
+    let created = server.mcp(
+        &server.admin_token,
+        1,
+        "tools/call",
+        json!({
+            "name": "create_plan",
+            "arguments": {
+                "name": "MCP Events Live Plan",
+                "spec": "Verify live wait_for_event and set_wakeup_timer."
+            }
+        }),
+    );
+    assert_eq!(created["isError"], false, "create_plan: {created}");
+    let project_id = created["structuredContent"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+
+    // Subscribe to comment_created and timer_fired events for this Plan.
+    let sub = server.mcp(
+        &server.builder_token,
+        2,
+        "tools/call",
+        json!({
+            "name": "subscribe_events",
+            "arguments": {
+                "project_id": project_id,
+                "event_kinds": ["comment_created", "timer_fired"]
+            }
+        }),
+    );
+    assert_eq!(sub["isError"], false, "subscribe_events: {sub}");
+    let sub_id = sub["structuredContent"]["subscription_id"]
+        .as_str()
+        .expect("subscription_id")
+        .to_string();
+
+    // 1. Live wait_for_event blocks until comment_plan publishes a matching event.
+    let wait_client = server.client.clone();
+    let wait_base = server.base_url.clone();
+    let wait_token = server.builder_token.clone();
+    let wait_sub_id = sub_id.clone();
+    let wait_handle = thread::spawn(move || {
+        let started = Instant::now();
+        let res = mcp_call(
+            &wait_client,
+            &wait_base,
+            &wait_token,
+            3,
+            "tools/call",
+            json!({
+                "name": "wait_for_event",
+                "arguments": {
+                    "subscription_id": wait_sub_id,
+                    "timeout_seconds": 5
+                }
+            }),
+        );
+        (res, started.elapsed())
+    });
+    thread::sleep(Duration::from_millis(150));
+
+    let (status, posted) = server.post(
+        &format!("/projects/{project_id}/comments"),
+        Some(&server.reviewer_token),
+        &json!({ "body": "wake up subscriber" }),
+    );
+    assert_eq!(status, 201, "post comment: {posted}");
+
+    let (comment_wait, comment_elapsed) = wait_handle.join().expect("join comment wait thread");
+    assert_eq!(
+        comment_wait["isError"], false,
+        "wait_for_event comment: {comment_wait}"
+    );
+    assert!(
+        comment_elapsed < Duration::from_secs(3),
+        "wait_for_event took too long to wake on comment: {comment_elapsed:?}"
+    );
+    let sc = &comment_wait["structuredContent"];
+    assert_eq!(sc["timed_out"], false);
+    assert_eq!(sc["subscription_id"], sub_id);
+    let events = sc["events"].as_array().expect("events array");
+    assert_eq!(events.len(), 1, "expected 1 comment event: {sc}");
+    assert_eq!(events[0]["kind"], "comment_created");
+    assert_eq!(events[0]["project"], project_id);
+    let notifications = sc["notifications"].as_array().expect("notifications array");
+    assert_eq!(notifications.len(), 1);
+    assert_eq!(notifications[0]["method"], "notifications/monkeys/event");
+    assert_eq!(notifications[0]["params"]["subscription_id"], sub_id);
+    let cursor = sc["cursor"].as_i64().expect("cursor");
+
+    // 2. Live set_wakeup_timer (1s) wakes a waiting wait_for_event call.
+    let wait_client2 = server.client.clone();
+    let wait_base2 = server.base_url.clone();
+    let wait_token2 = server.builder_token.clone();
+    let wait_sub_id2 = sub_id.clone();
+    let timer_wait_handle = thread::spawn(move || {
+        let started = Instant::now();
+        let res = mcp_call(
+            &wait_client2,
+            &wait_base2,
+            &wait_token2,
+            4,
+            "tools/call",
+            json!({
+                "name": "wait_for_event",
+                "arguments": {
+                    "subscription_id": wait_sub_id2,
+                    "after_event_id": cursor,
+                    "timeout_seconds": 5
+                }
+            }),
+        );
+        (res, started.elapsed())
+    });
+    thread::sleep(Duration::from_millis(120));
+
+    let timer = server.mcp(
+        &server.builder_token,
+        5,
+        "tools/call",
+        json!({
+            "name": "set_wakeup_timer",
+            "arguments": {
+                "delay_seconds": 1,
+                "label": "nudge-test",
+                "project_id": project_id,
+                "payload": { "check": true }
+            }
+        }),
+    );
+    assert_eq!(timer["isError"], false, "set_wakeup_timer: {timer}");
+    assert_eq!(timer["structuredContent"]["fired"], false);
+    let timer_id = timer["structuredContent"]["timer_id"]
+        .as_str()
+        .expect("timer_id")
+        .to_string();
+
+    let (timer_wait, timer_elapsed) = timer_wait_handle.join().expect("join timer wait thread");
+    assert_eq!(
+        timer_wait["isError"], false,
+        "wait_for_event timer: {timer_wait}"
+    );
+    assert!(
+        timer_elapsed < Duration::from_secs(4),
+        "wait_for_event took too long to wake on timer: {timer_elapsed:?}"
+    );
+    let tsc = &timer_wait["structuredContent"];
+    assert_eq!(tsc["timed_out"], false);
+    let tevents = tsc["events"].as_array().expect("timer events array");
+    assert!(
+        tevents.iter().any(|e| {
+            e["kind"] == "timer_fired"
+                && e["detail"]["timer_id"] == timer_id
+                && e["detail"]["label"] == "nudge-test"
+                && e["detail"]["payload"]["check"] == true
+        }),
+        "expected timer_fired event matching {timer_id}: {tsc}"
+    );
+
+    // 3. Zero-delay timer fires immediately and returns event_id.
+    let instant_timer = server.mcp(
+        &server.builder_token,
+        6,
+        "tools/call",
+        json!({
+            "name": "set_wakeup_timer",
+            "arguments": {
+                "delay_seconds": 0,
+                "label": "instant",
+                "project_id": project_id
+            }
+        }),
+    );
+    assert_eq!(
+        instant_timer["isError"], false,
+        "instant timer: {instant_timer}"
+    );
+    assert_eq!(instant_timer["structuredContent"]["fired"], true);
+    assert!(
+        instant_timer["structuredContent"]["event_id"]
+            .as_i64()
+            .is_some()
+    );
+
+    // 4. Unsubscribe cleans up the subscription idempotently.
+    let unsub = server.mcp(
+        &server.builder_token,
+        7,
+        "tools/call",
+        json!({
+            "name": "unsubscribe_events",
+            "arguments": { "subscription_id": sub_id }
+        }),
+    );
+    assert_eq!(unsub["isError"], false, "unsubscribe_events: {unsub}");
+    assert_eq!(unsub["structuredContent"]["removed"], true);
 }
 
 fn run_cli(
@@ -675,28 +939,11 @@ fn agent_cli_commands_drive_plan_and_run_queue_against_live_server() {
     assert_eq!(me["agent"], "builder");
     assert_eq!(me["via"], "token");
 
-    // plan create reads JSON from stdin (`-`)
+    // plan create reads JSON from stdin (`-`) and returns the Project directly
     let plan_input = json!({
         "name": "CLI Live Plan",
-        "summary": "Drive plan commands over the monkeys CLI.",
-        "milestones": [{ "name": "Alpha" }],
-        "issues": [
-            {
-                "ref": "first",
-                "title": "Draft contract",
-                "body": "- [ ] Write schema\n- [ ] Check edge cases",
-                "milestone": "Alpha",
-                "priority": 1
-            },
-            {
-                "ref": "second",
-                "title": "Build handler",
-                "body": "- [ ] Wire route",
-                "milestone": "Alpha",
-                "priority": 2,
-                "blocked_by": ["first"]
-            }
-        ]
+        "summary": "Drive Plan commands over the monkeys CLI.",
+        "spec": "# Alpha\n\nWire route and check edge cases."
     })
     .to_string();
     let create_out = run_cli(
@@ -706,18 +953,24 @@ fn agent_cli_commands_drive_plan_and_run_queue_against_live_server() {
         Some(&plan_input),
     );
     let created: Value = serde_json::from_str(&create_out).expect("plan create JSON");
-    let project_id = created["project"]["id"]
-        .as_str()
-        .expect("project id")
-        .to_string();
-    let first_id = created["refs"]["first"]
-        .as_str()
-        .expect("first issue id")
-        .to_string();
-    let second_id = created["refs"]["second"]
-        .as_str()
-        .expect("second issue id")
-        .to_string();
+    let project_id = created["id"].as_str().expect("project id").to_string();
+
+    // plan update sets repo and default_branch
+    let update_out = run_cli(
+        &server,
+        Some(&server.admin_token),
+        &[
+            "plan",
+            "update",
+            &project_id,
+            "--repo",
+            "phin-tech/cli-demo",
+            "--json",
+        ],
+        None,
+    );
+    let updated: Value = serde_json::from_str(&update_out).expect("plan update JSON");
+    assert_eq!(updated["repo"], "phin-tech/cli-demo");
 
     // plan approve
     let approve_out = run_cli(
@@ -737,39 +990,35 @@ fn agent_cli_commands_drive_plan_and_run_queue_against_live_server() {
     assert_eq!(approved["approval_status"], "approved");
     assert_eq!(approved["approval_note"], "ship it");
 
-    // plan next claims the ready first issue
-    let next_out = run_cli(
-        &server,
-        Some(&server.builder_token),
-        &["plan", "next", &project_id, "--json"],
-        None,
-    );
-    let next: Value = serde_json::from_str(&next_out).expect("plan next JSON");
-    assert_eq!(next["issue"]["id"], first_id);
-    assert_eq!(next["issue"]["state"], "in_progress");
-
-    // issue complete checks all criteria, closes first, and reports second as newly_ready
-    let complete_out = run_cli(
+    // plan comment
+    let comment_out = run_cli(
         &server,
         Some(&server.builder_token),
         &[
-            "issue",
-            "complete",
-            &first_id,
-            "--check-all",
-            "--verification",
-            "all green",
+            "plan",
+            "comment",
+            &project_id,
+            "Ready",
+            "for",
+            "build",
             "--json",
         ],
         None,
     );
-    let completed: Value = serde_json::from_str(&complete_out).expect("issue complete JSON");
-    assert_eq!(completed["issue"]["state"], "done");
-    let newly_ready = completed["newly_ready"]
-        .as_array()
-        .expect("newly_ready array");
-    assert_eq!(newly_ready.len(), 1);
-    assert_eq!(newly_ready[0]["id"], second_id);
+    let commented: Value = serde_json::from_str(&comment_out).expect("plan comment JSON");
+    assert_eq!(commented["body"], "Ready for build");
+
+    // plan build launches Default Plan Workflow
+    let build_out = run_cli(
+        &server,
+        Some(&server.builder_token),
+        &["plan", "build", &project_id, "--json"],
+        None,
+    );
+    let built: Value = serde_json::from_str(&build_out).expect("plan build JSON");
+    assert_eq!(built["already_active"], false);
+    assert_eq!(built["workflow_run"]["project_id"], project_id);
+    assert_eq!(built["run"]["step_key"], "implement");
 
     // plan export prints raw Markdown without --json
     let markdown = run_cli(
@@ -783,12 +1032,12 @@ fn agent_cli_commands_drive_plan_and_run_queue_against_live_server() {
         "expected plan name in markdown:\n{markdown}"
     );
     assert!(
-        markdown.contains("Draft contract"),
-        "expected first issue in markdown:\n{markdown}"
+        markdown.contains("Wire route and check edge cases."),
+        "expected spec in markdown:\n{markdown}"
     );
     assert!(
-        markdown.contains("Build handler"),
-        "expected second issue in markdown:\n{markdown}"
+        markdown.contains("Ready for build"),
+        "expected comment in markdown:\n{markdown}"
     );
 }
 
@@ -830,15 +1079,11 @@ fn github_webhook_hmac_signature_and_label_filter_delegate_to_workflow_live() {
         "/projects",
         Some(&server.admin_token),
         &json!({
-            "name": "Webhook E2E",
-            "issues": []
+            "name": "Webhook E2E"
         }),
     );
     assert_eq!(status, 201, "create project: {project}");
-    let project_id = project["project"]["id"]
-        .as_str()
-        .expect("project id")
-        .to_string();
+    let project_id = project["id"].as_str().expect("project id").to_string();
 
     let (status, wf) = server.post(
         "/workflows",
@@ -852,8 +1097,7 @@ fn github_webhook_hmac_signature_and_label_filter_delegate_to_workflow_live() {
                     "step_key": "fix",
                     "name": "Fix",
                     "agent_name": "builder",
-                    "prompt_template": "Fix {{title}}",
-                    "enter_state": "in_progress",
+                    "prompt_template": "Fix {{project.name}}",
                     "is_entry": true
                 }
             ],
@@ -862,7 +1106,7 @@ fn github_webhook_hmac_signature_and_label_filter_delegate_to_workflow_live() {
                     "from_step": "fix",
                     "to_step": null,
                     "on_outcome": "done",
-                    "set_state": "done"
+                    "set_project_status": "completed"
                 }
             ]
         }),
@@ -950,7 +1194,7 @@ fn github_webhook_hmac_signature_and_label_filter_delegate_to_workflow_live() {
     assert_eq!(ignored_json["accepted"], true);
     assert_eq!(ignored_json["ignored"], true);
 
-    // Matching label creates an Issue, launches the Workflow, and wakes the long-polling worker.
+    // Matching label launches the Workflow on the Plan and wakes the long-polling worker.
     let matching_body = json!({
         "action": "opened",
         "issue": {
@@ -974,7 +1218,7 @@ fn github_webhook_hmac_signature_and_label_filter_delegate_to_workflow_live() {
     let ok_json: Value = ok_resp.body_mut().read_json().expect("ok json");
     assert_eq!(ok_json["accepted"], true);
     assert_eq!(ok_json["ignored"], false);
-    assert_eq!(ok_json["issue"]["title"], "Fix nil deref");
+    assert_eq!(ok_json["project"]["id"], project_id);
     assert_eq!(ok_json["workflow_run"]["workflow_id"], wf_id);
     assert_eq!(ok_json["run"]["trigger_kind"], "workflow");
 
@@ -992,16 +1236,16 @@ fn github_webhook_hmac_signature_and_label_filter_delegate_to_workflow_live() {
 fn github_pr_review_and_check_suite_drive_wait_gate_loop_live() {
     let server = TestServer::start();
 
-    let (status, issue) = server.post(
-        "/issues",
+    let (status, project) = server.post(
+        "/projects",
         Some(&server.admin_token),
         &json!({
-            "title": "Add PR gate loop",
-            "body": "Ship feature via autonomous PR gate."
+            "name": "Add PR gate loop",
+            "spec": "Ship feature via autonomous PR gate."
         }),
     );
-    assert_eq!(status, 201, "create issue: {issue}");
-    let issue_id = issue["id"].as_str().expect("issue id").to_string();
+    assert_eq!(status, 201, "create project: {project}");
+    let project_id = project["id"].as_str().expect("project id").to_string();
 
     let (status, wf) = server.post(
         "/workflows",
@@ -1015,8 +1259,7 @@ fn github_pr_review_and_check_suite_drive_wait_gate_loop_live() {
                     "name": "Implement",
                     "step_kind": "agent",
                     "agent_name": "builder",
-                    "prompt_template": "Implement {{issue.id}}",
-                    "enter_state": "in_progress",
+                    "prompt_template": "Implement {{project.id}}",
                     "is_entry": true
                 },
                 {
@@ -1025,7 +1268,6 @@ fn github_pr_review_and_check_suite_drive_wait_gate_loop_live() {
                     "step_kind": "wait",
                     "agent_name": "",
                     "prompt_template": "",
-                    "enter_state": "in_review",
                     "is_entry": false
                 }
             ],
@@ -1045,7 +1287,7 @@ fn github_pr_review_and_check_suite_drive_wait_gate_loop_live() {
                     "from_step": "wait-pr",
                     "to_step": null,
                     "on_outcome": "approved",
-                    "set_state": "done"
+                    "set_project_status": "completed"
                 }
             ]
         }),
@@ -1088,11 +1330,11 @@ fn github_pr_review_and_check_suite_drive_wait_gate_loop_live() {
         resp.body_mut().read_json().expect("webhook json")
     };
 
-    // Start workflow and attach PR URL during implement step.
+    // Start workflow and set PR URL directly on the Plan during implement step.
     let (status, started) = server.post(
         &format!("/workflows/{wf_id}/start"),
         Some(&server.admin_token),
-        &json!({ "issue_id": issue_id }),
+        &json!({ "project_id": project_id }),
     );
     assert_eq!(status, 201, "start workflow: {started}");
     let wf_run_id = started["workflow_run"]["id"]
@@ -1103,12 +1345,13 @@ fn github_pr_review_and_check_suite_drive_wait_gate_loop_live() {
     let pr_html_url = "https://github.com/phin-tech/infinite-monkeys/pull/42";
     let pr_api_url = "https://api.github.com/repos/phin-tech/infinite-monkeys/pulls/42";
 
-    let (status, attached) = server.post(
-        &format!("/issues/{issue_id}/attachments"),
+    let (status, patched) = server.patch(
+        &format!("/projects/{project_id}"),
         Some(&server.builder_token),
-        &json!({ "url": pr_html_url, "label": "PR #42" }),
+        &json!({ "pr_url": pr_html_url }),
     );
-    assert_eq!(status, 201, "attach PR url: {attached}");
+    assert_eq!(status, 200, "set project pr_url: {patched}");
+    assert_eq!(patched["pr_url"], pr_html_url);
 
     // Builder finishes first implement pass -> parks at wait-pr.
     let (status, run1) = server.post(
@@ -1170,7 +1413,7 @@ fn github_pr_review_and_check_suite_drive_wait_gate_loop_live() {
     assert_eq!(status, 200, "finish run 2: {fin2}");
     assert_eq!(fin2["workflow_run"]["status"], "waiting");
 
-    // Green check_suite using API PR URL matches html_url attachment and holds waiting for approval.
+    // Green check_suite using API PR URL matches projects.pr_url and holds waiting for approval.
     let check_ok = send_github(
         "check_suite",
         &json!({
@@ -1188,7 +1431,7 @@ fn github_pr_review_and_check_suite_drive_wait_gate_loop_live() {
     assert_eq!(check_ok["reason"], "waiting for checks/approval");
     assert_eq!(check_ok["workflow_run"]["status"], "waiting");
 
-    // Final approved review satisfies both gates -> completes workflow and moves Issue to done.
+    // Final approved review satisfies both gates -> completes workflow and moves Plan to completed.
     let approve = send_github(
         "pull_request_review",
         &json!({
@@ -1206,8 +1449,10 @@ fn github_pr_review_and_check_suite_drive_wait_gate_loop_live() {
     assert_eq!(approve["ignored"], false);
     assert_eq!(approve["workflow_run"]["status"], "completed");
 
-    let (status, final_issue) =
-        server.get(&format!("/issues/{issue_id}"), Some(&server.admin_token));
-    assert_eq!(status, 200, "get final issue: {final_issue}");
-    assert_eq!(final_issue["state"], "done");
+    let (status, final_proj) = server.get(
+        &format!("/projects/{project_id}"),
+        Some(&server.admin_token),
+    );
+    assert_eq!(status, 200, "get final project: {final_proj}");
+    assert_eq!(final_proj["project"]["status"], "completed");
 }

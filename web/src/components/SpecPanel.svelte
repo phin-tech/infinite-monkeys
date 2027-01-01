@@ -13,6 +13,7 @@
     SpecComment,
     SpecRevision,
     SubmitReviewCommentInput,
+    SwarmSliceInput,
   } from "../lib/types";
 
   type SpecMode = "read" | "edit" | "diff";
@@ -22,12 +23,14 @@
     project,
     mode = $bindable("read"),
     onProjectUpdated,
+    onLoadSwarmSlices,
     onOpenCommentCountChange,
     onSpecMetaChange,
   }: {
     project: Project;
     mode?: SpecMode;
     onProjectUpdated: () => Promise<void>;
+    onLoadSwarmSlices?: (slices: SwarmSliceInput[]) => void;
     onOpenCommentCountChange?: (count: number) => void;
     onSpecMetaChange?: (meta: {
       specVersion: number;
@@ -1155,6 +1158,7 @@
             );
             await onProjectUpdated();
           }}
+          {onLoadSwarmSlices}
           onConnectionChange={(connected) => (chatConnected = connected)}
         />
       </div>

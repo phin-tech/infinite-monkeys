@@ -1,19 +1,25 @@
-export type TabId = "plans" | "schedules" | "workflows" | "worker" | "settings";
+export type TabId =
+  | "plans"
+  | "schedules"
+  | "workflows"
+  | "runs"
+  | "worker"
+  | "settings";
 
 export interface RouteState {
   tab: TabId;
   projectId: string | null;
-  issueId: string | null;
   workflowId: string | null;
   workflowRunId: string | null;
+  runId?: string | null;
 }
 
 const EMPTY_ROUTE: RouteState = {
   tab: "plans",
   projectId: null,
-  issueId: null,
   workflowId: null,
   workflowRunId: null,
+  runId: null,
 };
 
 function decodeSegment(segment: string): string {
@@ -34,69 +40,69 @@ export function parseRoute(pathname: string): RouteState {
     return { ...EMPTY_ROUTE };
   }
   const segments = rest.split("/").filter(Boolean).map(decodeSegment);
-  const [section, first, second] = segments;
+  const [section, first] = segments;
 
   if (section === "plans") {
     return {
       tab: "plans",
       projectId: first ?? null,
-      issueId: second ?? null,
       workflowId: null,
       workflowRunId: null,
-    };
-  }
-  if (section === "issues" && first) {
-    return {
-      tab: "plans",
-      projectId: null,
-      issueId: first,
-      workflowId: null,
-      workflowRunId: null,
+      runId: null,
     };
   }
   if (section === "schedules") {
     return {
       tab: "schedules",
       projectId: null,
-      issueId: null,
       workflowId: null,
       workflowRunId: null,
+      runId: null,
     };
   }
   if (section === "workflows") {
     return {
       tab: "workflows",
       projectId: null,
-      issueId: null,
       workflowId: first ?? null,
       workflowRunId: null,
+      runId: null,
     };
   }
-  if (section === "runs" && first) {
+  if (section === "runs") {
+    if (first && first.startsWith("WFR-")) {
+      return {
+        tab: "workflows",
+        projectId: null,
+        workflowId: null,
+        workflowRunId: first,
+        runId: null,
+      };
+    }
     return {
-      tab: "workflows",
+      tab: "runs",
       projectId: null,
-      issueId: null,
       workflowId: null,
-      workflowRunId: first,
+      workflowRunId: null,
+      runId: first ?? null,
     };
   }
   if (section === "worker") {
     return {
       tab: "worker",
       projectId: null,
-      issueId: null,
       workflowId: null,
       workflowRunId: null,
+      runId: null,
     };
   }
   if (section === "settings") {
     return {
       tab: "settings",
       projectId: null,
-      issueId: null,
       workflowId: null,
       workflowRunId: null,
+      runId: null,
     };
   }
   return { ...EMPTY_ROUTE };
@@ -110,6 +116,11 @@ export function routePath(state: RouteState): string {
       return "/app/worker";
     case "settings":
       return "/app/settings";
+    case "runs":
+      if (state.runId) {
+        return `/app/runs/${encodeURIComponent(state.runId)}`;
+      }
+      return "/app/runs";
     case "workflows":
       if (state.workflowRunId) {
         return `/app/runs/${encodeURIComponent(state.workflowRunId)}`;
@@ -119,14 +130,8 @@ export function routePath(state: RouteState): string {
       }
       return "/app/workflows";
     case "plans":
-      if (state.projectId && state.issueId) {
-        return `/app/plans/${encodeURIComponent(state.projectId)}/${encodeURIComponent(state.issueId)}`;
-      }
       if (state.projectId) {
         return `/app/plans/${encodeURIComponent(state.projectId)}`;
-      }
-      if (state.issueId) {
-        return `/app/issues/${encodeURIComponent(state.issueId)}`;
       }
       return "/app/plans";
   }

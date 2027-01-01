@@ -361,13 +361,17 @@ export default class InfiniteMonkeysMod extends View {
         if (addr) {
           this.launchedByRunId[targetRun.id] = addr;
           this.lastLaunchedTerminal = addr;
-          if (targetRun.issue_id) {
+          if (targetRun.project_id) {
             await fetchJson(
-              `${base}/issues/${encodeURIComponent(targetRun.issue_id)}/comments`,
+              `${base}/projects/${encodeURIComponent(targetRun.project_id)}/comments`,
               {
                 method: "POST",
                 token: this.token,
-                body: { body: `Launched run ${targetRun.id} in Herdr terminal ${addr}.` },
+                body: {
+                  body: `Launched run ${targetRun.id} in Herdr terminal ${addr}.`,
+                  workflow_run_id: targetRun.workflow_run_id || null,
+                  run_id: targetRun.id,
+                },
               },
             ).catch(() => null);
           }

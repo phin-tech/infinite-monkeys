@@ -4,7 +4,8 @@
 //! - Never coupled to `monkeys serve` — communicates exclusively over HTTP.
 //! - Reads `GET /agent-types` and `GET /agent-profiles` (zero hardcoded CLI flags).
 //! - Fails loudly pointing to **Settings** when a profile or agent type is missing.
-//! - Auto-clones GitHub repos into isolated per-run git worktrees (`task/<issue>-<run>`).
+//! - Auto-clones GitHub repos into isolated worktrees keyed on `workflow_run_id` (falling back to `run_id`)
+//!   on `run.branch`, pushing changes with `--force-with-lease` on clean exit.
 //! - Caps concurrent subprocesses at `max_workers`, posts check-ins, and reports outcomes.
 
 use std::collections::{HashMap, HashSet};
@@ -37,10 +38,10 @@ pub struct WorkerConfig {
 
 struct ActiveJob {
     run_id: String,
-    issue_id: Option<String>,
-    step_key: Option<String>,
+    workflow_run_id: Option<String>,
+    branch: Option<String>,
     cwd: PathBuf,
-    default_branch: String,
+    is_git_repo: bool,
     child: Child,
     started_at: Instant,
     log_path: PathBuf,
@@ -69,6 +70,16 @@ pub fn resolve_profile<'a>(agent_name: &str, profiles: &'a [Value]) -> Result<&'
     }
     for p in profiles {
         if str_field(p, "agent").trim().to_ascii_lowercase() == needle {
+            return Ok(p);
+        }
+    }
+    for p in profiles {
+        if let Some(roles) = p.get("default_roles").and_then(Value::as_array)
+            && roles
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|role| role.trim().to_ascii_lowercase() == needle)
+        {
             return Ok(p);
         }
     }
@@ -185,11 +196,11 @@ pub fn parse_repo_mappings(entries: &[String]) -> Result<HashMap<String, PathBuf
     Ok(map)
 }
 
-/// Append concise progress check-in instructions when a run is linked to an issue.
+/// Append concise progress check-in instructions when a run is linked to a Plan (`project_id`).
 pub fn with_checkin_instructions(
     prompt: &str,
     server_url: &str,
-    issue_id: Option<&str>,
+    project_id: Option<&str>,
     run_id: &str,
 ) -> String {
     let base = server_url.trim_end_matches('/');
@@ -203,16 +214,16 @@ pub fn with_checkin_instructions(
          with branch/commit SHA and verification results.\n\
          - If you hit a blocker, missing tool/CLI, failed MCP server, permission denial, or warning that \
          needs human attention, call `flag_error` with `run_id: \"{run_id}\"`, `message`, `severity` \
-         (`\"warning\"` or `\"error\"`), `issue`/`project` when applicable, and `fail_run: true` to fail cleanly."
+         (`\"warning\"` or `\"error\"`), `project` when applicable, and `fail_run: true` to fail cleanly."
     );
-    let Some(issue_id) = issue_id.filter(|s| !s.is_empty()) else {
+    let Some(project_id) = project_id.filter(|s| !s.is_empty()) else {
         return format!("{prompt}\n\n{flag_section}");
     };
-    let url = format!("{base}/issues/{issue_id}/comments");
+    let url = format!("{base}/projects/{project_id}/comments");
     format!(
         "{prompt}\n\n\
          ## Progress Check-ins ({run_id})\n\
-         Post brief progress updates (after plan, major edits, and tests) to this task page:\n\
+         Post brief progress updates (after plan, major edits, and tests) to this Plan:\n\
          ```bash\n\
          curl -s -X POST {url} -H 'Content-Type: application/json' \
          -d '{{\"body\": \"[progress] <one-line update>\"}}'\n\
@@ -221,14 +232,21 @@ pub fn with_checkin_instructions(
     )
 }
 
-/// Return oldest queued run matching a configured server profile.
+/// Return oldest queued run matching a configured server profile whose
+/// `workflow_run_id` does not already have an active child process on this worker.
 pub fn pick_claimable_run<'a>(
     queued_runs: &'a [Value],
     profiles: &[Value],
+    active_workflow_runs: &HashSet<String>,
     warned_unknown: &mut HashSet<String>,
 ) -> Option<&'a Value> {
     for run in queued_runs.iter().rev() {
         let run_id = str_field(run, "id");
+        if let Some(wf_id) = opt_str_field(run, "workflow_run_id")
+            && active_workflow_runs.contains(wf_id)
+        {
+            continue;
+        }
         let agent_name = str_field(run, "agent_name");
         match resolve_profile(agent_name, profiles) {
             Ok(_) => return Some(run),
@@ -259,54 +277,108 @@ fn resolve_local_repo_path(repo: &str) -> Option<PathBuf> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn remove_stale_branch_worktrees(repo_path: &Path, worktrees_root: &Path, branch: &str) {
+    let Ok(out) = Command::new("git")
+        .arg("-C")
+        .arg(repo_path)
+        .args(["worktree", "list", "--porcelain"])
+        .output()
+    else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let target_ref = format!("refs/heads/{branch}");
+    let root_canon =
+        fs::canonicalize(worktrees_root).unwrap_or_else(|_| worktrees_root.to_path_buf());
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut cur_path: Option<PathBuf> = None;
+    let mut cur_branch: Option<String> = None;
+
+    let check_and_remove = |path: Option<PathBuf>, br: Option<String>| {
+        if let (Some(p), Some(b)) = (path, br)
+            && b == target_ref
+        {
+            let p_canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            if p_canon.starts_with(&root_canon) {
+                let _ = Command::new("git")
+                    .arg("-C")
+                    .arg(repo_path)
+                    .args(["worktree", "remove", "--force"])
+                    .arg(&p)
+                    .output();
+            }
+        }
+    };
+
+    for line in text.lines() {
+        if let Some(p) = line.strip_prefix("worktree ") {
+            check_and_remove(cur_path.take(), cur_branch.take());
+            cur_path = Some(PathBuf::from(p.trim()));
+        } else if let Some(b) = line.strip_prefix("branch ") {
+            cur_branch = Some(b.trim().to_string());
+        } else if line.trim().is_empty() {
+            check_and_remove(cur_path.take(), cur_branch.take());
+        }
+    }
+    check_and_remove(cur_path, cur_branch);
+}
+
 fn ensure_workspace(
     repo: Option<&str>,
     default_branch: &str,
-    run_id: &str,
-    issue_id: Option<&str>,
+    worktree_key: &str,
+    branch: &str,
     repo_map: &HashMap<String, PathBuf>,
     workspace_dir: &Path,
     default_cwd: &Path,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, bool)> {
     let Some(repo) = repo.filter(|s| !s.trim().is_empty()) else {
-        return Ok(default_cwd.to_path_buf());
+        return Ok((default_cwd.to_path_buf(), false));
     };
+    let worktree_dir = workspace_dir.join("worktrees").join(worktree_key);
+    if let Some(parent) = worktree_dir.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
     if let Some(local_path) = resolve_local_repo_path(repo) {
         if !local_path.join(".git").exists() {
-            return Ok(local_path);
+            return Ok((local_path, false));
         }
-        let branch = match issue_id {
-            Some(iss) => format!("task/{iss}-{run_id}"),
-            None => format!("run/{run_id}"),
-        };
-        let worktree_dir = workspace_dir.join("worktrees").join(run_id);
-        if let Some(parent) = worktree_dir.parent() {
-            fs::create_dir_all(parent)?;
+        if worktree_dir.join(".git").exists() {
+            return Ok((worktree_dir, true));
         }
-        if worktree_dir.is_dir() {
-            let _ = Command::new("git")
-                .arg("-C")
-                .arg(&local_path)
-                .args(["worktree", "remove", "--force"])
-                .arg(&worktree_dir)
-                .status();
-        }
-        let status = Command::new("git")
+        let worktrees_root = workspace_dir.join("worktrees");
+        remove_stale_branch_worktrees(&local_path, &worktrees_root, branch);
+        let out = Command::new("git")
             .arg("-C")
             .arg(&local_path)
-            .args(["worktree", "add", "-B", &branch])
+            .args(["worktree", "add", "-B", branch])
             .arg(&worktree_dir)
             .arg("HEAD")
-            .status()
+            .output()
             .context("failed to run git worktree add for local repo")?;
-        if !status.success() {
-            bail!("git worktree add for local repo exited with {status}");
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            bail!(
+                "git worktree add for local repo exited with {}{}",
+                out.status,
+                if stderr.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {stderr}")
+                }
+            );
         }
-        return Ok(worktree_dir);
+        return Ok((worktree_dir, true));
     }
+
     let slug = normalize_repo_slug(repo);
     if let Some(mapped) = repo_map.get(&slug) {
-        return Ok(mapped.clone());
+        let is_git = mapped.join(".git").exists();
+        return Ok((mapped.clone(), is_git));
     }
 
     let cache_dir = workspace_dir.join("repos").join(slug.replace('/', "__"));
@@ -327,43 +399,102 @@ fn ensure_workspace(
         let status = Command::new("git")
             .arg("-C")
             .arg(&cache_dir)
-            .args(["fetch", "origin", default_branch])
+            .args(["fetch", "origin", "--prune"])
             .status()
             .context("failed to run git fetch")?;
         if !status.success() {
-            bail!("git fetch origin {default_branch} exited with {status}");
+            bail!("git fetch origin exited with {status}");
         }
     }
 
-    let branch = match issue_id {
-        Some(iss) => format!("task/{iss}-{run_id}"),
-        None => format!("run/{run_id}"),
-    };
-    let worktree_dir = workspace_dir.join("worktrees").join(run_id);
-    if let Some(parent) = worktree_dir.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    if worktree_dir.is_dir() {
+    if worktree_dir.join(".git").exists() {
         let _ = Command::new("git")
             .arg("-C")
-            .arg(&cache_dir)
-            .args(["worktree", "remove", "--force"])
             .arg(&worktree_dir)
+            .args(["checkout", branch])
             .status();
+        return Ok((worktree_dir, true));
     }
-    let origin_ref = format!("origin/{default_branch}");
+
+    let remote_branch_exists = Command::new("git")
+        .arg("-C")
+        .arg(&cache_dir)
+        .args(["rev-parse", "--verify", &format!("origin/{branch}")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    let start_ref = if remote_branch_exists {
+        format!("origin/{branch}")
+    } else {
+        format!("origin/{default_branch}")
+    };
+
     let status = Command::new("git")
         .arg("-C")
         .arg(&cache_dir)
-        .args(["worktree", "add", "-B", &branch])
+        .args(["worktree", "add", "-B", branch])
         .arg(&worktree_dir)
-        .arg(&origin_ref)
+        .arg(&start_ref)
         .status()
         .context("failed to run git worktree add")?;
     if !status.success() {
         bail!("git worktree add exited with {status}");
     }
-    Ok(worktree_dir)
+    Ok((worktree_dir, true))
+}
+
+fn push_branch_if_ahead(job: &ActiveJob) {
+    if !job.is_git_repo {
+        return;
+    }
+    let Some(branch) = job.branch.as_deref().filter(|b| !b.trim().is_empty()) else {
+        return;
+    };
+    let head = Command::new("git")
+        .arg("-C")
+        .arg(&job.cwd)
+        .args(["rev-parse", "HEAD"])
+        .output();
+    let Ok(head_out) = head else { return };
+    if !head_out.status.success() {
+        return;
+    }
+    let head_sha = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+
+    let remote_sha = Command::new("git")
+        .arg("-C")
+        .arg(&job.cwd)
+        .args(["rev-parse", "--verify", &format!("origin/{branch}")])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+
+    if remote_sha.as_deref() == Some(head_sha.as_str()) {
+        return;
+    }
+
+    let refspec = format!("HEAD:refs/heads/{branch}");
+    match Command::new("git")
+        .arg("-C")
+        .arg(&job.cwd)
+        .args(["push", "--force-with-lease", "origin", &refspec])
+        .status()
+    {
+        Ok(status) if status.success() => {
+            eprintln!("[worker] {} pushed {branch} ({head_sha})", job.run_id);
+        }
+        Ok(status) => {
+            eprintln!(
+                "[worker] {} failed to push {branch}: exited with {status}",
+                job.run_id
+            );
+        }
+        Err(err) => {
+            eprintln!("[worker] {} failed to run git push: {err}", job.run_id);
+        }
+    }
 }
 
 fn tail_file(path: &Path, max_chars: usize) -> String {
@@ -399,7 +530,6 @@ pub fn run(cfg: &WorkerConfig) -> Result<()> {
     let mut active: Vec<ActiveJob> = Vec::new();
     let mut warned_unknown: HashSet<String> = HashSet::new();
     let mut last_heartbeat: Option<Instant> = None;
-    let mut last_pr_poll: Option<Instant> = None;
     let mut server_down = false;
 
     loop {
@@ -439,13 +569,6 @@ pub fn run(cfg: &WorkerConfig) -> Result<()> {
             last_heartbeat = Some(Instant::now());
         }
 
-        let pr_poll_due =
-            !cfg.dry_run && last_pr_poll.is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
-        if pr_poll_due {
-            poll_open_prs(base, cfg.token.as_deref(), &cfg.workspace_dir);
-            last_pr_poll = Some(Instant::now());
-        }
-
         if active.len() < cfg.max_workers {
             match (
                 http_json(
@@ -468,8 +591,12 @@ pub fn run(cfg: &WorkerConfig) -> Result<()> {
                     }
                     let queued = queued_val.as_array().map(Vec::as_slice).unwrap_or(&[]);
                     let profiles = profiles_val.as_array().map(Vec::as_slice).unwrap_or(&[]);
+                    let active_wf_runs: HashSet<String> = active
+                        .iter()
+                        .filter_map(|job| job.workflow_run_id.clone())
+                        .collect();
                     if let Some(candidate) =
-                        pick_claimable_run(queued, profiles, &mut warned_unknown)
+                        pick_claimable_run(queued, profiles, &active_wf_runs, &mut warned_unknown)
                     {
                         let run_id = str_field(candidate, "id").to_string();
                         match http_json(
@@ -478,26 +605,24 @@ pub fn run(cfg: &WorkerConfig) -> Result<()> {
                             cfg.token.as_deref(),
                             Some(&json!({ "lease_seconds": cfg.lease_seconds })),
                         ) {
-                            Ok(claimed) => {
-                                match spawn_job(base, cfg, &claimed, profiles) {
-                                    Ok(Some(job)) => active.push(job),
-                                    Ok(None) => {}
-                                    Err(err) => {
-                                        eprintln!("[worker] spawn error for {run_id}: {err}");
-                                        if !cfg.dry_run {
-                                            let _ = http_json(
-                                                "POST",
-                                                &format!("{base}/runs/{run_id}/finish"),
-                                                cfg.token.as_deref(),
-                                                Some(&json!({
-                                                    "outcome": "failed",
-                                                    "error": err.to_string(),
-                                                })),
-                                            );
-                                        }
+                            Ok(claimed) => match spawn_job(base, cfg, &claimed, profiles) {
+                                Ok(Some(job)) => active.push(job),
+                                Ok(None) => {}
+                                Err(err) => {
+                                    eprintln!("[worker] spawn error for {run_id}: {err}");
+                                    if !cfg.dry_run {
+                                        let _ = http_json(
+                                            "POST",
+                                            &format!("{base}/runs/{run_id}/finish"),
+                                            cfg.token.as_deref(),
+                                            Some(&json!({
+                                                "outcome": "failed",
+                                                "error": err.to_string(),
+                                            })),
+                                        );
                                     }
                                 }
-                            }
+                            },
                             Err(err) => eprintln!("[worker] claim failed for {run_id}: {err}"),
                         }
                     } else if !cfg.once {
@@ -541,7 +666,9 @@ fn spawn_job(
 ) -> Result<Option<ActiveJob>> {
     let run_id = str_field(run, "id").to_string();
     let agent_name = str_field(run, "agent_name");
-    let issue_id = opt_str_field(run, "issue_id").map(str::to_string);
+    let project_id = opt_str_field(run, "project_id").map(str::to_string);
+    let workflow_run_id = opt_str_field(run, "workflow_run_id").map(str::to_string);
+    let run_branch = opt_str_field(run, "branch").map(str::to_string);
     let prompt = str_field(run, "prompt");
 
     let agent_types_val = http_json(
@@ -550,39 +677,43 @@ fn spawn_job(
         cfg.token.as_deref(),
         None,
     )?;
-    let agent_types = agent_types_val
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
+    let agent_types = agent_types_val.as_array().map(Vec::as_slice).unwrap_or(&[]);
     let profile = resolve_profile(agent_name, profiles)?;
     let agent_type = resolve_agent_type(profile, agent_types)?;
-    let full_prompt = with_checkin_instructions(prompt, base, issue_id.as_deref(), &run_id);
+    let full_prompt = with_checkin_instructions(prompt, base, project_id.as_deref(), &run_id);
     let argv = build_command(agent_type, profile, &full_prompt)?;
 
-    let (mut repo, mut default_branch) = (None::<String>, "main".to_string());
-    if let Some(project_id) = opt_str_field(run, "project_id")
+    let (mut repo, mut default_branch, mut plan_branch) =
+        (None::<String>, "main".to_string(), None::<String>);
+    if let Some(pid) = project_id.as_deref()
         && let Ok(detail) = http_json(
             "GET",
-            &format!("{base}/projects/{project_id}"),
+            &format!("{base}/projects/{pid}"),
             cfg.token.as_deref(),
             None,
         )
     {
         let proj = detail.get("project").unwrap_or(&detail);
         repo = opt_str_field(proj, "repo").map(str::to_string);
+        plan_branch = opt_str_field(proj, "branch").map(str::to_string);
         if let Some(b) = opt_str_field(proj, "default_branch").filter(|s| !s.is_empty()) {
             default_branch = b.to_string();
         }
     }
 
-    let cwd = if cfg.dry_run {
-        cfg.default_cwd.clone()
+    let branch = run_branch
+        .or(plan_branch)
+        .unwrap_or_else(|| format!("run/{run_id}"));
+    let worktree_key = workflow_run_id.as_deref().unwrap_or(&run_id);
+
+    let (cwd, is_git_repo) = if cfg.dry_run {
+        (cfg.default_cwd.clone(), false)
     } else {
         ensure_workspace(
             repo.as_deref(),
             &default_branch,
-            &run_id,
-            issue_id.as_deref(),
+            worktree_key,
+            &branch,
             &cfg.repo_map,
             &cfg.workspace_dir,
             &cfg.default_cwd,
@@ -590,7 +721,10 @@ fn spawn_job(
     };
 
     if cfg.dry_run {
-        eprintln!("[worker] dry-run {run_id} cwd={} argv={argv:?}", cwd.display());
+        eprintln!(
+            "[worker] dry-run {run_id} cwd={} branch={branch} argv={argv:?}",
+            cwd.display()
+        );
         return Ok(None);
     }
 
@@ -598,39 +732,36 @@ fn spawn_job(
     let log_path = cfg.log_dir.join(format!("{run_id}.log"));
     let log_file = Arc::new(Mutex::new(File::create(&log_path)?));
     let mcp_socket_path = cfg.log_dir.join(format!("{run_id}.mcp.sock"));
-    let mcp_socket = match crate::mcp_proxy::spawn_run_socket(
-        &mcp_socket_path,
-        base,
-        cfg.token.as_deref(),
-    ) {
-        Ok(sock) => Some(sock),
-        Err(err) => {
-            eprintln!("[worker] warning: could not start MCP socket for {run_id}: {err}");
-            None
-        }
-    };
+    let mcp_socket =
+        match crate::mcp_proxy::spawn_run_socket(&mcp_socket_path, base, cfg.token.as_deref()) {
+            Ok(sock) => Some(sock),
+            Err(err) => {
+                eprintln!("[worker] warning: could not start MCP socket for {run_id}: {err}");
+                None
+            }
+        };
 
-    if let Some(iss) = issue_id.as_deref() {
+    if let Some(pid) = project_id.as_deref() {
         let label = opt_str_field(profile, "label").unwrap_or(agent_name);
         let model_note = opt_str_field(profile, "model")
             .filter(|m| !m.is_empty())
             .map(|m| format!(" (`{}` / `{m}`)", str_field(profile, "agent")))
             .unwrap_or_default();
         let body = format!(
-            "Started `{run_id}` on worker `{}` via `{label}`{model_note} in `{}`.",
+            "Started `{run_id}` on worker `{}` via `{label}`{model_note} on `{branch}` in `{}`.",
             cfg.name,
             cwd.display()
         );
         let _ = http_json(
             "POST",
-            &format!("{base}/issues/{iss}/comments"),
+            &format!("{base}/projects/{pid}/comments"),
             cfg.token.as_deref(),
-            Some(&json!({ "body": body })),
+            Some(&json!({ "body": body, "workflow_run_id": workflow_run_id, "run_id": run_id })),
         );
     }
 
     eprintln!(
-        "[worker] spawning {run_id} ({agent_name}) cwd={} log={}",
+        "[worker] spawning {run_id} ({agent_name}) branch={branch} cwd={} log={}",
         cwd.display(),
         log_path.display()
     );
@@ -640,13 +771,14 @@ fn spawn_job(
         .env("MONKEYS_SERVER", base)
         .env("MONKEYS_WORKER_NAME", &cfg.name)
         .env("MONKEYS_RUN_ID", &run_id)
+        .env("MONKEYS_BRANCH", &branch)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if let Some(sock) = mcp_socket.as_ref() {
         cmd.env("MONKEYS_MCP_SOCKET", sock.path());
     }
-    if let Some(iss) = issue_id.as_deref() {
-        cmd.env("MONKEYS_ISSUE_ID", iss);
+    if let Some(pid) = project_id.as_deref() {
+        cmd.env("MONKEYS_PROJECT_ID", pid);
     }
     let mut child = cmd
         .spawn()
@@ -690,13 +822,12 @@ fn spawn_job(
         });
     }
 
-    let step_key = opt_str_field(run, "step_key").map(str::to_string);
     Ok(Some(ActiveJob {
         run_id,
-        issue_id: issue_id.clone(),
-        step_key,
+        workflow_run_id,
+        branch: Some(branch),
         cwd,
-        default_branch,
+        is_git_repo,
         child,
         started_at: Instant::now(),
         log_path,
@@ -705,620 +836,9 @@ fn spawn_job(
     }))
 }
 
-/// Parse `https://github.com/<owner>/<repo>/pull/<number>` into `(owner_repo, number)`.
-pub fn parse_github_pr_url(url: &str) -> Option<(String, u64)> {
-    let rest = url
-        .trim()
-        .strip_prefix("https://github.com/")
-        .or_else(|| url.trim().strip_prefix("http://github.com/"))?;
-    let mut parts = rest.split('/');
-    let owner = parts.next()?.trim();
-    let repo = parts.next()?.trim();
-    if parts.next()? != "pull" {
-        return None;
-    }
-    let num_str = parts.next()?.split(['?', '#', '/']).next()?;
-    let number = num_str.parse::<u64>().ok()?;
-    if owner.is_empty() || repo.is_empty() {
-        return None;
-    }
-    Some((format!("{owner}/{repo}"), number))
-}
-
-/// Poll open GitHub PRs attached to non-archived issues:
-/// - `MERGED`: automatically approves any `waiting` (`wait-pr`) workflow run for that issue.
-/// - `OPEN` + `CONFLICTING`/`DIRTY`: posts an idempotent `[PR CONFLICT]` warning comment, tries a
-///   clean `git rebase origin/<base>` first, and if conflicts remain queues a `resolve-conflicts`
-///   agent run (without ever giving the agent GitHub credentials).
-pub fn poll_open_prs(base: &str, token: Option<&str>, workspace_dir: &Path) {
-    let Ok(issues_val) = http_json(
-        "GET",
-        &format!("{base}/issues?include_archived=false"),
-        token,
-        None,
-    ) else {
-        return;
-    };
-    let Some(issues) = issues_val.as_array() else {
-        return;
-    };
-    let wf_runs_val = http_json("GET", &format!("{base}/workflow-runs"), token, None).ok();
-    let wf_runs = wf_runs_val
-        .as_ref()
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-
-    for issue in issues {
-        let issue_id = str_field(issue, "id");
-        if issue_id.is_empty() {
-            continue;
-        }
-        let Ok(atts_val) = http_json(
-            "GET",
-            &format!("{base}/issues/{issue_id}/attachments"),
-            token,
-            None,
-        ) else {
-            continue;
-        };
-        let Some(atts) = atts_val.as_array() else {
-            continue;
-        };
-        for att in atts {
-            let url = str_field(att, "url");
-            let Some((repo, number)) = parse_github_pr_url(url) else {
-                continue;
-            };
-            let out = Command::new("gh")
-                .args([
-                    "pr",
-                    "view",
-                    &number.to_string(),
-                    "--repo",
-                    &repo,
-                    "--json",
-                    "state,mergeable,mergeStateStatus,url,headRefName,baseRefName",
-                ])
-                .output();
-            let Ok(out) = out else {
-                continue;
-            };
-            if !out.status.success() {
-                continue;
-            }
-            let Ok(pr) = serde_json::from_slice::<Value>(&out.stdout) else {
-                continue;
-            };
-            let state = str_field(&pr, "state");
-            let mergeable = str_field(&pr, "mergeable");
-            let merge_state = str_field(&pr, "mergeStateStatus");
-            let pr_url = opt_str_field(&pr, "url").unwrap_or(url);
-
-            if state == "MERGED" {
-                for wr in wf_runs {
-                    if str_field(wr, "issue_id") == issue_id
-                        && str_field(wr, "status") == "waiting"
-                    {
-                        let wr_id = str_field(wr, "id");
-                        eprintln!("[worker] PR #{number} merged; approving {wr_id}");
-                        let _ = http_json(
-                            "POST",
-                            &format!("{base}/workflow-runs/{wr_id}/signal"),
-                            token,
-                            Some(&json!({
-                                "outcome": "approved",
-                                "comment": format!("PR #{number} merged on GitHub: {pr_url}")
-                            })),
-                        );
-                    }
-                }
-            } else if state == "OPEN" && (mergeable == "CONFLICTING" || merge_state == "DIRTY") {
-                let marker = format!("[PR CONFLICT] PR #{number} ({repo})");
-                let already_noted = http_json(
-                    "GET",
-                    &format!("{base}/issues/{issue_id}/comments"),
-                    token,
-                    None,
-                )
-                .ok()
-                .and_then(|v| {
-                    v.as_array().map(|arr| {
-                        arr.iter()
-                            .any(|c| str_field(c, "body").contains(&marker))
-                    })
-                })
-                .unwrap_or(false);
-                if !already_noted {
-                    eprintln!("[worker] PR conflict detected: {repo}#{number} ({issue_id})");
-                    let body = format!(
-                        "{marker} has merge conflicts ({mergeable} / {merge_state}): {pr_url}\n\
-                         Rebase or resolve conflicts against the base branch."
-                    );
-                    let _ = http_json(
-                        "POST",
-                        &format!("{base}/issues/{issue_id}/comments"),
-                        token,
-                        Some(&json!({ "body": body })),
-                    );
-                }
-
-                let head_branch = str_field(&pr, "headRefName");
-                let base_branch = opt_str_field(&pr, "baseRefName").unwrap_or("main");
-                if !head_branch.is_empty() {
-                    try_auto_rebase_or_queue_agent(
-                        base,
-                        token,
-                        issue,
-                        &repo,
-                        number,
-                        pr_url,
-                        head_branch,
-                        base_branch,
-                        workspace_dir,
-                    );
-                }
-            }
-        }
-    }
-}
-
-const PR_STATUS_MARKER: &str = "<!-- infinite-monkeys-status -->";
-
-/// Create or update a single reusable Infinite Monkeys status comment on a GitHub PR
-/// so conflict/rebase/push updates never spam the PR thread.
-fn upsert_pr_status_comment(repo: &str, pr_number: u64, message: &str) {
-    let body = format!("{PR_STATUS_MARKER}\n**Infinite Monkeys Status**\n\n{message}");
-    let existing_id = Command::new("gh")
-        .args([
-            "api",
-            &format!("repos/{repo}/issues/{pr_number}/comments"),
-            "--jq",
-            &format!("[.[] | select(.body | contains(\"{PR_STATUS_MARKER}\"))][0].id // \"\""),
-        ])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty() && s != "null");
-
-    if let Some(comment_id) = existing_id {
-        let _ = Command::new("gh")
-            .args([
-                "api",
-                "-X",
-                "PATCH",
-                &format!("repos/{repo}/issues/comments/{comment_id}"),
-                "-f",
-                &format!("body={body}"),
-            ])
-            .output();
-    } else {
-        let _ = Command::new("gh")
-            .args([
-                "pr",
-                "comment",
-                &pr_number.to_string(),
-                "--repo",
-                repo,
-                "--body",
-                &body,
-            ])
-            .output();
-    }
-}
-
-/// Attempt to look up the first attached GitHub PR `(repo, number)` for an issue.
-fn attached_pr_for_issue(base: &str, token: Option<&str>, issue_id: &str) -> Option<(String, u64)> {
-    let atts = http_json(
-        "GET",
-        &format!("{base}/issues/{issue_id}/attachments"),
-        token,
-        None,
-    )
-    .ok()?;
-    for att in atts.as_array()? {
-        if let Some(pair) = parse_github_pr_url(str_field(att, "url")) {
-            return Some(pair);
-        }
-    }
-    None
-}
-
-#[allow(clippy::too_many_arguments)]
-fn try_auto_rebase_or_queue_agent(
-    base: &str,
-    token: Option<&str>,
-    issue: &Value,
-    repo: &str,
-    pr_number: u64,
-    pr_url: &str,
-    head_branch: &str,
-    base_branch: &str,
-    workspace_dir: &Path,
-) {
-    let issue_id = str_field(issue, "id");
-    let queued_marker = format!("[PR REBASE QUEUED] PR #{pr_number} ({repo})");
-    let already_queued = http_json(
-        "GET",
-        &format!("{base}/issues/{issue_id}/comments"),
-        token,
-        None,
-    )
-    .ok()
-    .and_then(|v| {
-        v.as_array().map(|arr| {
-            arr.iter()
-                .any(|c| str_field(c, "body").contains(&queued_marker))
-        })
-    })
-    .unwrap_or(false);
-    if already_queued {
-        return;
-    }
-
-    let Some(project_id) = opt_str_field(issue, "project") else {
-        return;
-    };
-    let Ok(proj_detail) = http_json("GET", &format!("{base}/projects/{project_id}"), token, None)
-    else {
-        return;
-    };
-    let proj = proj_detail.get("project").unwrap_or(&proj_detail);
-    let Some(repo_val) = opt_str_field(proj, "repo") else {
-        return;
-    };
-    let Some(local_repo) = resolve_local_repo_path(repo_val) else {
-        return;
-    };
-
-    // Fetch latest origin/<base> and origin/<head>.
-    let _ = Command::new("git")
-        .current_dir(&local_repo)
-        .args(["fetch", "origin", base_branch, head_branch])
-        .status();
-
-    let rebase_dir = workspace_dir.join("worktrees").join(format!("rebase-{issue_id}"));
-    let _ = Command::new("git")
-        .current_dir(&local_repo)
-        .args(["worktree", "remove", "--force", rebase_dir.to_str().unwrap_or("")])
-        .status();
-    let _ = fs::create_dir_all(workspace_dir.join("worktrees"));
-
-    let add_ok = Command::new("git")
-        .current_dir(&local_repo)
-        .args([
-            "worktree",
-            "add",
-            "--detach",
-            rebase_dir.to_str().unwrap_or(""),
-            &format!("origin/{head_branch}"),
-        ])
-        .status()
-        .is_ok_and(|s| s.success());
-    if !add_ok {
-        return;
-    }
-
-    // Attempt deterministic clean rebase first ($0, no LLM).
-    let rebase_ok = Command::new("git")
-        .current_dir(&rebase_dir)
-        .args(["rebase", &format!("origin/{base_branch}")])
-        .status()
-        .is_ok_and(|s| s.success());
-
-    if rebase_ok {
-        let pushed = Command::new("git")
-            .current_dir(&rebase_dir)
-            .args([
-                "push",
-                "--force-with-lease",
-                "origin",
-                &format!("HEAD:refs/heads/{head_branch}"),
-            ])
-            .status()
-            .is_ok_and(|s| s.success());
-        let _ = Command::new("git")
-            .current_dir(&local_repo)
-            .args(["worktree", "remove", "--force", rebase_dir.to_str().unwrap_or("")])
-            .status();
-        if pushed {
-            eprintln!("[worker] cleanly rebased {repo}#{pr_number} onto origin/{base_branch}");
-            upsert_pr_status_comment(
-                repo,
-                pr_number,
-                &format!("✅ Cleanly rebased `{head_branch}` onto `origin/{base_branch}` and pushed."),
-            );
-            let _ = http_json(
-                "POST",
-                &format!("{base}/issues/{issue_id}/comments"),
-                token,
-                Some(&json!({
-                    "body": format!(
-                        "[PR CONFLICT RESOLVED] Cleanly rebased `{head_branch}` onto `origin/{base_branch}` and pushed: {pr_url}"
-                    )
-                })),
-            );
-        }
-        return;
-    }
-
-    // Conflicts remain: collect conflicted files, abort temp rebase, and queue agent run.
-    let conflicted = Command::new("git")
-        .current_dir(&rebase_dir)
-        .args(["diff", "--name-only", "--diff-filter=U"])
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
-    let _ = Command::new("git")
-        .current_dir(&rebase_dir)
-        .args(["rebase", "--abort"])
-        .status();
-    let _ = Command::new("git")
-        .current_dir(&local_repo)
-        .args(["worktree", "remove", "--force", rebase_dir.to_str().unwrap_or("")])
-        .status();
-
-    let build_agent = opt_str_field(proj, "build_agent")
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            http_json("GET", &format!("{base}/agent-profiles"), token, None)
-                .ok()
-                .and_then(|v| {
-                    v.as_array()?.iter().find_map(|p| {
-                        let is_default = p.get("is_default_build").and_then(Value::as_bool) == Some(true);
-                        if is_default {
-                            p.get("id").and_then(Value::as_str).map(str::to_string)
-                        } else {
-                            None
-                        }
-                    })
-                })
-        });
-    let Some(agent_name) = build_agent else {
-        eprintln!("[worker] no build agent configured to resolve conflicts for {repo}#{pr_number}");
-        return;
-    };
-
-    let files_note = if conflicted.is_empty() {
-        "(check `git status` after rebasing)".to_string()
-    } else {
-        conflicted
-            .lines()
-            .map(|f| format!("- `{f}`"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    let prompt = format!(
-        "Resolve merge conflicts for PR #{pr_number} ({pr_url}) on issue `{issue_id}`.\n\n\
-         - Head branch: `{head_branch}`\n\
-         - Base branch: `origin/{base_branch}`\n\
-         - Conflicted files:\n{files_note}\n\n\
-         ## Important\n\
-         - Do NOT push to GitHub and do NOT run `gh`. The worker pushes with `--force-with-lease` after you finish.\n\n\
-         ## Steps\n\
-         1. Run `git fetch origin {base_branch} {head_branch}` and `git checkout -B {head_branch} origin/{head_branch}`.\n\
-         2. Run `git rebase origin/{base_branch}`, resolve all conflicts cleanly (keeping intended changes from both sides), and finish the rebase.\n\
-         3. Run the repository's tests/linters to verify everything passes.\n\
-         4. Call `finish_run(run_id=\"$MONKEYS_RUN_ID\", outcome=\"done\", comment=\"Rebased `{head_branch}` onto `origin/{base_branch}` and verified tests.\")`."
-    );
-
-    let wf = http_json(
-        "POST",
-        &format!("{base}/workflows"),
-        token,
-        Some(&json!({
-            "name": format!("Resolve PR #{pr_number} Conflicts"),
-            "enabled": true,
-            "project_id": project_id,
-            "steps": [{
-                "step_key": "resolve-conflicts",
-                "name": "Resolve Conflicts",
-                "step_kind": "agent",
-                "agent_name": agent_name,
-                "prompt_template": prompt,
-                "is_entry": true
-            }],
-            "edges": []
-        })),
-    );
-    let Ok(wf_val) = wf else {
-        return;
-    };
-    let Some(wf_id) = wf_val.get("workflow").and_then(|w| w.get("id")).and_then(Value::as_str) else {
-        return;
-    };
-    if let Ok(started) = http_json(
-        "POST",
-        &format!("{base}/workflows/{wf_id}/start"),
-        token,
-        Some(&json!({ "issue_id": issue_id })),
-    ) {
-        let run_id = started
-            .get("run")
-            .and_then(|r| r.get("id"))
-            .and_then(Value::as_str)
-            .unwrap_or("?");
-        eprintln!("[worker] queued resolve-conflicts run {run_id} for {repo}#{pr_number}");
-        upsert_pr_status_comment(
-            repo,
-            pr_number,
-            &format!(
-                "🔧 Merge conflicts detected against `origin/{base_branch}`.\nQueued agent run `{run_id}` to rebase `{head_branch}` and resolve:\n{files_note}"
-            ),
-        );
-        let _ = http_json(
-            "POST",
-            &format!("{base}/issues/{issue_id}/comments"),
-            token,
-            Some(&json!({
-                "body": format!("{queued_marker} — queued agent run `{run_id}` to rebase `{head_branch}` onto `origin/{base_branch}`.")
-            })),
-        );
-    }
-}
-
-/// Push the rebased branch after a `resolve-conflicts` agent run succeeds.
-fn push_rebased_branch_from_worker(base: &str, token: Option<&str>, job: &ActiveJob) {
-    let Some(issue_id) = job.issue_id.as_deref() else {
-        return;
-    };
-    let branch_out = Command::new("git")
-        .current_dir(&job.cwd)
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .output();
-    let branch = match branch_out {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
-        _ => return,
-    };
-    if branch.is_empty() || branch == "HEAD" {
-        return;
-    }
-    let pushed = Command::new("git")
-        .current_dir(&job.cwd)
-        .args(["push", "--force-with-lease", "origin", &branch])
-        .status()
-        .is_ok_and(|s| s.success());
-    if pushed {
-        eprintln!("[worker] pushed rebased branch {branch} for {issue_id}");
-        if let Some((repo, pr_number)) = attached_pr_for_issue(base, token, issue_id) {
-            let rid = &job.run_id;
-            upsert_pr_status_comment(
-                &repo,
-                pr_number,
-                &format!("✅ Agent resolved conflicts in `{rid}` and pushed `{branch}` via `--force-with-lease`."),
-            );
-        }
-        let _ = http_json(
-            "POST",
-            &format!("{base}/issues/{issue_id}/comments"),
-            token,
-            Some(&json!({
-                "body": format!("[PR CONFLICT RESOLVED] Pushed rebased branch `{branch}` via `--force-with-lease`.")
-            })),
-        );
-    } else {
-        eprintln!("[worker] failed to force-with-lease push {branch} for {issue_id}");
-    }
-}
-
-/// Deterministically push the latest task branch and create/update a GitHub PR via `gh`
-/// when an `open-pr` workflow step completes — keeping GitHub credentials strictly on the worker.
-fn publish_pr_from_worker(base: &str, token: Option<&str>, job: &ActiveJob, fallback_text: &str) {
-    let Some(issue_id) = job.issue_id.as_deref() else {
-        return;
-    };
-    let branch_out = Command::new("git")
-        .current_dir(&job.cwd)
-        .args([
-            "for-each-ref",
-            "--sort=-committerdate",
-            "--format=%(refname:short)",
-            &format!("refs/heads/task/{issue_id}-*"),
-        ])
-        .output();
-    let branch = match branch_out {
-        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-            .map(str::to_string),
-        _ => None,
-    };
-    let Some(branch) = branch else {
-        eprintln!("[worker] open-pr: no task/{issue_id}-* branch found to push.");
-        return;
-    };
-    let push_ok = Command::new("git")
-        .current_dir(&job.cwd)
-        .args(["push", "-u", "origin", &branch])
-        .status()
-        .is_ok_and(|s| s.success());
-    if !push_ok {
-        eprintln!("[worker] open-pr: git push origin {branch} failed.");
-        return;
-    }
-
-    // Read drafted PR title/body from the latest issue comment or run log tail.
-    let draft = http_json(
-        "GET",
-        &format!("{base}/issues/{issue_id}/comments"),
-        token,
-        None,
-    )
-    .ok()
-    .and_then(|v| {
-        v.as_array()?
-            .last()
-            .and_then(|c| c.get("body"))
-            .and_then(Value::as_str)
-            .map(str::to_string)
-    })
-    .unwrap_or_else(|| fallback_text.to_string());
-
-    let mut lines = draft.lines();
-    let raw_title = lines
-        .find(|l| !l.trim().is_empty())
-        .map(|l| l.trim().trim_start_matches('#').trim())
-        .filter(|l| !l.is_empty())
-        .unwrap_or(issue_id);
-    let title: String = raw_title.chars().take(120).collect();
-    let body = draft.trim();
-
-    let existing = Command::new("gh")
-        .current_dir(&job.cwd)
-        .args(["pr", "view", &branch, "--json", "url", "-q", ".url"])
-        .output();
-    let pr_url = if let Ok(out) = existing
-        && out.status.success()
-        && !String::from_utf8_lossy(&out.stdout).trim().is_empty()
-    {
-        let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        let _ = Command::new("gh")
-            .current_dir(&job.cwd)
-            .args(["pr", "edit", &branch, "--title", &title, "--body", body])
-            .status();
-        Some(url)
-    } else {
-        Command::new("gh")
-            .current_dir(&job.cwd)
-            .args([
-                "pr",
-                "create",
-                "--base",
-                &job.default_branch,
-                "--head",
-                &branch,
-                "--title",
-                &title,
-                "--body",
-                body,
-            ])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .filter(|u| !u.is_empty())
-    };
-
-    if let Some(url) = pr_url {
-        eprintln!("[worker] open-pr: published {url}");
-        let _ = http_json(
-            "POST",
-            &format!("{base}/issues/{issue_id}/attachments"),
-            token,
-            Some(&json!({ "url": url, "label": format!("PR for {issue_id}") })),
-        );
-    }
-}
-
 fn detect_silent_failure(tail: &str) -> Option<&'static str> {
     let lower = tail.to_ascii_lowercase();
-    if lower.contains("auto-denied")
-        && lower.contains("permission")
-    {
+    if lower.contains("auto-denied") && lower.contains("permission") {
         return Some("Agent exited 0 after a headless permission auto-denial.");
     }
     if lower.contains("no output produced") && lower.contains("headless") {
@@ -1372,36 +892,23 @@ fn reap_finished(
                                 "POST",
                                 &format!("{base}/runs/{}/finish", job.run_id),
                                 token,
-                                Some(&json!({ "outcome": "failed", "error": err_text })),
+                                Some(
+                                    &json!({ "outcome": "failed", "error": err_text, "worker_reaped": true }),
+                                ),
                             );
                         }
                         continue;
                     }
-                    let is_review_step = job.step_key.as_deref() == Some("review");
-                    let is_open_pr_step = job.step_key.as_deref() == Some("open-pr");
-                    let is_resolve_step = job.step_key.as_deref() == Some("resolve-conflicts");
                     eprintln!("[worker] {} finished ok ({elapsed:.1}s)", job.run_id);
                     if !dry_run {
-                        if is_open_pr_step {
-                            publish_pr_from_worker(base, token, &job, &tail);
-                        } else if is_resolve_step {
-                            push_rebased_branch_from_worker(base, token, &job);
-                        }
-                        let payload = if is_review_step {
-                            json!({
-                                "outcome": "failed",
-                                "error": format!(
-                                    "Review agent exited 0 in {elapsed:.1}s without calling finish_run(approved|changes_requested)."
-                                )
-                            })
+                        push_branch_if_ahead(&job);
+                        let comment = if tail.is_empty() {
+                            format!("Exited 0 in {elapsed:.1}s.")
                         } else {
-                            let comment = if tail.is_empty() {
-                                format!("Exited 0 in {elapsed:.1}s.")
-                            } else {
-                                tail
-                            };
-                            json!({ "outcome": "done", "comment": comment })
+                            tail
                         };
+                        let payload =
+                            json!({ "outcome": "done", "comment": comment, "worker_reaped": true });
                         if let Err(err) = http_json(
                             "POST",
                             &format!("{base}/runs/{}/finish", job.run_id),
@@ -1595,34 +1102,115 @@ mod tests {
             json!({ "id": "RUN-old", "agent_name": "OMP" }),
             json!({ "id": "RUN-bad", "agent_name": "triage-bot" }),
         ];
+        let active_wfs = HashSet::new();
         let mut warned = HashSet::new();
-        let picked = pick_claimable_run(&queued, &profiles, &mut warned).unwrap();
+        let picked = pick_claimable_run(&queued, &profiles, &active_wfs, &mut warned).unwrap();
         assert_eq!(str_field(picked, "id"), "RUN-old");
         assert!(warned.contains("RUN-bad"));
     }
 
     #[test]
-    fn checkin_instructions_include_comment_endpoint_when_issue_set() {
-        let out = with_checkin_instructions("Work", "http://127.0.0.1:8088", Some("WORK-1"), "RUN-2");
-        assert!(out.contains("/issues/WORK-1/comments"));
+    fn pick_claimable_run_skips_active_workflow_run() {
+        let profiles = vec![json!({ "id": "PRF-1", "label": "OMP", "agent": "omp" })];
+        let queued = vec![
+            json!({ "id": "RUN-other", "workflow_run_id": "WFR-2", "agent_name": "PRF-1" }),
+            json!({ "id": "RUN-review", "workflow_run_id": "WFR-1", "agent_name": "PRF-1" }),
+        ];
+        let active_wfs = HashSet::from(["WFR-1".to_string()]);
+        let mut warned = HashSet::new();
+        let picked = pick_claimable_run(&queued, &profiles, &active_wfs, &mut warned).unwrap();
+        assert_eq!(str_field(picked, "id"), "RUN-other");
+
+        // When only the active workflow run's next step is queued, wait for it to exit.
+        let only_busy =
+            vec![json!({ "id": "RUN-review", "workflow_run_id": "WFR-1", "agent_name": "PRF-1" })];
+        assert!(pick_claimable_run(&only_busy, &profiles, &active_wfs, &mut warned).is_none());
+    }
+
+    #[test]
+    fn ensure_workspace_replaces_stale_worktree_holding_same_branch() {
+        let base = std::env::temp_dir().join(format!("imk-wt-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let repo_dir = base.join("repo");
+        let ws_dir = base.join("ws");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo_dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+        fs::write(repo_dir.join("README.md"), "hello\n").unwrap();
+        run_git(&["add", "README.md"]);
+        run_git(&["commit", "-m", "init"]);
+
+        let repo_str = repo_dir.to_str().unwrap();
+        let empty_map = HashMap::new();
+        let (wt1, is_git1) = ensure_workspace(
+            Some(repo_str),
+            "main",
+            "WFR-1",
+            "plan/prj-1",
+            &empty_map,
+            &ws_dir,
+            &base,
+        )
+        .unwrap();
+        assert!(is_git1);
+        assert!(wt1.join(".git").exists());
+
+        // Second workflow run on the same plan branch must succeed by replacing the stale worktree.
+        let (wt2, is_git2) = ensure_workspace(
+            Some(repo_str),
+            "main",
+            "WFR-2",
+            "plan/prj-1",
+            &empty_map,
+            &ws_dir,
+            &base,
+        )
+        .unwrap();
+        assert!(is_git2);
+        assert!(wt2.join(".git").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_profile_matches_default_roles() {
+        let profiles = vec![json!({
+            "id": "PRF-agy-neon-low",
+            "label": "Antigravity Neon Low",
+            "agent": "agy",
+            "default_roles": ["build", "plan_review"]
+        })];
+        let matched = resolve_profile("build", &profiles).unwrap();
+        assert_eq!(str_field(matched, "id"), "PRF-agy-neon-low");
+        let matched_review = resolve_profile("PLAN_REVIEW", &profiles).unwrap();
+        assert_eq!(str_field(matched_review, "id"), "PRF-agy-neon-low");
+        assert!(resolve_profile("code_review", &profiles).is_err());
+    }
+
+    #[test]
+    fn checkin_instructions_include_project_comment_endpoint_when_set() {
+        let out =
+            with_checkin_instructions("Work", "http://127.0.0.1:8088", Some("PRJ-1"), "RUN-2");
+        assert!(out.contains("/projects/PRJ-1/comments"));
         assert!(out.contains("RUN-2"));
         let solo = with_checkin_instructions("Solo", "http://127.0.0.1:8088", None, "RUN-1");
         assert!(solo.starts_with("Solo"));
         assert!(solo.contains("flag_error"));
         assert!(solo.contains("http://127.0.0.1:8088/mcp"));
-    }
-
-    #[test]
-    fn parse_github_pr_url_extracts_repo_and_number() {
-        assert_eq!(
-            parse_github_pr_url("https://github.com/phin-tech/monkeys-fastapi-test/pull/2"),
-            Some(("phin-tech/monkeys-fastapi-test".to_string(), 2))
-        );
-        assert_eq!(
-            parse_github_pr_url("https://github.com/org/repo/pull/42/files?diff=split"),
-            Some(("org/repo".to_string(), 42))
-        );
-        assert_eq!(parse_github_pr_url("https://github.com/org/repo/issues/2"), None);
-        assert_eq!(parse_github_pr_url("https://gitlab.com/org/repo/pull/2"), None);
     }
 }

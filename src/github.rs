@@ -89,11 +89,28 @@ fn gh_cli_mode() -> GhCliMode {
     }
 }
 
+fn resolve_gh_binary() -> std::path::PathBuf {
+    for candidate in ["/opt/homebrew/bin/gh", "/usr/local/bin/gh"] {
+        let p = std::path::Path::new(candidate);
+        if p.is_file() {
+            return p.to_path_buf();
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let local = std::path::PathBuf::from(home).join(".local/bin/gh");
+        if local.is_file() {
+            return local;
+        }
+    }
+    std::path::PathBuf::from("gh")
+}
+
 fn gh_cli_token() -> Result<String, String> {
-    let output = std::process::Command::new("gh")
+    let gh_bin = resolve_gh_binary();
+    let output = std::process::Command::new(&gh_bin)
         .args(["auth", "token"])
         .output()
-        .map_err(|error| format!("failed to run `gh auth token`: {error}"))?;
+        .map_err(|error| format!("failed to run `{} auth token`: {error}", gh_bin.display()))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("`gh auth token` failed: {}", stderr.trim()));

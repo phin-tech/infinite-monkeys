@@ -17,6 +17,12 @@
     Worker,
   } from "../lib/types";
 
+  let {
+    onOpenOnboarding,
+  }: {
+    onOpenOnboarding?: () => void;
+  } = $props();
+
   type SettingsSection = "profiles" | "agent_types" | "plugins";
 
   const DEFAULT_AGENT_TYPES: AgentType[] = [
@@ -711,6 +717,15 @@
         </div>
 
         <div class="plan-util-actions">
+          {#if onOpenOnboarding}
+            <button
+              type="button"
+              class="ghost small"
+              onclick={onOpenOnboarding}
+            >
+              Run Onboarding Wizard
+            </button>
+          {/if}
           <button
             type="button"
             class="ghost small"

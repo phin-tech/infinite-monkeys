@@ -233,21 +233,13 @@ export function buildAgentPrompt(run, review) {
   } else if (run?.trigger_kind === "plan_build" && projectId) {
     if (run?.prompt) {
       parts.push(run.prompt);
-    } else if (run?.issue_id) {
-      parts.push(
-        `Execute Infinite Monkeys build issue ${run.issue_id} for plan ${projectId} (run ${runId}).`,
-      );
-      parts.push(
-        `Call \`show_issue\` and \`claim_issue\` for ${run.issue_id}, complete each step with \`complete_step\`, and finish with \`finish_run\`.`,
-      );
     } else {
-      parts.push(`Execute Infinite Monkeys build for plan ${projectId} (run ${runId}).`);
-      parts.push(
-        "Call `plan_status` and `next_step` to claim and execute the next ready work, then call `finish_run`.",
-      );
+      const branchNote = run?.branch ? ` on branch \`${run.branch}\`` : "";
+      const stepNote = run?.step_key ? ` (step \`${run.step_key}\`)` : "";
+      parts.push(`Execute Infinite Monkeys Plan ${projectId}${branchNote}${stepNote} (run ${runId}).`);
     }
     parts.push(
-      'Do not stop to ask for confirmation unless blocked on missing credentials or destructive ambiguity. Finish the task, tick acceptance-criteria checkboxes, call `complete_step`, and call `finish_run` with `outcome: "done"` or `"failed"`.',
+      'Do not stop to ask for confirmation unless blocked on missing credentials or destructive ambiguity. When finished, call `finish_run` with the required `outcome` (`"done"`, `"approved"`, `"changes_requested"`, or `"failed"`).',
     );
   } else {
     parts.push(run?.prompt || `Execute Infinite Monkeys run ${runId}.`);
@@ -321,8 +313,11 @@ export function buildHcLaunchArgs(run, profile, review = null, options = {}) {
   if (run?.trigger_kind) {
     args.push("--label", `monkeys.trigger_kind=${run.trigger_kind}`);
   }
-  if (run?.issue_id) {
-    args.push("--label", `monkeys.issue_id=${run.issue_id}`);
+  if (run?.step_key) {
+    args.push("--label", `monkeys.step_key=${run.step_key}`);
+  }
+  if (run?.branch) {
+    args.push("--label", `monkeys.branch=${run.branch}`);
   }
   if (options.cwd) {
     args.push("--cwd", options.cwd);
@@ -433,10 +428,10 @@ export function describeRun(run, projects, profiles) {
   const profile = findProfileForRun(run, profiles, projects);
   const title = project ? project.name : run?.project_id || run?.id || "Run";
   const who = profile ? profile.label : run?.agent_name || "agent";
-  const subtitle =
-    run?.trigger_kind === "plan_build" && run?.issue_id
-      ? `${triggerLabel(run.trigger_kind)} · ${run.issue_id} · ${who}`
-      : `${triggerLabel(run?.trigger_kind)} · ${who}`;
+  const parts = [run?.step_key || triggerLabel(run?.trigger_kind)];
+  if (run?.branch) parts.push(run.branch);
+  parts.push(who);
+  const subtitle = parts.join(" · ");
   const detail =
     run?.status === "failed" && run?.error
       ? truncateLine(run.error, 110)
@@ -552,7 +547,8 @@ export function demoSnapshot() {
       {
         id: "RUN-DEMO3",
         project_id: "PRJ-DEMO2",
-        issue_id: "ISS-DEMO1",
+        step_key: "implement",
+        branch: "plan/prj-demo2",
         agent_name: "PRF-CODEX",
         trigger_kind: "plan_build",
         status: "queued",

@@ -1,5 +1,3 @@
-import type { CheckboxItem, Issue } from "./types";
-
 const TOKEN_STORAGE_KEY = "imk-token";
 const SERVER_URL_STORAGE_KEY = "imk-server-url";
 const DEFAULT_TAURI_SERVER_URL = "http://127.0.0.1:8088";
@@ -144,49 +142,4 @@ export function formatTime(ts: number | null | undefined): string {
     hour: "2-digit",
     minute: "2-digit",
   });
-}
-
-export function leaseText(
-  issue: Pick<Issue, "claimed_by" | "lease_until">,
-  nowSec: number = Math.floor(Date.now() / 1000),
-): string {
-  if (!issue.claimed_by) return "unclaimed";
-  const remaining = (issue.lease_until || 0) - nowSec;
-  if (!issue.lease_until || remaining <= 0) {
-    return `claimed by ${issue.claimed_by} · lease expired`;
-  }
-  if (remaining < 120) {
-    const mins = Math.floor(remaining / 60);
-    const secs = String(remaining % 60).padStart(2, "0");
-    return `claimed by ${issue.claimed_by} · ${mins}:${secs} left`;
-  }
-  const minutes = Math.ceil(remaining / 60);
-  return `claimed by ${issue.claimed_by} · ${minutes} min left`;
-}
-
-// Mirrors src/checklist.rs parsing rules.
-export function parseCheckboxes(body: string | null | undefined): CheckboxItem[] {
-  if (!body) return [];
-  const lines = body.split(/\r?\n/);
-  const boxes: CheckboxItem[] = [];
-  for (const line of lines) {
-    const trimmed = line.replace(/^[ \t]+/, "");
-    const rest = trimmed.startsWith("- ")
-      ? trimmed.slice(2)
-      : trimmed.startsWith("* ")
-        ? trimmed.slice(2)
-        : null;
-    if (!rest || rest[0] !== "[") continue;
-    const mark = rest[1];
-    if (rest[2] !== "]") continue;
-    if (mark !== " " && mark !== "x" && mark !== "X") continue;
-    const after = rest.slice(3);
-    if (after.length > 0 && after[0] !== " " && after[0] !== "\t") continue;
-    boxes.push({
-      index: boxes.length + 1,
-      ticked: mark === "x" || mark === "X",
-      text: after.trim(),
-    });
-  }
-  return boxes;
 }

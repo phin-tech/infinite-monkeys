@@ -57,7 +57,8 @@
     eventId: number;
     eventKind: string;
     actor: string;
-    issueId: string | null;
+    workflowRunId: string | null;
+    runId: string | null;
     summary: string;
     createdAt: number;
     tone: "ok" | "info" | "warn" | "muted";
@@ -327,12 +328,8 @@
     const out: ActivityEntry[] = [];
     for (const ev of events) {
       if (
-        ev.kind !== "claimed" &&
-        ev.kind !== "build_started" &&
-        ev.kind !== "run_completed" &&
-        ev.kind !== "run_canceled" &&
-        ev.kind !== "completed" &&
-        ev.kind !== "step_completed"
+        ev.kind === "plan_reviewed" ||
+        ev.kind === "approval_changed"
       ) {
         continue;
       }
@@ -340,20 +337,35 @@
         ev.detail && typeof ev.detail === "object"
           ? (ev.detail as Record<string, unknown>)
           : {};
-      const runId = typeof d.run_id === "string" ? d.run_id : null;
+      const runId =
+        ev.run_id ?? (typeof d.run_id === "string" ? d.run_id : null);
+      const workflowRunId =
+        ev.workflow_run_id ??
+        (typeof d.workflow_run_id === "string" ? d.workflow_run_id : null);
       const agentName = typeof d.agent_name === "string" ? d.agent_name : null;
+      const stepKey = typeof d.step_key === "string" ? d.step_key : null;
       const reason = typeof d.reason === "string" ? d.reason : null;
+      const outcome = typeof d.outcome === "string" ? d.outcome : null;
       let summary = ev.kind.replaceAll("_", " ");
       let tone: ActivityEntry["tone"] = "muted";
-      if (ev.kind === "claimed") {
-        summary = ev.issue ? `Claimed ${ev.issue}` : "Claimed task";
+      if (ev.kind === "plan_created") {
+        summary = "Created plan";
         tone = "info";
       } else if (ev.kind === "build_started") {
         const parts = ["Started build"];
-        if (runId) parts.push(runId);
+        if (workflowRunId) parts.push(workflowRunId);
         if (agentName) parts.push(`→ ${agentName}`);
         summary = parts.join(" ");
         tone = "info";
+      } else if (ev.kind === "workflow_started" || ev.kind === "swarm_started") {
+        summary = workflowRunId ? `Started ${workflowRunId}` : ev.kind.replaceAll("_", " ");
+        tone = "info";
+      } else if (ev.kind === "run_finished") {
+        const parts = [runId ? `Finished ${runId}` : "Run finished"];
+        if (stepKey) parts.push(`(${stepKey})`);
+        if (outcome) parts.push(`→ ${outcome}`);
+        summary = parts.join(" ");
+        tone = outcome === "failed" ? "warn" : "ok";
       } else if (ev.kind === "run_completed") {
         summary = [runId ? `Run ${runId} completed` : "Run completed", reason]
           .filter(Boolean)
@@ -364,9 +376,16 @@
           .filter(Boolean)
           .join(" · ");
         tone = "warn";
-      } else if (ev.kind === "completed" || ev.kind === "step_completed") {
-        summary = ev.issue ? `Completed ${ev.issue}` : "Completed step";
-        tone = "ok";
+      } else if (ev.kind === "run_reclaimed" || ev.kind === "run_released") {
+        summary = runId
+          ? `${ev.kind.replaceAll("_", " ")} ${runId}`
+          : ev.kind.replaceAll("_", " ");
+        tone = "warn";
+      } else if (ev.kind === "schedule_triggered" || ev.kind === "webhook_triggered") {
+        summary = [ev.kind.replaceAll("_", " "), workflowRunId ?? runId]
+          .filter(Boolean)
+          .join(" · ");
+        tone = "info";
       }
       out.push({
         kind: "activity",
@@ -374,7 +393,8 @@
         eventId: ev.id,
         eventKind: ev.kind,
         actor: ev.actor,
-        issueId: ev.issue ?? null,
+        workflowRunId,
+        runId,
         summary,
         createdAt: ev.created_at,
         tone,
@@ -580,7 +600,7 @@
         class={["ledger-pill", filter === "activity" && "active"]}
         onclick={() => (filter = "activity")}
       >
-        <span>Claims &amp; Runs</span>
+        <span>Runs &amp; Events</span>
         <span class="ledger-pill-count mono">{activityItems.length}</span>
       </button>
     </div>
@@ -659,8 +679,10 @@
                 <div class="ledger-head-left">
                   <span class="pill {item.tone}">{item.eventKind.replaceAll("_", " ")}</span>
                   <span class="ledger-actor">{item.actor}</span>
-                  {#if item.issueId}
-                    <span class="pill mono">{item.issueId}</span>
+                  {#if item.workflowRunId}
+                    <span class="pill mono">{item.workflowRunId}</span>
+                  {:else if item.runId}
+                    <span class="pill mono">{item.runId}</span>
                   {/if}
                   <span class="ledger-flat-summary">{item.summary}</span>
                 </div>

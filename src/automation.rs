@@ -1,4 +1,5 @@
-//! Durable Run queue, cron and state-transition Schedules, and multi-agent Workflows with loop-backs and cost rollups.
+//! Durable Run queue, cron and Plan-event Schedules, and multi-agent Plan Workflows with loop-backs,
+//! Swarm fan-out/join, and cost rollups.
 //!
 //! Every rule that claims a Run, deduplicates a trigger, enforces `max_loops` or `budget_usd`, or advances a Workflow
 //! lives here rather than in the HTTP layer, so it can be tested without a socket.
@@ -7,49 +8,48 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::checks::{self, CheckResult};
+use crate::checks::{self, CheckContext, CheckResult};
 use crate::cost::{self, Usage};
 use crate::cron::CronExpr;
 use crate::db::{Db, DbError, DbRow, DbVal};
 use crate::state::{
-    BuiltinCheck, IssueState, RunOutcome, RunStatus, ScheduleKind, StepKind, TriggerEventKind,
+    BuiltinCheck, ProjectStatus, RunOutcome, RunStatus, ScheduleKind, StepKind, TriggerEventKind,
     WorkflowRunStatus,
 };
-use crate::store::{
-    Comment, Issue, IssuePatch, Project, Store, WorkError, parse_col, parse_opt_col,
-};
+use crate::store::{Comment, Project, ProjectPatch, Store, WorkError, parse_col, parse_opt_col};
 
 const RUN_COLUMNS: &str = "id, trigger_kind, trigger_id, workflow_run_id, step_key, attempt, via_edge_id, \
-    project_id, issue_id, agent_name, prompt, status, outcome, claimed_by, lease_until, model, \
-    input_tokens, output_tokens, cache_read_tokens, cost_usd, comment_id, error, \
-    created_at, started_at, finished_at, milestone_id";
+    project_id, branch, agent_name, prompt, status, outcome, claimed_by, lease_until, model, \
+    input_tokens, output_tokens, cache_read_tokens, cost_usd, comment_id, output_comment, error, \
+    created_at, started_at, finished_at";
 
-const SCHEDULE_COLUMNS: &str = "id, name, enabled, kind, cron_expr, from_state, to_state, \
-    label_filter, project_id, agent_name, prompt_template, webhook_url, \
-    workflow_id, event_kind, mention_filter, \
+const SCHEDULE_COLUMNS: &str = "id, name, enabled, kind, cron_expr, project_id, agent_name, \
+    prompt_template, webhook_url, workflow_id, event_kind, mention_filter, \
     last_run_at, next_run_at, created_by, created_at, updated_at";
 
-const WORKFLOW_COLUMNS: &str = "id, name, description, enabled, project_id, trigger_state, \
+const WORKFLOW_COLUMNS: &str = "id, name, description, enabled, project_id, is_default, \
     max_loops, budget_usd, created_by, created_at, updated_at, version";
 
-const WORKFLOW_STEP_COLUMNS: &str = "id, workflow_id, step_key, name, step_kind, check_kind, sub_workflow_id, agent_name, \
-    prompt_template, enter_state, is_entry, pos_x, pos_y";
+const WORKFLOW_STEP_COLUMNS: &str = "id, workflow_id, step_key, name, step_kind, check_kind, sub_workflow_id, \
+    agent_name, prompt_template, is_entry, pos_x, pos_y";
 
 const WORKFLOW_EDGE_COLUMNS: &str =
-    "id, workflow_id, from_step, to_step, on_outcome, set_state, label, max_traversals";
+    "id, workflow_id, from_step, to_step, on_outcome, set_project_status, label, max_traversals";
 
-const WORKFLOW_RUN_COLUMNS: &str = "id, workflow_id, issue_id, parent_workflow_run_id, status, current_step, loop_count, \
+const WORKFLOW_RUN_COLUMNS: &str = "id, workflow_id, workflow_version, project_id, parent_workflow_run_id, \
+    slice_key, slice_title, slice_prompt, branch, status, current_step, loop_count, \
     total_input_tokens, total_output_tokens, total_cache_read_tokens, total_cost_usd, \
-    started_by, started_at, finished_at, milestone_id, workflow_version";
+    started_by, started_at, finished_at";
 
 const MAX_SUB_WORKFLOW_DEPTH: usize = 5;
+pub const DEFAULT_PLAN_WORKFLOW_NAME: &str = "Default Plan Workflow";
 
 fn default_true() -> bool {
     true
 }
 
 fn default_max_loops() -> i64 {
-    3
+    10
 }
 
 // -----------------------------------------------------------------------------
@@ -66,8 +66,7 @@ pub struct Run {
     pub attempt: i64,
     pub via_edge_id: Option<String>,
     pub project_id: Option<String>,
-    pub milestone_id: Option<String>,
-    pub issue_id: Option<String>,
+    pub branch: Option<String>,
     pub agent_name: String,
     pub prompt: String,
     pub status: RunStatus,
@@ -80,13 +79,14 @@ pub struct Run {
     pub cache_read_tokens: i64,
     pub cost_usd: f64,
     pub comment_id: Option<i64>,
+    pub output_comment: Option<String>,
     pub error: Option<String>,
     pub created_at: i64,
     pub started_at: Option<i64>,
     pub finished_at: Option<i64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct EnqueueRun<'a> {
     pub trigger_kind: &'a str,
     pub trigger_id: Option<&'a str>,
@@ -95,26 +95,9 @@ pub struct EnqueueRun<'a> {
     pub attempt: i64,
     pub via_edge_id: Option<&'a str>,
     pub project_id: Option<&'a str>,
-    pub issue_id: Option<&'a str>,
+    pub branch: Option<&'a str>,
     pub agent_name: &'a str,
     pub prompt: &'a str,
-}
-
-impl Default for EnqueueRun<'_> {
-    fn default() -> Self {
-        Self {
-            trigger_kind: "",
-            trigger_id: None,
-            workflow_run_id: None,
-            step_key: None,
-            attempt: 1,
-            via_edge_id: None,
-            project_id: None,
-            issue_id: None,
-            agent_name: "",
-            prompt: "",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -124,6 +107,14 @@ pub struct FinishRunInput {
     pub error: Option<String>,
     #[serde(default)]
     pub usage: Usage,
+    /// When true (used by MCP `finish_run`), record outcome and move to `completing`
+    /// without advancing the workflow until the worker reaps the child process.
+    #[serde(default)]
+    pub defer_advance: bool,
+    /// When true (used by `monkeys worker` on child process exit), finalize a
+    /// `completing` run (preserving the agent's recorded outcome) and advance the workflow.
+    #[serde(default)]
+    pub worker_reaped: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -132,6 +123,25 @@ pub struct FinishedRun {
     pub comment: Option<Comment>,
     pub workflow_run: Option<WorkflowRun>,
     pub next_run: Option<Run>,
+}
+
+/// Snapshot of a `Waiting` workflow run sitting on a `StepKind::Check` step, safe to evaluate without holding `Mutex<Store>`.
+#[derive(Debug, Clone)]
+pub struct WaitingCheckSnapshot {
+    pub workflow_run_id: String,
+    pub step_key: String,
+    pub check_kind: BuiltinCheck,
+    pub ctx: CheckContext,
+}
+
+/// Slice specification for explicit opt-in parallel Swarming.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SwarmSliceInput {
+    pub key: String,
+    pub title: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub agent: Option<String>,
 }
 
 /// Adds a queued Run to the durable queue.
@@ -156,18 +166,22 @@ pub fn enqueue_run(store: &Store, input: &EnqueueRun<'_>, now: i64) -> Result<Ru
         )?,
         None => 0,
     };
-    let milestone_id = match input.issue_id {
-        Some(iss_id) => store
-            .issue(iss_id)
-            .ok()
-            .and_then(|issue| issue.milestone),
-        None => None,
-    };
+    let branch = input
+        .branch
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            input
+                .project_id
+                .and_then(|pid| store.project(pid).ok())
+                .and_then(|p| p.branch)
+        });
     store.db().execute(
         "INSERT INTO runs (
              id, trigger_kind, trigger_id, workflow_run_id, step_key, attempt, step_order,
-             via_edge_id, project_id, milestone_id, issue_id, agent_name, prompt, status, created_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'queued', ?14)",
+             via_edge_id, project_id, branch, agent_name, prompt, status, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'queued', ?13)",
         &[
             id.as_str().into(),
             input.trigger_kind.into(),
@@ -178,8 +192,7 @@ pub fn enqueue_run(store: &Store, input: &EnqueueRun<'_>, now: i64) -> Result<Ru
             step_order.into(),
             input.via_edge_id.into(),
             input.project_id.into(),
-            milestone_id.as_deref().into(),
-            input.issue_id.into(),
+            branch.as_deref().into(),
             input.agent_name.into(),
             input.prompt.into(),
             now.into(),
@@ -280,9 +293,6 @@ pub fn claim_next_run(
 }
 
 /// Atomically claims a specific queued Run (or a running Run whose lease has expired) for `agent`.
-///
-/// Returns `WorkError::NotFound` if the Run does not exist, or `WorkError::Conflict` if the Run is
-/// already held by an active, non-expired lease or is in a terminal state.
 pub fn claim_run_by_id(
     store: &Store,
     run_id: &str,
@@ -345,12 +355,20 @@ pub fn claim_run_by_id(
         let note = format!(
             "Re-claimed run {run_id} by {agent} after lease expired (previous holder: {prev_worker}, lease_until: {expired_at})."
         );
-        if let Some(issue_id) = run.issue_id.as_deref() {
-            let _ = store.comment(issue_id, agent, &note, now)?;
+        if let Some(project_id) = run.project_id.as_deref() {
+            let _ = store.comment(
+                project_id,
+                run.workflow_run_id.as_deref(),
+                Some(run_id),
+                agent,
+                &note,
+                now,
+            )?;
         }
         store.record_event(
             run.project_id.as_deref(),
-            run.issue_id.as_deref(),
+            run.workflow_run_id.as_deref(),
+            Some(run_id),
             agent,
             "run_reclaimed",
             &serde_json::json!({
@@ -406,12 +424,7 @@ pub fn renew_run(
 }
 
 /// Releases a running Run held by `agent` back to `queued` so another worker can claim it immediately.
-pub fn release_run(
-    store: &Store,
-    run_id: &str,
-    agent: &str,
-    now: i64,
-) -> Result<Run, WorkError> {
+pub fn release_run(store: &Store, run_id: &str, agent: &str, now: i64) -> Result<Run, WorkError> {
     let run = get_run(store, run_id)?;
     if run.status != RunStatus::Running {
         return Err(WorkError::Conflict(format!(
@@ -440,7 +453,8 @@ pub fn release_run(
     let updated = get_run(store, run_id)?;
     store.record_event(
         updated.project_id.as_deref(),
-        updated.issue_id.as_deref(),
+        updated.workflow_run_id.as_deref(),
+        Some(&updated.id),
         agent,
         "run_released",
         &serde_json::json!({
@@ -453,10 +467,6 @@ pub fn release_run(
 }
 
 /// Closes any open (`queued` or `running`) `plan_review` Runs for `project_id`.
-///
-/// Queued runs are always transitioned to `canceled` (since `queued -> completed` is illegal).
-/// Running runs are transitioned to `completed` with outcome `done` when `complete_running` is true,
-/// or `canceled` otherwise. Records a `"run_completed"` or `"run_canceled"` event for each closed run.
 pub fn close_open_plan_review_runs(
     store: &Store,
     project_id: &str,
@@ -472,7 +482,9 @@ pub fn close_open_plan_review_runs(
            AND status IN ('queued', 'running')
          ORDER BY created_at ASC, step_order ASC, id ASC"
     );
-    let open = store.db().query_all(&sql, &[project_id.into()], run_from_row)?;
+    let open = store
+        .db()
+        .query_all(&sql, &[project_id.into()], run_from_row)?;
     let mut closed = Vec::with_capacity(open.len());
     for run in open {
         let should_complete = complete_running && run.status == RunStatus::Running;
@@ -501,7 +513,8 @@ pub fn close_open_plan_review_runs(
         let updated = get_run(store, &run.id)?;
         store.record_event(
             updated.project_id.as_deref(),
-            updated.issue_id.as_deref(),
+            updated.workflow_run_id.as_deref(),
+            Some(&updated.id),
             actor,
             event_kind,
             &serde_json::json!({
@@ -529,7 +542,8 @@ pub fn cancel_run(store: &Store, run_id: &str, actor: &str, now: i64) -> Result<
     let updated = get_run(store, run_id)?;
     store.record_event(
         updated.project_id.as_deref(),
-        updated.issue_id.as_deref(),
+        updated.workflow_run_id.as_deref(),
+        Some(&updated.id),
         actor,
         "run_canceled",
         &serde_json::json!({
@@ -541,7 +555,8 @@ pub fn cancel_run(store: &Store, run_id: &str, actor: &str, now: i64) -> Result<
     Ok(updated)
 }
 
-/// Completes or fails a Run held by `agent`, records usage/cost, posts any Comment, and advances its Workflow if part of one.
+/// Completes or fails a Run held by `agent`, records usage/cost and `output_comment`, posts a Plan Comment,
+/// and advances its Workflow if part of one.
 pub fn finish_run(
     store: &Store,
     run_id: &str,
@@ -550,7 +565,66 @@ pub fn finish_run(
     now: i64,
 ) -> Result<FinishedRun, WorkError> {
     let run = get_run(store, run_id)?;
-    let target_status = if input.outcome == RunOutcome::Failed {
+
+    // Worker reaping a run that the agent already marked `completing` via MCP:
+    // preserve the agent's recorded outcome/comment/usage, transition to terminal,
+    // and now advance the workflow safely after process exit.
+    if run.status == RunStatus::Completing && input.worker_reaped {
+        let effective_outcome = run.outcome.unwrap_or(input.outcome);
+        let target_status = if effective_outcome == RunOutcome::Failed {
+            RunStatus::Failed
+        } else {
+            RunStatus::Completed
+        };
+        let new_status = run.status.transition(target_status)?;
+        store.db().execute(
+            "UPDATE runs
+             SET status = ?2,
+                 lease_until = NULL,
+                 finished_at = ?3
+             WHERE id = ?1",
+            &[run_id.into(), new_status.into(), now.into()],
+        )?;
+        let updated = get_run(store, run_id)?;
+        store.record_event(
+            updated.project_id.as_deref(),
+            updated.workflow_run_id.as_deref(),
+            Some(&updated.id),
+            agent,
+            "run_finished",
+            &serde_json::json!({
+                "run_id": updated.id,
+                "status": updated.status,
+                "outcome": updated.outcome,
+                "workflow_run_id": updated.workflow_run_id,
+                "step_key": updated.step_key,
+                "model": updated.model,
+                "input_tokens": updated.input_tokens,
+                "output_tokens": updated.output_tokens,
+                "cache_read_tokens": updated.cache_read_tokens,
+                "cost_usd": updated.cost_usd,
+            }),
+            now,
+        )?;
+        let (workflow_run, next_run) = if let Some(ref wf_run_id) = updated.workflow_run_id {
+            let feedback = updated.output_comment.as_deref();
+            let (wf_run, next) =
+                advance_workflow(store, wf_run_id, &updated, effective_outcome, feedback, now)?;
+            (Some(wf_run), next)
+        } else {
+            (None, None)
+        };
+        return Ok(FinishedRun {
+            run: updated,
+            comment: None,
+            workflow_run,
+            next_run,
+        });
+    }
+
+    let target_status = if input.defer_advance {
+        RunStatus::Completing
+    } else if input.outcome == RunOutcome::Failed {
         RunStatus::Failed
     } else {
         RunStatus::Completed
@@ -581,13 +655,62 @@ pub fn finish_run(
     let cache_read_tokens = input.usage.cache_read_tokens.max(0);
     let new_status = run.status.transition(target_status)?;
 
-    let posted_comment = match (run.issue_id.as_deref(), input.comment.as_deref()) {
-        (Some(issue_id), Some(body)) if !body.trim().is_empty() => {
-            Some(store.comment(issue_id, agent, body, now)?)
-        }
+    let output_comment = input
+        .comment
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let posted_comment = match (run.project_id.as_deref(), output_comment.as_deref()) {
+        (Some(project_id), Some(body)) => Some(store.comment(
+            project_id,
+            run.workflow_run_id.as_deref(),
+            Some(run_id),
+            agent,
+            body,
+            now,
+        )?),
         _ => None,
     };
     let comment_id = posted_comment.as_ref().map(|c| c.id);
+
+    if input.defer_advance {
+        store.db().execute(
+            "UPDATE runs
+             SET status = ?2,
+                 outcome = ?3,
+                 model = ?4,
+                 input_tokens = ?5,
+                 output_tokens = ?6,
+                 cache_read_tokens = ?7,
+                 cost_usd = ?8,
+                 comment_id = ?9,
+                 output_comment = ?10,
+                 error = ?11
+             WHERE id = ?1",
+            &[
+                run_id.into(),
+                new_status.into(),
+                input.outcome.into(),
+                input.usage.model.as_deref().into(),
+                input_tokens.into(),
+                output_tokens.into(),
+                cache_read_tokens.into(),
+                cost_usd.into(),
+                comment_id.into(),
+                output_comment.as_deref().into(),
+                input.error.as_deref().into(),
+            ],
+        )?;
+        let updated = get_run(store, run_id)?;
+        return Ok(FinishedRun {
+            run: updated,
+            comment: posted_comment,
+            workflow_run: None,
+            next_run: None,
+        });
+    }
 
     store.db().execute(
         "UPDATE runs
@@ -600,8 +723,9 @@ pub fn finish_run(
              cache_read_tokens = ?7,
              cost_usd = ?8,
              comment_id = ?9,
-             error = ?10,
-             finished_at = ?11
+             output_comment = ?10,
+             error = ?11,
+             finished_at = ?12
          WHERE id = ?1",
         &[
             run_id.into(),
@@ -613,6 +737,7 @@ pub fn finish_run(
             cache_read_tokens.into(),
             cost_usd.into(),
             comment_id.into(),
+            output_comment.as_deref().into(),
             input.error.as_deref().into(),
             now.into(),
         ],
@@ -621,7 +746,8 @@ pub fn finish_run(
     let updated = get_run(store, run_id)?;
     store.record_event(
         updated.project_id.as_deref(),
-        updated.issue_id.as_deref(),
+        updated.workflow_run_id.as_deref(),
+        Some(&updated.id),
         agent,
         "run_finished",
         &serde_json::json!({
@@ -640,7 +766,10 @@ pub fn finish_run(
     )?;
 
     let (workflow_run, next_run) = if let Some(ref wf_run_id) = updated.workflow_run_id {
-        let feedback = posted_comment.as_ref().map(|c| c.body.as_str());
+        let feedback = updated
+            .output_comment
+            .as_deref()
+            .or_else(|| posted_comment.as_ref().map(|c| c.body.as_str()));
         let (wf_run, next) =
             advance_workflow(store, wf_run_id, &updated, input.outcome, feedback, now)?;
         (Some(wf_run), next)
@@ -657,7 +786,7 @@ pub fn finish_run(
 }
 
 // -----------------------------------------------------------------------------
-// Schedules (Cron & State-Transition Triggers)
+// Schedules (Cron & Plan Lifecycle Events)
 // -----------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -667,9 +796,6 @@ pub struct Schedule {
     pub enabled: bool,
     pub kind: ScheduleKind,
     pub cron_expr: Option<String>,
-    pub from_state: Option<IssueState>,
-    pub to_state: Option<IssueState>,
-    pub label_filter: Option<String>,
     pub project_id: Option<String>,
     pub agent_name: String,
     pub prompt_template: String,
@@ -691,9 +817,6 @@ pub struct ScheduleInput {
     pub enabled: bool,
     pub kind: ScheduleKind,
     pub cron_expr: Option<String>,
-    pub from_state: Option<IssueState>,
-    pub to_state: Option<IssueState>,
-    pub label_filter: Option<String>,
     pub project_id: Option<String>,
     #[serde(default)]
     pub agent_name: String,
@@ -715,12 +838,6 @@ pub struct SchedulePatch {
     #[serde(default, deserialize_with = "double_option")]
     pub cron_expr: Option<Option<String>>,
     #[serde(default, deserialize_with = "double_option")]
-    pub from_state: Option<Option<IssueState>>,
-    #[serde(default, deserialize_with = "double_option")]
-    pub to_state: Option<Option<IssueState>>,
-    #[serde(default, deserialize_with = "double_option")]
-    pub label_filter: Option<Option<String>>,
-    #[serde(default, deserialize_with = "double_option")]
     pub project_id: Option<Option<String>>,
     pub agent_name: Option<String>,
     pub prompt_template: Option<String>,
@@ -734,7 +851,7 @@ pub struct SchedulePatch {
     pub mention_filter: Option<Option<String>>,
 }
 
-/// Creates a cron, state-transition, or lifecycle-event Schedule.
+/// Creates a cron or Plan lifecycle-event Schedule.
 pub fn create_schedule(
     store: &Store,
     input: &ScheduleInput,
@@ -757,7 +874,6 @@ pub fn create_schedule(
         input.enabled,
         input.kind,
         input.cron_expr.as_deref(),
-        input.to_state,
         input.project_id.as_deref(),
         &input.agent_name,
         workflow_id,
@@ -768,20 +884,16 @@ pub fn create_schedule(
     let id = new_id("SCH");
     store.db().execute(
         "INSERT INTO schedules (
-             id, name, enabled, kind, cron_expr, from_state, to_state, label_filter,
-             project_id, agent_name, prompt_template, webhook_url,
-             workflow_id, event_kind, mention_filter, next_run_at,
+             id, name, enabled, kind, cron_expr, project_id, agent_name, prompt_template,
+             webhook_url, workflow_id, event_kind, mention_filter, next_run_at,
              created_by, created_at, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?18)",
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15)",
         &[
             id.as_str().into(),
             input.name.as_str().into(),
             input.enabled.into(),
             input.kind.into(),
             input.cron_expr.as_deref().into(),
-            input.from_state.into(),
-            input.to_state.into(),
-            input.label_filter.as_deref().into(),
             input.project_id.as_deref().into(),
             input.agent_name.as_str().into(),
             input.prompt_template.as_str().into(),
@@ -799,7 +911,7 @@ pub fn create_schedule(
 
 /// Lists all Schedules in creation order.
 pub fn list_schedules(store: &Store) -> Result<Vec<Schedule>, WorkError> {
-    let sql = format!("SELECT {SCHEDULE_COLUMNS} FROM schedules ORDER BY created_at, id");
+    let sql = format!("SELECT {SCHEDULE_COLUMNS} FROM schedules ORDER BY created_at ASC, id ASC");
     Ok(store.db().query_all(&sql, &[], schedule_from_row)?)
 }
 
@@ -812,7 +924,7 @@ pub fn get_schedule(store: &Store, id: &str) -> Result<Schedule, WorkError> {
         .ok_or_else(|| WorkError::NotFound(id.to_string()))
 }
 
-/// Applies a partial update to an existing Schedule, recomputing `next_run_at` when cron timing or enabled changes.
+/// Updates a Schedule's fields and recomputes `next_run_at` for cron schedules.
 pub fn update_schedule(
     store: &Store,
     id: &str,
@@ -825,18 +937,6 @@ pub fn update_schedule(
     let cron_expr = match &patch.cron_expr {
         Some(value) => value.as_deref(),
         None => current.cron_expr.as_deref(),
-    };
-    let from_state = match &patch.from_state {
-        Some(value) => *value,
-        None => current.from_state,
-    };
-    let to_state = match &patch.to_state {
-        Some(value) => *value,
-        None => current.to_state,
-    };
-    let label_filter = match &patch.label_filter {
-        Some(value) => value.as_deref(),
-        None => current.label_filter.as_deref(),
     };
     let project_id = match &patch.project_id {
         Some(value) => value.as_deref(),
@@ -852,10 +952,7 @@ pub fn update_schedule(
         None => current.webhook_url.as_deref(),
     };
     let workflow_id = match &patch.workflow_id {
-        Some(value) => value
-            .as_deref()
-            .map(str::trim)
-            .filter(|text| !text.is_empty()),
+        Some(value) => value.as_deref().map(str::trim).filter(|v| !v.is_empty()),
         None => current.workflow_id.as_deref(),
     };
     let event_kind = match &patch.event_kind {
@@ -863,20 +960,16 @@ pub fn update_schedule(
         None => current.event_kind,
     };
     let mention_filter = match &patch.mention_filter {
-        Some(value) => value
-            .as_deref()
-            .map(str::trim)
-            .filter(|text| !text.is_empty()),
+        Some(value) => value.as_deref().map(str::trim).filter(|v| !v.is_empty()),
         None => current.mention_filter.as_deref(),
     };
 
-    let computed_next = validate_schedule_fields(
+    let next_run_at = validate_schedule_fields(
         store,
         name,
         enabled,
         current.kind,
         cron_expr,
-        to_state,
         project_id,
         agent_name,
         workflow_id,
@@ -884,31 +977,17 @@ pub fn update_schedule(
         now,
     )?;
 
-    let cron_changed = patch.cron_expr.is_some() && cron_expr != current.cron_expr.as_deref();
-    let reenabled = !current.enabled && enabled;
-    let next_run_at = if current.kind != ScheduleKind::Cron || !enabled {
-        None
-    } else if cron_changed || reenabled || current.next_run_at.is_none() {
-        computed_next
-    } else {
-        current.next_run_at
-    };
-
     store.db().execute(
         "UPDATE schedules SET
-             name = ?2, enabled = ?3, cron_expr = ?4, from_state = ?5, to_state = ?6,
-             label_filter = ?7, project_id = ?8, agent_name = ?9, prompt_template = ?10,
-             webhook_url = ?11, workflow_id = ?12, event_kind = ?13, mention_filter = ?14,
-             next_run_at = ?15, updated_at = ?16
+             name = ?2, enabled = ?3, cron_expr = ?4, project_id = ?5, agent_name = ?6,
+             prompt_template = ?7, webhook_url = ?8, workflow_id = ?9, event_kind = ?10,
+             mention_filter = ?11, next_run_at = ?12, updated_at = ?13
          WHERE id = ?1",
         &[
             id.into(),
             name.into(),
             enabled.into(),
             cron_expr.into(),
-            from_state.into(),
-            to_state.into(),
-            label_filter.into(),
             project_id.into(),
             agent_name.into(),
             prompt_template.into(),
@@ -923,7 +1002,7 @@ pub fn update_schedule(
     get_schedule(store, id)
 }
 
-/// Deletes a Schedule. Past Runs remain for audit history.
+/// Deletes a Schedule by id.
 pub fn delete_schedule(store: &Store, id: &str) -> Result<(), WorkError> {
     let changed = store
         .db()
@@ -934,71 +1013,55 @@ pub fn delete_schedule(store: &Store, id: &str) -> Result<(), WorkError> {
     Ok(())
 }
 
-/// Triggers a Schedule manually: starts its Workflow on the top ready Issue in its Project when configured,
-/// or falls back to enqueuing a single Run. Returns `(run, schedule.webhook_url)`.
+/// Manually fires a Schedule immediately, starting its Workflow on `project_id` or enqueuing a Run.
 pub fn trigger_schedule(
     store: &Store,
     id: &str,
+    project_id_override: Option<&str>,
     actor: &str,
     now: i64,
 ) -> Result<(Run, Option<String>), WorkError> {
     let schedule = get_schedule(store, id)?;
-    if let Some(wf_id) = schedule
+    let target_project = project_id_override.or(schedule.project_id.as_deref());
+    let run = if let Some(wf_id) = schedule
         .workflow_id
         .as_deref()
-        .filter(|value| !value.trim().is_empty())
+        .filter(|v| !v.trim().is_empty())
     {
-        if let Some(pid) = schedule.project_id.as_deref() {
-            let status = crate::plan::plan_status(store, pid, now)?;
-            if let Some(issue) = status.ready.first() {
-                let (wf_run, run) = start_workflow(store, wf_id, &issue.id, actor, now)?;
-                store.db().execute(
-                    "UPDATE schedules SET last_run_at = ?2, updated_at = ?2 WHERE id = ?1",
-                    &[schedule.id.as_str().into(), now.into()],
-                )?;
-                store.record_event(
-                    Some(pid),
-                    Some(&issue.id),
-                    actor,
-                    "schedule_triggered",
-                    &serde_json::json!({
-                        "schedule_id": schedule.id,
-                        "workflow_id": wf_id,
-                        "workflow_run_id": wf_run.id,
-                        "run_id": run.id,
-                        "trigger": "manual",
-                    }),
-                    now,
-                )?;
-                return Ok((run, schedule.webhook_url));
-            }
-        }
-        if schedule.agent_name.trim().is_empty() {
-            return Err(WorkError::Conflict(format!(
-                "schedule {id} targets workflow {wf_id}, but no ready issue or fallback agent_name is available"
-            )));
-        }
-    }
-
-    let run = enqueue_run(
-        store,
-        &EnqueueRun {
-            trigger_kind: "manual",
-            trigger_id: Some(&schedule.id),
-            project_id: schedule.project_id.as_deref(),
-            agent_name: &schedule.agent_name,
-            prompt: &schedule.prompt_template,
-            ..EnqueueRun::default()
-        },
-        now,
-    )?;
+        let pid = target_project.ok_or_else(|| {
+            WorkError::Invalid(format!(
+                "schedule {id} targets workflow {wf_id} and requires a project_id"
+            ))
+        })?;
+        let (_wf_run, run) = start_workflow(store, wf_id, pid, actor, now)?;
+        run
+    } else {
+        let project = target_project.and_then(|pid| store.project(pid).ok());
+        let prompt = match project.as_ref() {
+            Some(p) => render_prompt(&schedule.prompt_template, p, None),
+            None => schedule.prompt_template.clone(),
+        };
+        enqueue_run(
+            store,
+            &EnqueueRun {
+                trigger_kind: "manual",
+                trigger_id: Some(&schedule.id),
+                project_id: target_project,
+                agent_name: &schedule.agent_name,
+                prompt: &prompt,
+                ..EnqueueRun::default()
+            },
+            now,
+        )?
+    };
     store.db().execute(
         "UPDATE schedules SET last_run_at = ?2, updated_at = ?2 WHERE id = ?1",
         &[schedule.id.as_str().into(), now.into()],
     )?;
     store.record_event(
-        schedule.project_id.as_deref(),
-        None,
+        target_project,
+        run.workflow_run_id.as_deref(),
+        Some(&run.id),
         actor,
         "schedule_triggered",
         &serde_json::json!({
@@ -1011,12 +1074,12 @@ pub fn trigger_schedule(
     Ok((run, schedule.webhook_url))
 }
 
-/// Lists all Runs triggered by `schedule_id`, newest first.
+/// Lists Runs triggered by a Schedule, newest first.
 pub fn runs_for_schedule(store: &Store, schedule_id: &str) -> Result<Vec<Run>, WorkError> {
     get_schedule(store, schedule_id)?;
     let sql = format!(
         "SELECT {RUN_COLUMNS} FROM runs
-         WHERE trigger_id = ?1 AND trigger_kind IN ('cron', 'state_transition', 'event', 'manual')
+         WHERE trigger_id = ?1 AND trigger_kind IN ('cron', 'event', 'manual')
          ORDER BY created_at DESC, id DESC"
     );
     Ok(store
@@ -1050,7 +1113,6 @@ pub fn tick_cron_schedules(
             ))
         })?;
         let next_run_at = expr.next_after(now);
-        // Advance next_run_at even when no ready issue exists so a workflow schedule cannot spin every tick.
         store.db().execute(
             "UPDATE schedules SET last_run_at = ?2, next_run_at = ?3, updated_at = ?2 WHERE id = ?1",
             &[schedule.id.as_str().into(), now.into(), next_run_at.into()],
@@ -1061,22 +1123,14 @@ pub fn tick_cron_schedules(
             .as_deref()
             .filter(|value| !value.trim().is_empty())
         {
-            let mut started_wf = None;
-            if let Some(pid) = schedule.project_id.as_deref() {
-                let status = crate::plan::plan_status(store, pid, now)?;
-                for issue in &status.ready {
-                    if !has_active_workflow_run(store, wf_id, &issue.id)? {
-                        let (wf_run, run) =
-                            start_workflow(store, wf_id, &issue.id, "scheduler", now)?;
-                        started_wf = Some((wf_run, run, issue.id.clone()));
-                        break;
-                    }
-                }
-            }
-            if let Some((wf_run, run, issue_id)) = started_wf {
+            if let Some(pid) = schedule.project_id.as_deref()
+                && !has_active_workflow_run(store, wf_id, pid)?
+            {
+                let (wf_run, run) = start_workflow(store, wf_id, pid, "scheduler", now)?;
                 store.record_event(
-                    schedule.project_id.as_deref(),
-                    Some(&issue_id),
+                    Some(pid),
+                    Some(&wf_run.id),
+                    Some(&run.id),
                     "scheduler",
                     "schedule_triggered",
                     &serde_json::json!({
@@ -1096,6 +1150,14 @@ pub fn tick_cron_schedules(
             }
         }
 
+        let project = schedule
+            .project_id
+            .as_deref()
+            .and_then(|pid| store.project(pid).ok());
+        let prompt = match project.as_ref() {
+            Some(p) => render_prompt(&schedule.prompt_template, p, None),
+            None => schedule.prompt_template.clone(),
+        };
         let run = enqueue_run(
             store,
             &EnqueueRun {
@@ -1103,7 +1165,7 @@ pub fn tick_cron_schedules(
                 trigger_id: Some(&schedule.id),
                 project_id: schedule.project_id.as_deref(),
                 agent_name: &schedule.agent_name,
-                prompt: &schedule.prompt_template,
+                prompt: &prompt,
                 ..EnqueueRun::default()
             },
             now,
@@ -1111,6 +1173,7 @@ pub fn tick_cron_schedules(
         store.record_event(
             schedule.project_id.as_deref(),
             None,
+            Some(&run.id),
             "scheduler",
             "schedule_triggered",
             &serde_json::json!({
@@ -1125,177 +1188,27 @@ pub fn tick_cron_schedules(
     Ok(triggered)
 }
 
-/// Evaluates state-transition Schedules and auto-trigger Workflows after an Issue changes state.
-pub fn on_issue_state_changed(
+/// Evaluates enabled `event` Schedules for a Plan lifecycle event.
+fn fire_plan_event_schedules(
     store: &Store,
-    issue: &Issue,
-    from_state: IssueState,
-    to_state: IssueState,
-    actor: &str,
-    now: i64,
-) -> Result<Vec<(Run, Option<String>)>, WorkError> {
-    let mut enqueued = Vec::new();
-
-    let sched_sql = format!(
-        "SELECT {SCHEDULE_COLUMNS} FROM schedules
-         WHERE enabled = 1 AND kind = 'state_transition' AND to_state = ?1
-         ORDER BY created_at ASC, id ASC"
-    );
-    let schedules = store
-        .db()
-        .query_all(&sched_sql, &[to_state.into()], schedule_from_row)?;
-
-    for schedule in schedules {
-        if let Some(required_from) = schedule.from_state
-            && required_from != from_state
-        {
-            continue;
-        }
-        if let Some(ref required_project) = schedule.project_id
-            && issue.project.as_deref() != Some(required_project.as_str())
-        {
-            continue;
-        }
-        if let Some(ref required_label) = schedule.label_filter
-            && !required_label.is_empty()
-            && !issue.labels.iter().any(|label| label == required_label)
-        {
-            continue;
-        }
-
-        if let Some(wf_id) = schedule
-            .workflow_id
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-        {
-            if has_active_workflow_run(store, wf_id, &issue.id)? {
-                continue;
-            }
-            let (wf_run, run) = start_workflow(store, wf_id, &issue.id, actor, now)?;
-            store.db().execute(
-                "UPDATE schedules SET last_run_at = ?2, updated_at = ?2 WHERE id = ?1",
-                &[schedule.id.as_str().into(), now.into()],
-            )?;
-            store.record_event(
-                issue.project.as_deref(),
-                Some(&issue.id),
-                actor,
-                "schedule_triggered",
-                &serde_json::json!({
-                    "schedule_id": schedule.id,
-                    "workflow_id": wf_id,
-                    "workflow_run_id": wf_run.id,
-                    "run_id": run.id,
-                    "trigger": "state_transition",
-                    "from_state": from_state,
-                    "to_state": to_state,
-                }),
-                now,
-            )?;
-            enqueued.push((run, schedule.webhook_url));
-            continue;
-        }
-
-        // Deduplicate while an earlier run from this schedule for the same Issue is still active.
-        let active = store.db().query_row(
-            "SELECT COUNT(*) FROM runs
-             WHERE trigger_kind = 'state_transition'
-               AND trigger_id = ?1
-               AND issue_id = ?2
-               AND status IN ('queued', 'running')",
-            &[schedule.id.as_str().into(), issue.id.as_str().into()],
-            |row| row.get_i64(0),
-        )?;
-        if active > 0 {
-            continue;
-        }
-
-        let project = issue_project(store, issue);
-        let prompt = render_prompt(
-            &schedule.prompt_template,
-            issue,
-            Some(to_state),
-            project.as_ref(),
-        );
-        let run = enqueue_run(
-            store,
-            &EnqueueRun {
-                trigger_kind: "state_transition",
-                trigger_id: Some(&schedule.id),
-                project_id: issue.project.as_deref(),
-                issue_id: Some(&issue.id),
-                agent_name: &schedule.agent_name,
-                prompt: &prompt,
-                ..EnqueueRun::default()
-            },
-            now,
-        )?;
-        store.db().execute(
-            "UPDATE schedules SET last_run_at = ?2, updated_at = ?2 WHERE id = ?1",
-            &[schedule.id.as_str().into(), now.into()],
-        )?;
-        store.record_event(
-            issue.project.as_deref(),
-            Some(&issue.id),
-            actor,
-            "schedule_triggered",
-            &serde_json::json!({
-                "schedule_id": schedule.id,
-                "run_id": run.id,
-                "trigger": "state_transition",
-                "from_state": from_state,
-                "to_state": to_state,
-            }),
-            now,
-        )?;
-        enqueued.push((run, schedule.webhook_url));
-    }
-
-    let wf_sql = format!(
-        "SELECT {WORKFLOW_COLUMNS} FROM workflows
-         WHERE enabled = 1 AND trigger_state = ?1
-         ORDER BY created_at ASC, id ASC"
-    );
-    let workflows = store
-        .db()
-        .query_all(&wf_sql, &[to_state.into()], workflow_from_row)?;
-
-    for workflow in workflows {
-        if let Some(ref required_project) = workflow.project_id
-            && issue.project.as_deref() != Some(required_project.as_str())
-        {
-            continue;
-        }
-        if has_active_workflow_run(store, &workflow.id, &issue.id)? {
-            continue;
-        }
-        let (_wf_run, run) = start_workflow(store, &workflow.id, &issue.id, actor, now)?;
-        enqueued.push((run, None));
-    }
-
-    Ok(enqueued)
-}
-
-/// Evaluates enabled `event` Schedules for `issue_created`, launching a Workflow or enqueuing a Run.
-pub fn on_issue_created(
-    store: &Store,
-    issue: &Issue,
+    event_kind: TriggerEventKind,
+    project_id: &str,
     actor: &str,
     now: i64,
 ) -> Result<Vec<(Run, Option<String>)>, WorkError> {
     let sql = format!(
         "SELECT {SCHEDULE_COLUMNS} FROM schedules
-         WHERE enabled = 1 AND kind = 'event' AND event_kind = 'issue_created'
+         WHERE enabled = 1 AND kind = 'event' AND event_kind = ?1
          ORDER BY created_at ASC, id ASC"
     );
-    let schedules = store.db().query_all(&sql, &[], schedule_from_row)?;
+    let schedules = store
+        .db()
+        .query_all(&sql, &[event_kind.into()], schedule_from_row)?;
+    let project = store.project(project_id)?;
     let mut enqueued = Vec::new();
 
     for schedule in schedules {
-        if !matches_project(&schedule, issue.project.as_deref()) {
-            continue;
-        }
-        if !matches_label_filter(&schedule, &issue.labels) {
+        if !matches_project(&schedule, Some(project_id)) {
             continue;
         }
         if let Some(wf_id) = schedule
@@ -1303,17 +1216,18 @@ pub fn on_issue_created(
             .as_deref()
             .filter(|value| !value.trim().is_empty())
         {
-            if has_active_workflow_run(store, wf_id, &issue.id)? {
+            if has_active_workflow_run(store, wf_id, project_id)? {
                 continue;
             }
-            let (wf_run, run) = start_workflow(store, wf_id, &issue.id, actor, now)?;
+            let (wf_run, run) = start_workflow(store, wf_id, project_id, actor, now)?;
             store.db().execute(
                 "UPDATE schedules SET last_run_at = ?2, updated_at = ?2 WHERE id = ?1",
                 &[schedule.id.as_str().into(), now.into()],
             )?;
             store.record_event(
-                issue.project.as_deref(),
-                Some(&issue.id),
+                Some(project_id),
+                Some(&wf_run.id),
+                Some(&run.id),
                 actor,
                 "schedule_triggered",
                 &serde_json::json!({
@@ -1322,7 +1236,7 @@ pub fn on_issue_created(
                     "workflow_run_id": wf_run.id,
                     "run_id": run.id,
                     "trigger": "event",
-                    "event_kind": TriggerEventKind::IssueCreated,
+                    "event_kind": event_kind,
                 }),
                 now,
             )?;
@@ -1332,15 +1246,13 @@ pub fn on_issue_created(
         if schedule.agent_name.trim().is_empty() {
             continue;
         }
-        let project = issue_project(store, issue);
-        let prompt = render_prompt(&schedule.prompt_template, issue, None, project.as_ref());
+        let prompt = render_prompt(&schedule.prompt_template, &project, None);
         let run = enqueue_run(
             store,
             &EnqueueRun {
                 trigger_kind: "event",
                 trigger_id: Some(&schedule.id),
-                project_id: issue.project.as_deref(),
-                issue_id: Some(&issue.id),
+                project_id: Some(project_id),
                 agent_name: &schedule.agent_name,
                 prompt: &prompt,
                 ..EnqueueRun::default()
@@ -1352,222 +1264,117 @@ pub fn on_issue_created(
             &[schedule.id.as_str().into(), now.into()],
         )?;
         store.record_event(
-            issue.project.as_deref(),
-            Some(&issue.id),
+            Some(project_id),
+            None,
+            Some(&run.id),
             actor,
             "schedule_triggered",
             &serde_json::json!({
                 "schedule_id": schedule.id,
                 "run_id": run.id,
                 "trigger": "event",
-                "event_kind": TriggerEventKind::IssueCreated,
+                "event_kind": event_kind,
             }),
             now,
         )?;
         enqueued.push((run, schedule.webhook_url));
     }
-
     Ok(enqueued)
 }
 
-/// Evaluates enabled `event` Schedules for `plan_approved`, starting Workflows on every ready Issue or enqueuing a project-level Run.
 pub fn on_plan_approved(
     store: &Store,
     project_id: &str,
     actor: &str,
     now: i64,
 ) -> Result<Vec<(Run, Option<String>)>, WorkError> {
-    let sql = format!(
-        "SELECT {SCHEDULE_COLUMNS} FROM schedules
-         WHERE enabled = 1 AND kind = 'event' AND event_kind = 'plan_approved'
-         ORDER BY created_at ASC, id ASC"
-    );
-    let schedules = store.db().query_all(&sql, &[], schedule_from_row)?;
-    let mut enqueued = Vec::new();
-
-    for schedule in schedules {
-        if !matches_project(&schedule, Some(project_id)) {
-            continue;
-        }
-        if let Some(wf_id) = schedule
-            .workflow_id
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-        {
-            let status = crate::plan::plan_status(store, project_id, now)?;
-            let mut started_any = false;
-            for issue in &status.ready {
-                if has_active_workflow_run(store, wf_id, &issue.id)? {
-                    continue;
-                }
-                let (wf_run, run) = start_workflow(store, wf_id, &issue.id, actor, now)?;
-                store.record_event(
-                    Some(project_id),
-                    Some(&issue.id),
-                    actor,
-                    "schedule_triggered",
-                    &serde_json::json!({
-                        "schedule_id": schedule.id,
-                        "workflow_id": wf_id,
-                        "workflow_run_id": wf_run.id,
-                        "run_id": run.id,
-                        "trigger": "event",
-                        "event_kind": TriggerEventKind::PlanApproved,
-                    }),
-                    now,
-                )?;
-                enqueued.push((run, schedule.webhook_url.clone()));
-                started_any = true;
-            }
-            if started_any {
-                store.db().execute(
-                    "UPDATE schedules SET last_run_at = ?2, updated_at = ?2 WHERE id = ?1",
-                    &[schedule.id.as_str().into(), now.into()],
-                )?;
-            }
-            continue;
-        }
-        if schedule.agent_name.trim().is_empty() {
-            continue;
-        }
-        let run = enqueue_run(
-            store,
-            &EnqueueRun {
-                trigger_kind: "event",
-                trigger_id: Some(&schedule.id),
-                project_id: Some(project_id),
-                agent_name: &schedule.agent_name,
-                prompt: &schedule.prompt_template,
-                ..EnqueueRun::default()
-            },
-            now,
-        )?;
-        store.db().execute(
-            "UPDATE schedules SET last_run_at = ?2, updated_at = ?2 WHERE id = ?1",
-            &[schedule.id.as_str().into(), now.into()],
-        )?;
-        store.record_event(
-            Some(project_id),
-            None,
-            actor,
-            "schedule_triggered",
-            &serde_json::json!({
-                "schedule_id": schedule.id,
-                "run_id": run.id,
-                "trigger": "event",
-                "event_kind": TriggerEventKind::PlanApproved,
-            }),
-            now,
-        )?;
-        enqueued.push((run, schedule.webhook_url));
-    }
-
-    Ok(enqueued)
+    store.record_event(
+        Some(project_id),
+        None,
+        None,
+        actor,
+        "plan_approved",
+        &serde_json::json!({ "project_id": project_id }),
+        now,
+    )?;
+    fire_plan_event_schedules(
+        store,
+        TriggerEventKind::PlanApproved,
+        project_id,
+        actor,
+        now,
+    )
 }
 
-/// Evaluates enabled `event` Schedules for `plan_changes_requested`, starting Workflows on ready Issues or enqueuing a project-level Run.
 pub fn on_plan_changes_requested(
     store: &Store,
     project_id: &str,
     actor: &str,
     now: i64,
 ) -> Result<Vec<(Run, Option<String>)>, WorkError> {
-    let sql = format!(
-        "SELECT {SCHEDULE_COLUMNS} FROM schedules
-         WHERE enabled = 1 AND kind = 'event' AND event_kind = 'plan_changes_requested'
-         ORDER BY created_at ASC, id ASC"
-    );
-    let schedules = store.db().query_all(&sql, &[], schedule_from_row)?;
-    let mut enqueued = Vec::new();
+    store.record_event(
+        Some(project_id),
+        None,
+        None,
+        actor,
+        "plan_changes_requested",
+        &serde_json::json!({ "project_id": project_id }),
+        now,
+    )?;
+    fire_plan_event_schedules(
+        store,
+        TriggerEventKind::PlanChangesRequested,
+        project_id,
+        actor,
+        now,
+    )
+}
 
-    for schedule in schedules {
-        if !matches_project(&schedule, Some(project_id)) {
-            continue;
-        }
-        if let Some(wf_id) = schedule
-            .workflow_id
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-        {
-            let status = crate::plan::plan_status(store, project_id, now)?;
-            let mut started_any = false;
-            for issue in &status.ready {
-                if has_active_workflow_run(store, wf_id, &issue.id)? {
-                    continue;
-                }
-                let (wf_run, run) = start_workflow(store, wf_id, &issue.id, actor, now)?;
-                store.record_event(
-                    Some(project_id),
-                    Some(&issue.id),
-                    actor,
-                    "schedule_triggered",
-                    &serde_json::json!({
-                        "schedule_id": schedule.id,
-                        "workflow_id": wf_id,
-                        "workflow_run_id": wf_run.id,
-                        "run_id": run.id,
-                        "trigger": "event",
-                        "event_kind": TriggerEventKind::PlanChangesRequested,
-                    }),
-                    now,
-                )?;
-                enqueued.push((run, schedule.webhook_url.clone()));
-                started_any = true;
-            }
-            if started_any {
-                store.db().execute(
-                    "UPDATE schedules SET last_run_at = ?2, updated_at = ?2 WHERE id = ?1",
-                    &[schedule.id.as_str().into(), now.into()],
-                )?;
-            }
-            continue;
-        }
-        if schedule.agent_name.trim().is_empty() {
-            continue;
-        }
-        let run = enqueue_run(
-            store,
-            &EnqueueRun {
-                trigger_kind: "event",
-                trigger_id: Some(&schedule.id),
-                project_id: Some(project_id),
-                agent_name: &schedule.agent_name,
-                prompt: &schedule.prompt_template,
-                ..EnqueueRun::default()
-            },
-            now,
-        )?;
-        store.db().execute(
-            "UPDATE schedules SET last_run_at = ?2, updated_at = ?2 WHERE id = ?1",
-            &[schedule.id.as_str().into(), now.into()],
-        )?;
-        store.record_event(
-            Some(project_id),
-            None,
-            actor,
-            "schedule_triggered",
-            &serde_json::json!({
-                "schedule_id": schedule.id,
-                "run_id": run.id,
-                "trigger": "event",
-                "event_kind": TriggerEventKind::PlanChangesRequested,
-            }),
-            now,
-        )?;
-        enqueued.push((run, schedule.webhook_url));
-    }
-
-    Ok(enqueued)
+pub fn on_plan_completed(
+    store: &Store,
+    project_id: &str,
+    actor: &str,
+    now: i64,
+) -> Result<Vec<(Run, Option<String>)>, WorkError> {
+    store.record_event(
+        Some(project_id),
+        None,
+        None,
+        actor,
+        "plan_completed",
+        &serde_json::json!({ "project_id": project_id }),
+        now,
+    )?;
+    fire_plan_event_schedules(
+        store,
+        TriggerEventKind::PlanCompleted,
+        project_id,
+        actor,
+        now,
+    )
 }
 
 /// Evaluates enabled `event` Schedules for `comment_created`, guarding against self-loops and matching `mention_filter`.
 pub fn on_comment_created(
     store: &Store,
-    issue: &Issue,
+    project: &Project,
     comment: &Comment,
     actor: &str,
     now: i64,
 ) -> Result<Vec<(Run, Option<String>)>, WorkError> {
+    store.record_event(
+        Some(&project.id),
+        comment.workflow_run_id.as_deref(),
+        comment.run_id.as_deref(),
+        actor,
+        "comment_created",
+        &serde_json::json!({
+            "project_id": project.id,
+            "comment_id": comment.id,
+            "agent": comment.agent,
+        }),
+        now,
+    )?;
     let sql = format!(
         "SELECT {SCHEDULE_COLUMNS} FROM schedules
          WHERE enabled = 1 AND kind = 'event' AND event_kind = 'comment_created'
@@ -1578,13 +1385,9 @@ pub fn on_comment_created(
     let mut enqueued = Vec::new();
 
     for schedule in schedules {
-        if !matches_project(&schedule, issue.project.as_deref()) {
+        if !matches_project(&schedule, Some(&project.id)) {
             continue;
         }
-        if !matches_label_filter(&schedule, &issue.labels) {
-            continue;
-        }
-        // Skip comments authored by the target agent to prevent self-triggering reply loops.
         if !schedule.agent_name.trim().is_empty() && comment.agent == schedule.agent_name {
             continue;
         }
@@ -1605,10 +1408,10 @@ pub fn on_comment_created(
             .as_deref()
             .filter(|value| !value.trim().is_empty())
         {
-            if has_active_workflow_run(store, wf_id, &issue.id)? {
+            if has_active_workflow_run(store, wf_id, &project.id)? {
                 continue;
             }
-            let (wf_run, mut run) = start_workflow(store, wf_id, &issue.id, actor, now)?;
+            let (wf_run, mut run) = start_workflow(store, wf_id, &project.id, actor, now)?;
             let prompt = if run.prompt.trim().is_empty() {
                 comment_block
             } else {
@@ -1624,8 +1427,9 @@ pub fn on_comment_created(
                 &[schedule.id.as_str().into(), now.into()],
             )?;
             store.record_event(
-                issue.project.as_deref(),
-                Some(&issue.id),
+                Some(&project.id),
+                Some(&wf_run.id),
+                Some(&run.id),
                 actor,
                 "schedule_triggered",
                 &serde_json::json!({
@@ -1645,8 +1449,7 @@ pub fn on_comment_created(
         if schedule.agent_name.trim().is_empty() {
             continue;
         }
-        let project = issue_project(store, issue);
-        let base_prompt = render_prompt(&schedule.prompt_template, issue, None, project.as_ref());
+        let base_prompt = render_prompt(&schedule.prompt_template, project, None);
         let prompt = if base_prompt.trim().is_empty() {
             comment_block
         } else {
@@ -1657,8 +1460,7 @@ pub fn on_comment_created(
             &EnqueueRun {
                 trigger_kind: "event",
                 trigger_id: Some(&schedule.id),
-                project_id: issue.project.as_deref(),
-                issue_id: Some(&issue.id),
+                project_id: Some(&project.id),
                 agent_name: &schedule.agent_name,
                 prompt: &prompt,
                 ..EnqueueRun::default()
@@ -1670,8 +1472,9 @@ pub fn on_comment_created(
             &[schedule.id.as_str().into(), now.into()],
         )?;
         store.record_event(
-            issue.project.as_deref(),
-            Some(&issue.id),
+            Some(&project.id),
+            None,
+            Some(&run.id),
             actor,
             "schedule_triggered",
             &serde_json::json!({
@@ -1690,7 +1493,7 @@ pub fn on_comment_created(
 }
 
 // -----------------------------------------------------------------------------
-// Multi-Agent Workflows
+// Multi-Agent Plan Workflows
 // -----------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -1700,7 +1503,7 @@ pub struct Workflow {
     pub description: String,
     pub enabled: bool,
     pub project_id: Option<String>,
-    pub trigger_state: Option<IssueState>,
+    pub is_default: bool,
     pub max_loops: i64,
     pub budget_usd: Option<f64>,
     pub version: i64,
@@ -1722,7 +1525,6 @@ pub struct WorkflowStep {
     pub sub_workflow_id: Option<String>,
     pub agent_name: String,
     pub prompt_template: String,
-    pub enter_state: Option<IssueState>,
     pub is_entry: bool,
     pub pos_x: f64,
     pub pos_y: f64,
@@ -1735,7 +1537,7 @@ pub struct WorkflowEdge {
     pub from_step: String,
     pub to_step: Option<String>,
     pub on_outcome: RunOutcome,
-    pub set_state: Option<IssueState>,
+    pub set_project_status: Option<ProjectStatus>,
     pub label: String,
     #[serde(default)]
     pub max_traversals: Option<i64>,
@@ -1753,9 +1555,12 @@ pub struct WorkflowRun {
     pub id: String,
     pub workflow_id: String,
     pub workflow_version: i64,
-    pub issue_id: String,
-    pub milestone_id: Option<String>,
+    pub project_id: String,
     pub parent_workflow_run_id: Option<String>,
+    pub slice_key: Option<String>,
+    pub slice_title: Option<String>,
+    pub slice_prompt: Option<String>,
+    pub branch: Option<String>,
     pub status: WorkflowRunStatus,
     pub current_step: Option<String>,
     pub loop_count: i64,
@@ -1788,7 +1593,6 @@ pub struct WorkflowStepInput {
     pub agent_name: String,
     #[serde(default)]
     pub prompt_template: String,
-    pub enter_state: Option<IssueState>,
     #[serde(default)]
     pub is_entry: bool,
     #[serde(default)]
@@ -1802,7 +1606,8 @@ pub struct WorkflowEdgeInput {
     pub from_step: String,
     pub to_step: Option<String>,
     pub on_outcome: RunOutcome,
-    pub set_state: Option<IssueState>,
+    #[serde(default)]
+    pub set_project_status: Option<ProjectStatus>,
     #[serde(default)]
     pub label: String,
     #[serde(default)]
@@ -1816,14 +1621,201 @@ pub struct WorkflowInput {
     pub description: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
     pub project_id: Option<String>,
-    pub trigger_state: Option<IssueState>,
+    #[serde(default)]
+    pub is_default: bool,
     #[serde(default = "default_max_loops")]
     pub max_loops: i64,
+    #[serde(default)]
     pub budget_usd: Option<f64>,
     pub steps: Vec<WorkflowStepInput>,
     #[serde(default)]
     pub edges: Vec<WorkflowEdgeInput>,
+}
+
+/// Ensures the server's 6-step **Default Plan Workflow** exists and returns it.
+///
+/// Graph: `implement` ↔ `code_review` → `create_pr` → `ci_and_pr_gate` ↔ `fix_pr` → `merge` (Plan status = `completed`).
+pub fn ensure_default_plan_workflow(store: &Store, now: i64) -> Result<WorkflowDetail, WorkError> {
+    if let Some(existing) = store.db().query_opt(
+        &format!(
+            "SELECT {WORKFLOW_COLUMNS} FROM workflows
+             WHERE is_default = 1 OR name = ?1
+             ORDER BY is_default DESC, created_at ASC
+             LIMIT 1"
+        ),
+        &[DEFAULT_PLAN_WORKFLOW_NAME.into()],
+        workflow_from_row,
+    )? {
+        let steps = load_workflow_steps(store, &existing.id)?;
+        let edges = load_workflow_edges(store, &existing.id)?;
+        return Ok(WorkflowDetail {
+            workflow: existing,
+            steps,
+            edges,
+        });
+    }
+
+    let input = WorkflowInput {
+        name: DEFAULT_PLAN_WORKFLOW_NAME.to_string(),
+        description: "Default end-to-end Plan workflow: implement, code review, open PR, CI/conflict/review gate, fix PR, and merge.".to_string(),
+        enabled: true,
+        project_id: None,
+        is_default: true,
+        max_loops: 10,
+        budget_usd: None,
+        steps: vec![
+            WorkflowStepInput {
+                step_key: "implement".to_string(),
+                name: "Implement".to_string(),
+                step_kind: StepKind::Agent,
+                check_kind: None,
+                sub_workflow_id: None,
+                agent_name: "build".to_string(),
+                prompt_template: "Implement the approved Plan specification for **{{project.name}}** (`{{project.id}}`) on branch `{{project.branch}}` (base `{{project.default_branch}}`).\n\n{{slice.prompt}}\n\n### Specification (v{{project.spec_version}})\n{{project.spec}}\n\nRun tests and linters, commit your changes, and call `finish_run` with `outcome=\"done\"` and a concise summary.".to_string(),
+                is_entry: true,
+                pos_x: 0.0,
+                pos_y: 0.0,
+            },
+            WorkflowStepInput {
+                step_key: "code_review".to_string(),
+                name: "Code Review".to_string(),
+                step_kind: StepKind::Agent,
+                check_kind: None,
+                sub_workflow_id: None,
+                agent_name: "code_review".to_string(),
+                prompt_template: "Review branch `{{project.branch}}` against `origin/{{project.default_branch}}` for Plan **{{project.name}}** (`{{project.id}}`).\n\nRun `git diff origin/{{project.default_branch}}...HEAD` and verify against the spec:\n\n{{project.spec}}\n\nCall `finish_run` with `outcome=\"approved\"` if ready, or `outcome=\"changes_requested\"` with specific actionable feedback.".to_string(),
+                is_entry: false,
+                pos_x: 240.0,
+                pos_y: 0.0,
+            },
+            WorkflowStepInput {
+                step_key: "create_pr".to_string(),
+                name: "Create PR".to_string(),
+                step_kind: StepKind::Check,
+                check_kind: Some(BuiltinCheck::CreatePr),
+                sub_workflow_id: None,
+                agent_name: String::new(),
+                prompt_template: String::new(),
+                is_entry: false,
+                pos_x: 480.0,
+                pos_y: 0.0,
+            },
+            WorkflowStepInput {
+                step_key: "ci_and_pr_gate".to_string(),
+                name: "CI & PR Gate".to_string(),
+                step_kind: StepKind::Check,
+                check_kind: Some(BuiltinCheck::PrGate),
+                sub_workflow_id: None,
+                agent_name: String::new(),
+                prompt_template: String::new(),
+                is_entry: false,
+                pos_x: 720.0,
+                pos_y: 0.0,
+            },
+            WorkflowStepInput {
+                step_key: "fix_pr".to_string(),
+                name: "Fix PR".to_string(),
+                step_kind: StepKind::Agent,
+                check_kind: None,
+                sub_workflow_id: None,
+                agent_name: "build".to_string(),
+                prompt_template: "Remediate PR {{project.pr_url}} on branch `{{project.branch}}` (base `{{project.default_branch}}`).\n\nFetch `origin/{{project.default_branch}}`, rebase if conflicted, fix CI failures or review comments reported below, verify tests, commit, and call `finish_run` with `outcome=\"done\"`.".to_string(),
+                is_entry: false,
+                pos_x: 720.0,
+                pos_y: 180.0,
+            },
+            WorkflowStepInput {
+                step_key: "merge".to_string(),
+                name: "Merge PR".to_string(),
+                step_kind: StepKind::Check,
+                check_kind: Some(BuiltinCheck::MergePr),
+                sub_workflow_id: None,
+                agent_name: String::new(),
+                prompt_template: String::new(),
+                is_entry: false,
+                pos_x: 960.0,
+                pos_y: 0.0,
+            },
+        ],
+        edges: vec![
+            WorkflowEdgeInput {
+                from_step: "implement".to_string(),
+                to_step: Some("code_review".to_string()),
+                on_outcome: RunOutcome::Done,
+                set_project_status: None,
+                label: "done".to_string(),
+                max_traversals: None,
+            },
+            WorkflowEdgeInput {
+                from_step: "code_review".to_string(),
+                to_step: Some("implement".to_string()),
+                on_outcome: RunOutcome::ChangesRequested,
+                set_project_status: None,
+                label: "changes requested".to_string(),
+                max_traversals: Some(3),
+            },
+            WorkflowEdgeInput {
+                from_step: "code_review".to_string(),
+                to_step: Some("create_pr".to_string()),
+                on_outcome: RunOutcome::Approved,
+                set_project_status: None,
+                label: "approved".to_string(),
+                max_traversals: None,
+            },
+            WorkflowEdgeInput {
+                from_step: "create_pr".to_string(),
+                to_step: Some("ci_and_pr_gate".to_string()),
+                on_outcome: RunOutcome::Done,
+                set_project_status: None,
+                label: "done".to_string(),
+                max_traversals: None,
+            },
+            WorkflowEdgeInput {
+                from_step: "ci_and_pr_gate".to_string(),
+                to_step: Some("fix_pr".to_string()),
+                on_outcome: RunOutcome::ChangesRequested,
+                set_project_status: None,
+                label: "fix".to_string(),
+                max_traversals: Some(5),
+            },
+            WorkflowEdgeInput {
+                from_step: "fix_pr".to_string(),
+                to_step: Some("ci_and_pr_gate".to_string()),
+                on_outcome: RunOutcome::Done,
+                set_project_status: None,
+                label: "recheck".to_string(),
+                max_traversals: None,
+            },
+            WorkflowEdgeInput {
+                from_step: "ci_and_pr_gate".to_string(),
+                to_step: Some("merge".to_string()),
+                on_outcome: RunOutcome::Approved,
+                set_project_status: None,
+                label: "clean".to_string(),
+                max_traversals: None,
+            },
+            WorkflowEdgeInput {
+                from_step: "merge".to_string(),
+                to_step: Some("ci_and_pr_gate".to_string()),
+                on_outcome: RunOutcome::ChangesRequested,
+                set_project_status: None,
+                label: "sha race".to_string(),
+                max_traversals: Some(3),
+            },
+            WorkflowEdgeInput {
+                from_step: "merge".to_string(),
+                to_step: None,
+                on_outcome: RunOutcome::Done,
+                set_project_status: Some(ProjectStatus::Completed),
+                label: "merged".to_string(),
+                max_traversals: None,
+            },
+        ],
+    };
+
+    create_workflow(store, &input, "system", now)
 }
 
 /// Validates and creates a Workflow with its steps and transition edges.
@@ -1836,9 +1828,15 @@ pub fn create_workflow(
     let entry_index = validate_workflow_input(store, input, None)?;
     let id = new_id("WFL");
     store.db().with_transaction(|tx| {
+        if input.is_default {
+            tx.execute(
+                "UPDATE workflows SET is_default = 0 WHERE is_default = 1",
+                &[],
+            )?;
+        }
         tx.execute(
             "INSERT INTO workflows (
-                 id, name, description, enabled, project_id, trigger_state,
+                 id, name, description, enabled, project_id, is_default,
                  max_loops, budget_usd, created_by, created_at, updated_at
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
             &[
@@ -1847,7 +1845,7 @@ pub fn create_workflow(
                 input.description.as_str().into(),
                 input.enabled.into(),
                 input.project_id.as_deref().into(),
-                input.trigger_state.into(),
+                input.is_default.into(),
                 input.max_loops.into(),
                 input.budget_usd.into(),
                 actor.into(),
@@ -1878,8 +1876,9 @@ fn record_workflow_revision(
     now: i64,
 ) -> Result<(), WorkError> {
     let rev_id = new_id("WVR");
-    let snapshot_json = serde_json::to_string(detail)
-        .map_err(|err| WorkError::Invalid(format!("failed to serialize workflow revision: {err}")))?;
+    let snapshot_json = serde_json::to_string(detail).map_err(|err| {
+        WorkError::Invalid(format!("failed to serialize workflow revision: {err}"))
+    })?;
     store.db().execute(
         "INSERT INTO workflow_revisions (id, workflow_id, version, snapshot_json, created_by, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -1924,7 +1923,9 @@ pub fn list_workflow_revisions(
 
 /// Lists all Workflows with their steps and edges.
 pub fn list_workflows(store: &Store) -> Result<Vec<WorkflowDetail>, WorkError> {
-    let sql = format!("SELECT {WORKFLOW_COLUMNS} FROM workflows ORDER BY created_at, id");
+    let sql = format!(
+        "SELECT {WORKFLOW_COLUMNS} FROM workflows ORDER BY is_default DESC, created_at, id"
+    );
     let workflows = store.db().query_all(&sql, &[], workflow_from_row)?;
     let mut details = Vec::with_capacity(workflows.len());
     for workflow in workflows {
@@ -1965,10 +1966,16 @@ pub fn replace_workflow(
     get_workflow(store, id)?;
     let entry_index = validate_workflow_input(store, input, Some(id))?;
     store.db().with_transaction(|tx| {
+        if input.is_default {
+            tx.execute(
+                "UPDATE workflows SET is_default = 0 WHERE is_default = 1 AND id != ?1",
+                &[id.into()],
+            )?;
+        }
         tx.execute(
             "UPDATE workflows SET
                  name = ?2, description = ?3, enabled = ?4, project_id = ?5,
-                 trigger_state = ?6, max_loops = ?7, budget_usd = ?8, updated_at = ?9,
+                 is_default = ?6, max_loops = ?7, budget_usd = ?8, updated_at = ?9,
                  version = version + 1
              WHERE id = ?1",
             &[
@@ -1977,7 +1984,7 @@ pub fn replace_workflow(
                 input.description.as_str().into(),
                 input.enabled.into(),
                 input.project_id.as_deref().into(),
-                input.trigger_state.into(),
+                input.is_default.into(),
                 input.max_loops.into(),
                 input.budget_usd.into(),
                 now.into(),
@@ -2009,27 +2016,186 @@ pub fn delete_workflow(store: &Store, id: &str) -> Result<(), WorkError> {
     Ok(())
 }
 
-/// Starts a Workflow execution on an Issue, moving the Issue to the entry step's `enter_state` and enqueuing its first Run.
+/// Ensures `project` has a canonical branch assigned (`plan/<project_id_lower>` by default).
+pub fn ensure_project_branch(
+    store: &Store,
+    project: &Project,
+    now: i64,
+) -> Result<Project, WorkError> {
+    if project
+        .branch
+        .as_deref()
+        .is_some_and(|b| !b.trim().is_empty())
+    {
+        return Ok(project.clone());
+    }
+    let default_branch_name = format!("plan/{}", project.id.to_ascii_lowercase());
+    store.update_project(
+        &project.id,
+        &ProjectPatch {
+            branch: Some(Some(default_branch_name)),
+            ..ProjectPatch::default()
+        },
+        now,
+    )
+}
+
+/// Starts a Workflow execution directly on a Plan (`project_id`).
 pub fn start_workflow(
     store: &Store,
     workflow_id: &str,
-    issue_id: &str,
+    project_id: &str,
     actor: &str,
     now: i64,
 ) -> Result<(WorkflowRun, Run), WorkError> {
-    start_workflow_with_parent(store, workflow_id, issue_id, None, actor, now)
+    let project = store.project(project_id)?;
+    let project = ensure_project_branch(store, &project, now)?;
+    start_workflow_internal(
+        store,
+        workflow_id,
+        &project,
+        None,
+        None,
+        project.branch.as_deref(),
+        None,
+        actor,
+        now,
+    )
 }
 
-fn start_workflow_with_parent(
+/// Spawns parallel child `WorkflowRun`s for explicit opt-in Swarming under a parent `WorkflowRun`.
+pub fn swarm_plan(
+    store: &Store,
+    project_id: &str,
+    slices: &[SwarmSliceInput],
+    slice_workflow_id: Option<&str>,
+    actor: &str,
+    now: i64,
+) -> Result<(WorkflowRun, Vec<WorkflowRun>), WorkError> {
+    if slices.is_empty() {
+        return Err(WorkError::Invalid(
+            "swarm requires at least one slice".to_string(),
+        ));
+    }
+    let mut seen_keys = HashSet::with_capacity(slices.len());
+    for slice in slices {
+        let key = slice.key.trim();
+        if key.is_empty()
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(WorkError::Invalid(format!(
+                "invalid swarm slice key '{}': must match [a-zA-Z0-9_-]+",
+                slice.key
+            )));
+        }
+        if !seen_keys.insert(key.to_ascii_lowercase()) {
+            return Err(WorkError::Invalid(format!(
+                "duplicate swarm slice key '{}'",
+                slice.key
+            )));
+        }
+    }
+
+    let project = store.project(project_id)?;
+    let project = ensure_project_branch(store, &project, now)?;
+    let wf_id = match slice_workflow_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(project.workflow_id.as_deref())
+    {
+        Some(id) => {
+            get_workflow(store, id)?;
+            id.to_string()
+        }
+        None => ensure_default_plan_workflow(store, now)?.workflow.id,
+    };
+
+    let parent_wf_id = new_id("WFR");
+    store.db().execute(
+        "INSERT INTO workflow_runs (
+             id, workflow_id, workflow_version, project_id, branch, status, current_step, loop_count,
+             started_by, started_at
+         ) VALUES (?1, ?2, (SELECT version FROM workflows WHERE id = ?2), ?3, ?4, 'waiting', 'swarm', 0, ?5, ?6)",
+        &[
+            parent_wf_id.as_str().into(),
+            wf_id.as_str().into(),
+            project.id.as_str().into(),
+            project.branch.as_deref().into(),
+            actor.into(),
+            now.into(),
+        ],
+    )?;
+
+    let children =
+        spawn_swarm_children(store, &parent_wf_id, &project, &wf_id, slices, actor, now)?;
+    store.record_event(
+        Some(&project.id),
+        Some(&parent_wf_id),
+        None,
+        actor,
+        "swarm_started",
+        &serde_json::json!({
+            "parent_workflow_run_id": parent_wf_id,
+            "slice_count": children.len(),
+            "slice_workflow_id": wf_id,
+        }),
+        now,
+    )?;
+    Ok((get_workflow_run_row(store, &parent_wf_id)?, children))
+}
+
+fn spawn_swarm_children(
+    store: &Store,
+    parent_wf_run_id: &str,
+    project: &Project,
+    slice_workflow_id: &str,
+    slices: &[SwarmSliceInput],
+    actor: &str,
+    now: i64,
+) -> Result<Vec<WorkflowRun>, WorkError> {
+    let mut children = Vec::with_capacity(slices.len());
+    for slice in slices {
+        let slice_branch = format!(
+            "plan/{}/{}",
+            project.id.to_ascii_lowercase(),
+            slice.key.trim().to_ascii_lowercase()
+        );
+        let agent_override = slice
+            .agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let (child_wf_run, _first_run) = start_workflow_internal(
+            store,
+            slice_workflow_id,
+            project,
+            Some(parent_wf_run_id),
+            Some(slice),
+            Some(&slice_branch),
+            agent_override,
+            actor,
+            now,
+        )?;
+        children.push(child_wf_run);
+    }
+    Ok(children)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_workflow_internal(
     store: &Store,
     workflow_id: &str,
-    issue_id: &str,
+    project: &Project,
     parent_workflow_run_id: Option<&str>,
+    slice: Option<&SwarmSliceInput>,
+    branch_override: Option<&str>,
+    agent_override: Option<&str>,
     actor: &str,
     now: i64,
 ) -> Result<(WorkflowRun, Run), WorkError> {
     let detail = get_workflow(store, workflow_id)?;
-    let mut issue = store.issue(issue_id)?;
     let entry = detail
         .steps
         .iter()
@@ -2051,79 +2217,81 @@ fn start_workflow_with_parent(
         }
     }
 
+    let branch = branch_override
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .map(str::to_string)
+        .or_else(|| project.branch.clone());
+
     let wf_run_id = new_id("WFR");
     store.db().execute(
         "INSERT INTO workflow_runs (
-             id, workflow_id, workflow_version, issue_id, milestone_id, parent_workflow_run_id, status, current_step, loop_count,
-             started_by, started_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running', ?7, 0, ?8, ?9)",
+             id, workflow_id, workflow_version, project_id, parent_workflow_run_id,
+             slice_key, slice_title, slice_prompt, branch,
+             status, current_step, loop_count, started_by, started_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'running', ?10, 0, ?11, ?12)",
         &[
             wf_run_id.as_str().into(),
             workflow_id.into(),
             detail.workflow.version.into(),
-            issue_id.into(),
-            issue.milestone.as_deref().into(),
+            project.id.as_str().into(),
             parent_workflow_run_id.into(),
+            slice.map(|s| s.key.as_str()).into(),
+            slice.map(|s| s.title.as_str()).into(),
+            slice.map(|s| s.prompt.as_str()).into(),
+            branch.as_deref().into(),
             entry.step_key.as_str().into(),
             actor.into(),
             now.into(),
         ],
     )?;
 
-    if let Some(enter_state) = entry.enter_state
-        && issue.state != enter_state
-    {
-        let (updated, _) = store.update_issue(
-            issue_id,
-            &IssuePatch {
-                state: Some(enter_state),
-                ..IssuePatch::default()
-            },
-            now,
-        )?;
-        issue = updated;
-    }
+    store.record_event(
+        Some(&project.id),
+        Some(&wf_run_id),
+        None,
+        actor,
+        "workflow_started",
+        &serde_json::json!({
+            "workflow_id": workflow_id,
+            "workflow_run_id": wf_run_id,
+            "parent_workflow_run_id": parent_workflow_run_id,
+            "step_key": entry.step_key,
+            "branch": branch,
+            "slice_key": slice.map(|s| s.key.as_str()),
+        }),
+        now,
+    )?;
 
     if entry.step_kind == StepKind::Check {
-        store.record_event(
-            issue.project.as_deref(),
-            Some(issue_id),
-            actor,
-            "workflow_started",
-            &serde_json::json!({
-                "workflow_id": workflow_id,
-                "workflow_run_id": wf_run_id,
-                "parent_workflow_run_id": parent_workflow_run_id,
-                "step_key": entry.step_key,
-            }),
-            now,
-        )?;
         let (wf_run, next_run, check_run) =
             execute_check_step(store, &wf_run_id, entry, None, 0, now)?;
         return Ok((wf_run, next_run.unwrap_or(check_run)));
     }
 
     if entry.step_kind == StepKind::SubWorkflow {
-        store.record_event(
-            issue.project.as_deref(),
-            Some(issue_id),
-            actor,
-            "workflow_started",
-            &serde_json::json!({
-                "workflow_id": workflow_id,
-                "workflow_run_id": wf_run_id,
-                "parent_workflow_run_id": parent_workflow_run_id,
-                "step_key": entry.step_key,
-            }),
-            now,
-        )?;
         let (wf_run, next_run, child_run) =
             execute_sub_workflow_step(store, &wf_run_id, entry, None, 0, actor, now)?;
         return Ok((wf_run, next_run.unwrap_or(child_run)));
     }
 
-    let project = issue_project(store, &issue);
-    let prompt = render_prompt(&entry.prompt_template, &issue, None, project.as_ref());
+    if entry.step_kind == StepKind::Swarm {
+        let wf_run = park_at_waiting(store, &wf_run_id, &entry.step_key, 0, now)?;
+        let marker_run = record_marker_run(
+            store,
+            &wf_run,
+            &entry.step_key,
+            None,
+            "swarm",
+            "Waiting for swarm slice definitions",
+            now,
+        )?;
+        return Ok((wf_run, marker_run));
+    }
+
+    let wf_run = get_workflow_run_row(store, &wf_run_id)?;
+    let prompt = render_prompt(&entry.prompt_template, project, Some(&wf_run));
+    let resolved_agent = resolve_step_agent(store, entry, project, agent_override);
     let run = enqueue_run(
         store,
         &EnqueueRun {
@@ -2133,59 +2301,37 @@ fn start_workflow_with_parent(
             step_key: Some(&entry.step_key),
             attempt: 1,
             via_edge_id: None,
-            project_id: issue.project.as_deref(),
-            issue_id: Some(issue_id),
-            agent_name: &entry.agent_name,
+            project_id: Some(&project.id),
+            branch: branch.as_deref(),
+            agent_name: &resolved_agent,
             prompt: &prompt,
         },
         now,
     )?;
 
-    store.record_event(
-        issue.project.as_deref(),
-        Some(issue_id),
-        actor,
-        "workflow_started",
-        &serde_json::json!({
-            "workflow_id": workflow_id,
-            "workflow_run_id": wf_run_id,
-            "step_key": entry.step_key,
-            "run_id": run.id,
-        }),
-        now,
-    )?;
-
-    Ok((get_workflow_run_row(store, &wf_run_id)?, run))
+    Ok((wf_run, run))
 }
 
-/// Lists Workflow runs newest first, optionally filtered by `milestone_id`.
-pub fn list_workflow_runs_by_milestone(
-    store: &Store,
-    milestone_id: &str,
-) -> Result<Vec<WorkflowRun>, WorkError> {
-    let sql = format!(
-        "SELECT {WORKFLOW_RUN_COLUMNS} FROM workflow_runs WHERE milestone_id = ?1 ORDER BY started_at DESC, id DESC"
-    );
-    Ok(store
-        .db()
-        .query_all(&sql, &[milestone_id.into()], workflow_run_from_row)?)
-}
-
-/// Lists Workflow runs newest first, optionally filtered by `workflow_id` and/or `issue_id`.
+/// Lists Workflow runs newest first, optionally filtered by `project_id`, `workflow_id`, and/or `status`.
 pub fn list_workflow_runs(
     store: &Store,
+    project_id: Option<&str>,
     workflow_id: Option<&str>,
-    issue_id: Option<&str>,
+    status: Option<WorkflowRunStatus>,
 ) -> Result<Vec<WorkflowRun>, WorkError> {
     let mut clauses = Vec::new();
     let mut values: Vec<DbVal> = Vec::new();
+    if let Some(pid) = project_id {
+        values.push(pid.into());
+        clauses.push(format!("project_id = ?{}", values.len()));
+    }
     if let Some(wf_id) = workflow_id {
         values.push(wf_id.into());
         clauses.push(format!("workflow_id = ?{}", values.len()));
     }
-    if let Some(iss_id) = issue_id {
-        values.push(iss_id.into());
-        clauses.push(format!("issue_id = ?{}", values.len()));
+    if let Some(st) = status {
+        values.push(st.into());
+        clauses.push(format!("status = ?{}", values.len()));
     }
     let where_sql = if clauses.is_empty() {
         String::new()
@@ -2196,6 +2342,24 @@ pub fn list_workflow_runs(
         "SELECT {WORKFLOW_RUN_COLUMNS} FROM workflow_runs {where_sql} ORDER BY started_at DESC, id DESC"
     );
     Ok(store.db().query_all(&sql, &values, workflow_run_from_row)?)
+}
+
+/// Returns the most recent active (`running`, `waiting`, `paused_*`) WorkflowRun for a Plan, if any.
+pub fn active_workflow_run_for_project(
+    store: &Store,
+    project_id: &str,
+) -> Result<Option<WorkflowRun>, WorkError> {
+    let sql = format!(
+        "SELECT {WORKFLOW_RUN_COLUMNS} FROM workflow_runs
+         WHERE project_id = ?1
+           AND parent_workflow_run_id IS NULL
+           AND status IN ('running', 'waiting', 'paused_max_loops', 'paused_budget')
+         ORDER BY started_at DESC, id DESC
+         LIMIT 1"
+    );
+    Ok(store
+        .db()
+        .query_opt(&sql, &[project_id.into()], workflow_run_from_row)?)
 }
 
 /// Returns a Workflow run together with every step Run belonging to it, in execution order.
@@ -2213,7 +2377,222 @@ pub fn get_workflow_run(store: &Store, id: &str) -> Result<WorkflowRunDetail, Wo
     })
 }
 
-/// Resumes a `paused_max_loops` or `paused_budget` Workflow run by re-enqueuing its `current_step`.
+/// Returns child `WorkflowRun`s belonging to a parent (Swarm or SubWorkflow).
+pub fn child_workflow_runs(
+    store: &Store,
+    parent_workflow_run_id: &str,
+) -> Result<Vec<WorkflowRun>, WorkError> {
+    let sql = format!(
+        "SELECT {WORKFLOW_RUN_COLUMNS} FROM workflow_runs
+         WHERE parent_workflow_run_id = ?1
+         ORDER BY started_at ASC, id ASC"
+    );
+    Ok(store.db().query_all(
+        &sql,
+        &[parent_workflow_run_id.into()],
+        workflow_run_from_row,
+    )?)
+}
+
+/// Snapshots all `Waiting` workflow runs whose `current_step` is a `StepKind::Check` step.
+pub fn list_waiting_check_runs(store: &Store) -> Result<Vec<WaitingCheckSnapshot>, WorkError> {
+    let rows = store.db().query_all(
+        "SELECT wr.id, wr.project_id, wr.branch, ws.step_key, ws.check_kind
+         FROM workflow_runs wr
+         JOIN workflow_steps ws
+           ON ws.workflow_id = wr.workflow_id
+          AND ws.step_key = wr.current_step
+         WHERE wr.status = 'waiting'
+           AND ws.step_kind = 'check'
+           AND ws.check_kind IS NOT NULL",
+        &[],
+        |row| {
+            Ok((
+                row.get_string(0)?,
+                row.get_string(1)?,
+                row.get_opt_string(2)?,
+                row.get_string(3)?,
+                parse_col(BuiltinCheck::parse(&row.get_string(4)?))?,
+            ))
+        },
+    )?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (workflow_run_id, project_id, branch, step_key, check_kind) in rows {
+        if let Ok(project) = store.project(&project_id) {
+            out.push(WaitingCheckSnapshot {
+                workflow_run_id,
+                step_key,
+                check_kind,
+                ctx: CheckContext::from_project(&project, branch.as_deref()),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Applies the result of a lock-free check poll only if the workflow run is still `Waiting` at the same step.
+pub fn apply_check_poll_result(
+    store: &Store,
+    snap: &WaitingCheckSnapshot,
+    result: CheckResult,
+    now: i64,
+) -> Result<bool, WorkError> {
+    let CheckResult::Outcome {
+        outcome,
+        comment,
+        pr_url,
+    } = result
+    else {
+        return Ok(false);
+    };
+
+    let wf_run = match get_workflow_run_row(store, &snap.workflow_run_id) {
+        Ok(wf) => wf,
+        Err(WorkError::NotFound(_)) => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    if wf_run.status != WorkflowRunStatus::Waiting
+        || wf_run.current_step.as_deref() != Some(snap.step_key.as_str())
+    {
+        return Ok(false);
+    }
+
+    let actor = "builtin-check";
+    if let Some(url) = pr_url {
+        store.update_project_by(
+            &wf_run.project_id,
+            &ProjectPatch {
+                pr_url: Some(Some(url)),
+                ..ProjectPatch::default()
+            },
+            actor,
+            now,
+        )?;
+    }
+
+    let posted_comment = if !comment.trim().is_empty() {
+        Some(store.comment(
+            &wf_run.project_id,
+            Some(&wf_run.id),
+            None,
+            actor,
+            &comment,
+            now,
+        )?)
+    } else {
+        None
+    };
+
+    let attempt = max_attempt_for_step(store, &wf_run.id, &snap.step_key)? + 1;
+    let step_order = next_step_order(store, &wf_run.id)?;
+    let run_id = new_id("RUN");
+    store.db().execute(
+        "INSERT INTO runs (
+             id, trigger_kind, trigger_id, workflow_run_id, step_key, attempt, step_order,
+             project_id, branch, agent_name, prompt, status, outcome,
+             cost_usd, comment_id, output_comment, created_at, started_at, finished_at
+         ) VALUES (?1, 'builtin_check', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'completed', ?11, 0.0, ?12, ?13, ?14, ?14, ?14)",
+        &[
+            run_id.as_str().into(),
+            wf_run.workflow_id.as_str().into(),
+            wf_run.id.as_str().into(),
+            snap.step_key.as_str().into(),
+            attempt.into(),
+            step_order.into(),
+            wf_run.project_id.as_str().into(),
+            wf_run.branch.as_deref().into(),
+            actor.into(),
+            snap.check_kind.as_str().into(),
+            outcome.into(),
+            posted_comment.as_ref().map(|c| c.id).into(),
+            (!comment.trim().is_empty()).then_some(comment.as_str()).into(),
+            now.into(),
+        ],
+    )?;
+
+    let running_status = wf_run.status.transition(WorkflowRunStatus::Running)?;
+    store.db().execute(
+        "UPDATE workflow_runs SET status = ?2, finished_at = NULL WHERE id = ?1",
+        &[wf_run.id.as_str().into(), running_status.into()],
+    )?;
+
+    route_workflow_edge(
+        store,
+        &wf_run.id,
+        &snap.step_key,
+        outcome,
+        actor,
+        Some(&comment),
+        now,
+    )?;
+    Ok(true)
+}
+
+/// Returns the latest top-level `WorkflowRun` for `project_id` if it is in a resumable state
+/// (`paused`, `paused_max_loops`, `paused_budget`, or `failed`).
+pub fn resumable_workflow_run_for_project(
+    store: &Store,
+    project_id: &str,
+) -> Result<Option<WorkflowRun>, WorkError> {
+    let latest = store.db().query_opt(
+        &format!(
+            "SELECT {WORKFLOW_RUN_COLUMNS} FROM workflow_runs
+             WHERE project_id = ?1 AND parent_workflow_run_id IS NULL
+             ORDER BY started_at DESC, id DESC
+             LIMIT 1"
+        ),
+        &[project_id.into()],
+        workflow_run_from_row,
+    )?;
+    Ok(latest.filter(|wf| {
+        matches!(
+            wf.status,
+            WorkflowRunStatus::Paused
+                | WorkflowRunStatus::PausedMaxLoops
+                | WorkflowRunStatus::PausedBudget
+                | WorkflowRunStatus::Failed
+        )
+    }))
+}
+
+/// Pauses an active (`running` or `waiting`) Workflow run at its `current_step`,
+/// canceling any in-flight step runs so it can be durably resumed later.
+pub fn pause_workflow_run(
+    store: &Store,
+    id: &str,
+    actor: &str,
+    now: i64,
+) -> Result<WorkflowRun, WorkError> {
+    let wf_run = get_workflow_run_row(store, id)?;
+    let next_status = wf_run.status.transition(WorkflowRunStatus::Paused)?;
+    store.db().execute(
+        "UPDATE workflow_runs SET status = ?2 WHERE id = ?1",
+        &[id.into(), next_status.into()],
+    )?;
+    store.db().execute(
+        "UPDATE runs
+         SET status = 'canceled', lease_until = NULL, finished_at = ?2
+         WHERE workflow_run_id = ?1 AND status IN ('queued', 'running', 'completing')",
+        &[id.into(), now.into()],
+    )?;
+    store.record_event(
+        Some(&wf_run.project_id),
+        Some(id),
+        None,
+        actor,
+        "workflow_paused",
+        &serde_json::json!({
+            "workflow_id": wf_run.workflow_id,
+            "workflow_run_id": id,
+            "step_key": wf_run.current_step,
+        }),
+        now,
+    )?;
+    get_workflow_run_row(store, id)
+}
+
+/// Resumes a `paused`, `paused_max_loops`, `paused_budget`, or `failed` Workflow run
+/// by re-executing its `current_step`.
 pub fn resume_workflow_run(
     store: &Store,
     id: &str,
@@ -2223,7 +2602,10 @@ pub fn resume_workflow_run(
     let wf_run = get_workflow_run_row(store, id)?;
     if !matches!(
         wf_run.status,
-        WorkflowRunStatus::PausedMaxLoops | WorkflowRunStatus::PausedBudget
+        WorkflowRunStatus::Paused
+            | WorkflowRunStatus::PausedMaxLoops
+            | WorkflowRunStatus::PausedBudget
+            | WorkflowRunStatus::Failed
     ) {
         return Err(WorkError::Conflict(format!(
             "workflow run {id} is {} and cannot be resumed",
@@ -2240,67 +2622,45 @@ pub fn resume_workflow_run(
         .or_else(|| detail.steps.first())
         .ok_or_else(|| WorkError::Invalid(format!("workflow run {id} has no step to resume")))?;
 
-    let mut issue = store.issue(&wf_run.issue_id)?;
-    if let Some(enter_state) = step.enter_state
-        && issue.state != enter_state
-    {
-        let (updated, _) = store.update_issue(
-            &issue.id,
-            &IssuePatch {
-                state: Some(enter_state),
-                ..IssuePatch::default()
-            },
-            now,
-        )?;
-        issue = updated;
-    }
+    let project = store.project(&wf_run.project_id)?;
 
-    if step.step_kind == StepKind::Check {
-        store.record_event(
-            issue.project.as_deref(),
-            Some(&issue.id),
-            actor,
-            "workflow_resumed",
-            &serde_json::json!({
-                "workflow_id": wf_run.workflow_id,
-                "workflow_run_id": id,
-                "step_key": step.step_key,
-            }),
-            now,
-        )?;
-        let (updated_wf_run, next_run, check_run) =
-            execute_check_step(store, id, step, None, wf_run.loop_count, now)?;
-        return Ok((updated_wf_run, next_run.unwrap_or(check_run)));
-    }
-
-    if step.step_kind == StepKind::SubWorkflow {
-        store.record_event(
-            issue.project.as_deref(),
-            Some(&issue.id),
-            actor,
-            "workflow_resumed",
-            &serde_json::json!({
-                "workflow_id": wf_run.workflow_id,
-                "workflow_run_id": id,
-                "step_key": step.step_key,
-            }),
-            now,
-        )?;
-        let (updated_wf_run, next_run, child_run) =
-            execute_sub_workflow_step(store, id, step, None, wf_run.loop_count, actor, now)?;
-        return Ok((updated_wf_run, next_run.unwrap_or(child_run)));
-    }
-
-    let attempt = max_attempt_for_step(store, id, &step.step_key)? + 1;
-    let project = issue_project(store, &issue);
-    let prompt = render_prompt(&step.prompt_template, &issue, None, project.as_ref());
-
+    // Move to Running before executing Check/SubWorkflow/Agent so transitions succeed.
     store.db().execute(
         "UPDATE workflow_runs
          SET status = ?3, current_step = ?2, finished_at = NULL
          WHERE id = ?1",
         &[id.into(), step.step_key.as_str().into(), next_status.into()],
     )?;
+
+    store.record_event(
+        Some(&project.id),
+        Some(id),
+        None,
+        actor,
+        "workflow_resumed",
+        &serde_json::json!({
+            "workflow_id": wf_run.workflow_id,
+            "workflow_run_id": id,
+            "step_key": step.step_key,
+        }),
+        now,
+    )?;
+
+    if step.step_kind == StepKind::Check {
+        let (updated_wf_run, next_run, check_run) =
+            execute_check_step(store, id, step, None, wf_run.loop_count, now)?;
+        return Ok((updated_wf_run, next_run.unwrap_or(check_run)));
+    }
+
+    if step.step_kind == StepKind::SubWorkflow {
+        let (updated_wf_run, next_run, child_run) =
+            execute_sub_workflow_step(store, id, step, None, wf_run.loop_count, actor, now)?;
+        return Ok((updated_wf_run, next_run.unwrap_or(child_run)));
+    }
+
+    let attempt = max_attempt_for_step(store, id, &step.step_key)? + 1;
+    let prompt = render_prompt(&step.prompt_template, &project, Some(&wf_run));
+    let resolved_agent = resolve_step_agent(store, step, &project, None);
 
     let run = enqueue_run(
         store,
@@ -2311,32 +2671,18 @@ pub fn resume_workflow_run(
             step_key: Some(&step.step_key),
             attempt,
             via_edge_id: None,
-            project_id: issue.project.as_deref(),
-            issue_id: Some(&issue.id),
-            agent_name: &step.agent_name,
+            project_id: Some(&project.id),
+            branch: wf_run.branch.as_deref(),
+            agent_name: &resolved_agent,
             prompt: &prompt,
         },
-        now,
-    )?;
-
-    store.record_event(
-        issue.project.as_deref(),
-        Some(&issue.id),
-        actor,
-        "workflow_resumed",
-        &serde_json::json!({
-            "workflow_id": wf_run.workflow_id,
-            "workflow_run_id": id,
-            "step_key": step.step_key,
-            "run_id": run.id,
-        }),
         now,
     )?;
 
     Ok((get_workflow_run_row(store, id)?, run))
 }
 
-/// Cancels an active or paused Workflow run and any queued or running step Runs belonging to it.
+/// Cancels an active or paused Workflow run, its queued/running step Runs, and any active child WorkflowRuns.
 pub fn cancel_workflow_run(
     store: &Store,
     id: &str,
@@ -2369,10 +2715,22 @@ pub fn cancel_workflow_run(
             &[run_id.as_str().into(), now.into(), canceled.into()],
         )?;
     }
-    let issue_project = store.issue(&wf_run.issue_id).ok().and_then(|i| i.project);
+    // Cancel active child workflow runs (e.g., swarm slices).
+    for child in child_workflow_runs(store, id)? {
+        if matches!(
+            child.status,
+            WorkflowRunStatus::Running
+                | WorkflowRunStatus::Waiting
+                | WorkflowRunStatus::PausedMaxLoops
+                | WorkflowRunStatus::PausedBudget
+        ) {
+            let _ = cancel_workflow_run(store, &child.id, actor, now);
+        }
+    }
     store.record_event(
-        issue_project.as_deref(),
-        Some(&wf_run.issue_id),
+        Some(&wf_run.project_id),
+        Some(id),
+        None,
         actor,
         "workflow_canceled",
         &serde_json::json!({
@@ -2393,7 +2751,7 @@ pub fn cancel_workflow_run(
 }
 
 /// Signals a `waiting` Workflow run with an external outcome and optional comment,
-/// posting the comment onto the Issue and advancing along the matching edge.
+/// posting the comment onto the Plan and advancing along the matching edge.
 pub fn signal_workflow_run(
     store: &Store,
     id: &str,
@@ -2415,15 +2773,15 @@ pub fn signal_workflow_run(
 
     let posted_comment = match comment {
         Some(body) if !body.trim().is_empty() => {
-            Some(store.comment(&wf_run.issue_id, actor, body, now)?)
+            Some(store.comment(&wf_run.project_id, Some(id), None, actor, body, now)?)
         }
         _ => None,
     };
 
-    let project_id = store.issue(&wf_run.issue_id).ok().and_then(|i| i.project);
     store.record_event(
-        project_id.as_deref(),
-        Some(&wf_run.issue_id),
+        Some(&wf_run.project_id),
+        Some(id),
+        None,
         actor,
         "workflow_signaled",
         &serde_json::json!({
@@ -2482,7 +2840,6 @@ fn advance_workflow(
         .or(wf_run.current_step.as_deref())
         .unwrap_or("");
 
-    // Budget guard runs right after rolling up usage so a step that pushes cost past the cap pauses the workflow.
     if let Some(cap) = detail.workflow.budget_usd
         && wf_run.total_cost_usd > cap
     {
@@ -2510,10 +2867,18 @@ fn advance_workflow(
              Review and resume to continue.",
             detail.workflow.name, wf_run.total_cost_usd, cap
         );
-        let _ = store.comment(&wf_run.issue_id, "workflow", &message, now);
+        let _ = store.comment(
+            &wf_run.project_id,
+            Some(wf_run_id),
+            Some(&finished_run.id),
+            "workflow",
+            &message,
+            now,
+        );
         store.record_event(
-            finished_run.project_id.as_deref(),
-            Some(&wf_run.issue_id),
+            Some(&wf_run.project_id),
+            Some(wf_run_id),
+            Some(&finished_run.id),
             "workflow",
             "workflow_paused",
             &serde_json::json!({
@@ -2557,7 +2922,6 @@ fn route_workflow_edge(
         .find(|edge| edge.from_step == current_key && edge.on_outcome == outcome);
 
     let Some(edge) = matching_edge else {
-        let project_id = store.issue(&wf_run.issue_id).ok().and_then(|i| i.project);
         let has_outgoing_edges = detail
             .edges
             .iter()
@@ -2573,8 +2937,9 @@ fn route_workflow_edge(
             &[wf_run_id.into(), terminal_status.into(), now.into()],
         )?;
         store.record_event(
-            project_id.as_deref(),
-            Some(&wf_run.issue_id),
+            Some(&wf_run.project_id),
+            Some(wf_run_id),
+            None,
             "workflow",
             if terminal_status == WorkflowRunStatus::Failed {
                 "workflow_failed"
@@ -2594,7 +2959,7 @@ fn route_workflow_edge(
         return Ok((finished_wf_run, None));
     };
 
-    let mut issue = store.issue(&wf_run.issue_id)?;
+    let project = store.project(&wf_run.project_id)?;
 
     if let Some(limit) = edge.max_traversals {
         let used = store.db().query_row(
@@ -2623,10 +2988,18 @@ fn route_workflow_edge(
                  Please review and resume when ready.",
                 detail.workflow.name, current_key, outcome, target, used, limit
             );
-            let _ = store.comment(&wf_run.issue_id, "workflow", &message, now);
+            let _ = store.comment(
+                &wf_run.project_id,
+                Some(wf_run_id),
+                None,
+                "workflow",
+                &message,
+                now,
+            );
             store.record_event(
-                issue.project.as_deref(),
-                Some(&issue.id),
+                Some(&project.id),
+                Some(wf_run_id),
+                None,
                 "workflow",
                 "workflow_paused",
                 &serde_json::json!({
@@ -2646,27 +3019,35 @@ fn route_workflow_edge(
         }
     }
 
-    let Some(ref next_key) = edge.to_step else {
-        if let Some(target_state) = edge.set_state
-            && issue.state != target_state
-        {
-            store.update_issue(
-                &issue.id,
-                &IssuePatch {
-                    state: Some(target_state),
-                    ..IssuePatch::default()
-                },
-                now,
-            )?;
+    // Apply edge.set_project_status if set (only on top-level Plan runs, not swarm child slices).
+    if wf_run.parent_workflow_run_id.is_none()
+        && let Some(target_status) = edge.set_project_status
+        && project.status != target_status
+    {
+        store.update_project_by(
+            &project.id,
+            &ProjectPatch {
+                status: Some(target_status),
+                ..ProjectPatch::default()
+            },
+            "workflow",
+            now,
+        )?;
+        if target_status == ProjectStatus::Completed {
+            let _ = on_plan_completed(store, &project.id, "workflow", now);
         }
+    }
+
+    let Some(ref next_key) = edge.to_step else {
         let completed_status = wf_run.status.transition(WorkflowRunStatus::Completed)?;
         store.db().execute(
             "UPDATE workflow_runs SET status = ?3, current_step = NULL, finished_at = ?2 WHERE id = ?1",
             &[wf_run_id.into(), now.into(), completed_status.into()],
         )?;
         store.record_event(
-            issue.project.as_deref(),
-            Some(&issue.id),
+            Some(&project.id),
+            Some(wf_run_id),
+            None,
             "workflow",
             "workflow_completed",
             &serde_json::json!({
@@ -2692,8 +3073,6 @@ fn route_workflow_edge(
             ))
         })?;
 
-    // Count a loop-back only when returning to an already-visited step at or before the current step in first-run
-    // order, so advancing forward on a subsequent pass (e.g. implement -> review) does not double-count the loop.
     let mut new_loop_count = wf_run.loop_count;
     if is_loop_back(store, wf_run_id, current_key, next_key)? {
         new_loop_count += 1;
@@ -2717,10 +3096,18 @@ fn route_workflow_edge(
                  Please review and resume when ready.",
                 detail.workflow.name, next_key, detail.workflow.max_loops
             );
-            let _ = store.comment(&wf_run.issue_id, "workflow", &message, now);
+            let _ = store.comment(
+                &wf_run.project_id,
+                Some(wf_run_id),
+                None,
+                "workflow",
+                &message,
+                now,
+            );
             store.record_event(
-                issue.project.as_deref(),
-                Some(&issue.id),
+                Some(&project.id),
+                Some(wf_run_id),
+                None,
                 "workflow",
                 "workflow_paused",
                 &serde_json::json!({
@@ -2737,36 +3124,12 @@ fn route_workflow_edge(
         }
     }
 
-    let target_state = next_step.enter_state.or(edge.set_state);
-    if let Some(state) = target_state
-        && issue.state != state
-    {
-        let (updated, _) = store.update_issue(
-            &issue.id,
-            &IssuePatch {
-                state: Some(state),
-                ..IssuePatch::default()
-            },
-            now,
-        )?;
-        issue = updated;
-    }
-
-    // Wait steps park the workflow at zero cost without enqueueing a Run until signaled externally.
     if next_step.step_kind == StepKind::Wait {
-        let waiting_status = wf_run.status.transition(WorkflowRunStatus::Waiting)?;
-        store.db().execute(
-            "UPDATE workflow_runs SET status = ?2, current_step = ?3, loop_count = ?4, finished_at = NULL WHERE id = ?1",
-            &[
-                wf_run_id.into(),
-                waiting_status.into(),
-                next_key.as_str().into(),
-                new_loop_count.into(),
-            ],
-        )?;
+        let _ = park_at_waiting(store, wf_run_id, next_key, new_loop_count, now)?;
         store.record_event(
-            issue.project.as_deref(),
-            Some(&issue.id),
+            Some(&project.id),
+            Some(wf_run_id),
+            None,
             "workflow",
             "workflow_waiting",
             &serde_json::json!({
@@ -2782,7 +3145,6 @@ fn route_workflow_edge(
         return Ok((get_workflow_run_row(store, wf_run_id)?, None));
     }
 
-    // Check steps run deterministically at zero cost and immediately route or park at Waiting.
     if next_step.step_kind == StepKind::Check {
         let (final_wf_run, next_run, _check_run) = execute_check_step(
             store,
@@ -2795,8 +3157,6 @@ fn route_workflow_edge(
         return Ok((final_wf_run, next_run));
     }
 
-    // Sub-workflow steps park the parent at Waiting, launch the child workflow on the same Issue,
-    // and propagate completion (or failure) back automatically when the child finishes.
     if next_step.step_kind == StepKind::SubWorkflow {
         let (final_wf_run, next_run, _child_run) = execute_sub_workflow_step(
             store,
@@ -2810,6 +3170,29 @@ fn route_workflow_edge(
         return Ok((final_wf_run, next_run));
     }
 
+    if next_step.step_kind == StepKind::Swarm {
+        let parked = park_at_waiting(store, wf_run_id, next_key, new_loop_count, now)?;
+        if let Some(raw_json) = feedback_comment
+            && let Ok(slices) = serde_json::from_str::<Vec<SwarmSliceInput>>(raw_json.trim())
+            && !slices.is_empty()
+        {
+            let slice_wf = next_step
+                .sub_workflow_id
+                .as_deref()
+                .unwrap_or(&wf_run.workflow_id);
+            let _ = spawn_swarm_children(
+                store,
+                wf_run_id,
+                &project,
+                slice_wf,
+                &slices,
+                feedback_author,
+                now,
+            )?;
+        }
+        return Ok((parked, None));
+    }
+
     let running_status = wf_run.status.transition(WorkflowRunStatus::Running)?;
     store.db().execute(
         "UPDATE workflow_runs SET status = ?4, current_step = ?2, loop_count = ?3, finished_at = NULL WHERE id = ?1",
@@ -2821,8 +3204,8 @@ fn route_workflow_edge(
         ],
     )?;
 
-    let project = issue_project(store, &issue);
-    let mut prompt = render_prompt(&next_step.prompt_template, &issue, None, project.as_ref());
+    let wf_run_fresh = get_workflow_run_row(store, wf_run_id)?;
+    let mut prompt = render_prompt(&next_step.prompt_template, &project, Some(&wf_run_fresh));
     if let Some(feedback) = feedback_comment.filter(|text| !text.trim().is_empty()) {
         prompt.push_str(&format!(
             "\n\nFeedback from previous step ({feedback_author}):\n{feedback}"
@@ -2830,6 +3213,7 @@ fn route_workflow_edge(
     }
 
     let next_attempt = max_attempt_for_step(store, wf_run_id, next_key)? + 1;
+    let resolved_agent = resolve_step_agent(store, next_step, &project, None);
     let next_run = enqueue_run(
         store,
         &EnqueueRun {
@@ -2839,19 +3223,19 @@ fn route_workflow_edge(
             step_key: Some(next_key),
             attempt: next_attempt,
             via_edge_id: Some(&edge.id),
-            project_id: issue.project.as_deref(),
-            issue_id: Some(&issue.id),
-            agent_name: &next_step.agent_name,
+            project_id: Some(&project.id),
+            branch: wf_run_fresh.branch.as_deref(),
+            agent_name: &resolved_agent,
             prompt: &prompt,
         },
         now,
     )?;
 
-    Ok((get_workflow_run_row(store, wf_run_id)?, Some(next_run)))
+    Ok((wf_run_fresh, Some(next_run)))
 }
 
 // -----------------------------------------------------------------------------
-// Validation & Row Helpers
+// Validation, Check, Sub-Workflow & Swarm Helpers
 // -----------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
@@ -2861,7 +3245,6 @@ fn validate_schedule_fields(
     enabled: bool,
     kind: ScheduleKind,
     cron_expr: Option<&str>,
-    to_state: Option<IssueState>,
     project_id: Option<&str>,
     agent_name: &str,
     workflow_id: Option<&str>,
@@ -2906,14 +3289,6 @@ fn validate_schedule_fields(
                 Ok(None)
             }
         }
-        ScheduleKind::StateTransition => {
-            if to_state.is_none() {
-                return Err(WorkError::Invalid(
-                    "state_transition schedule requires to_state".to_string(),
-                ));
-            }
-            Ok(None)
-        }
         ScheduleKind::Event => {
             if event_kind.is_none() {
                 return Err(WorkError::Invalid(
@@ -2928,14 +3303,15 @@ fn validate_schedule_fields(
 pub(crate) fn has_active_workflow_run(
     store: &Store,
     workflow_id: &str,
-    issue_id: &str,
+    project_id: &str,
 ) -> Result<bool, WorkError> {
     let active = store.db().query_row(
         "SELECT COUNT(*) FROM workflow_runs
          WHERE workflow_id = ?1
-           AND issue_id = ?2
+           AND project_id = ?2
+           AND parent_workflow_run_id IS NULL
            AND status IN ('running', 'waiting', 'paused_max_loops', 'paused_budget')",
-        &[workflow_id.into(), issue_id.into()],
+        &[workflow_id.into(), project_id.into()],
         |row| row.get_i64(0),
     )?;
     Ok(active > 0)
@@ -2944,20 +3320,6 @@ pub(crate) fn has_active_workflow_run(
 fn matches_project(schedule: &Schedule, project_id: Option<&str>) -> bool {
     match schedule.project_id.as_deref() {
         Some(required) => project_id == Some(required),
-        None => true,
-    }
-}
-
-fn matches_label_filter(schedule: &Schedule, labels: &[String]) -> bool {
-    match schedule
-        .label_filter
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        Some(required) => labels
-            .iter()
-            .any(|label| label.eq_ignore_ascii_case(required)),
         None => true,
     }
 }
@@ -3092,7 +3454,7 @@ fn insert_workflow_graph(
 ) -> Result<(), WorkError> {
     for (idx, step) in input.steps.iter().enumerate() {
         let step_id = new_id("WFS");
-        let sub_wf_id = if step.step_kind == StepKind::SubWorkflow {
+        let sub_wf_id = if matches!(step.step_kind, StepKind::SubWorkflow | StepKind::Swarm) {
             step.sub_workflow_id
                 .as_deref()
                 .map(str::trim)
@@ -3102,9 +3464,9 @@ fn insert_workflow_graph(
         };
         tx.execute(
             "INSERT INTO workflow_steps (
-                 id, workflow_id, step_key, name, step_kind, check_kind, sub_workflow_id, agent_name,
-                 prompt_template, enter_state, is_entry, pos_x, pos_y
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                 id, workflow_id, step_key, name, step_kind, check_kind, sub_workflow_id,
+                 agent_name, prompt_template, is_entry, pos_x, pos_y
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             &[
                 step_id.as_str().into(),
                 workflow_id.into(),
@@ -3115,7 +3477,6 @@ fn insert_workflow_graph(
                 sub_wf_id.into(),
                 step.agent_name.as_str().into(),
                 step.prompt_template.as_str().into(),
-                step.enter_state.into(),
                 (idx == entry_index).into(),
                 step.pos_x.into(),
                 step.pos_y.into(),
@@ -3126,7 +3487,7 @@ fn insert_workflow_graph(
         let edge_id = new_id("WFE");
         tx.execute(
             "INSERT INTO workflow_edges (
-                 id, workflow_id, from_step, to_step, on_outcome, set_state, label, max_traversals
+                 id, workflow_id, from_step, to_step, on_outcome, set_project_status, label, max_traversals
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             &[
                 edge_id.as_str().into(),
@@ -3134,7 +3495,7 @@ fn insert_workflow_graph(
                 edge.from_step.as_str().into(),
                 edge.to_step.as_deref().into(),
                 edge.on_outcome.into(),
-                edge.set_state.into(),
+                edge.set_project_status.into(),
                 edge.label.as_str().into(),
                 edge.max_traversals.into(),
             ],
@@ -3186,6 +3547,14 @@ fn max_attempt_for_step(
     Ok(max.unwrap_or(0))
 }
 
+fn next_step_order(store: &Store, workflow_run_id: &str) -> Result<i64, WorkError> {
+    Ok(store.db().query_row(
+        "SELECT COALESCE(MAX(step_order), 0) + 1 FROM runs WHERE workflow_run_id = ?1",
+        &[workflow_run_id.into()],
+        |row| row.get_i64(0),
+    )?)
+}
+
 fn first_seq_for_step(
     store: &Store,
     workflow_run_id: &str,
@@ -3208,125 +3577,150 @@ fn is_loop_back(
         return Ok(false);
     };
     let Some(from_first) = first_seq_for_step(store, workflow_run_id, from_key)? else {
-        // Leaving a wait step (which enqueues no Run) back to a step that already ran is a loop-back.
         return Ok(true);
     };
     Ok(to_first <= from_first)
 }
 
-fn issue_project(store: &Store, issue: &Issue) -> Option<Project> {
-    issue
-        .project
-        .as_deref()
-        .and_then(|id| store.project(id).ok())
+fn park_at_waiting(
+    store: &Store,
+    wf_run_id: &str,
+    step_key: &str,
+    loop_count: i64,
+    _now: i64,
+) -> Result<WorkflowRun, WorkError> {
+    let wf_run = get_workflow_run_row(store, wf_run_id)?;
+    let waiting_status = wf_run.status.transition(WorkflowRunStatus::Waiting)?;
+    store.db().execute(
+        "UPDATE workflow_runs
+         SET status = ?2, current_step = ?3, loop_count = ?4, finished_at = NULL
+         WHERE id = ?1",
+        &[
+            wf_run_id.into(),
+            waiting_status.into(),
+            step_key.into(),
+            loop_count.into(),
+        ],
+    )?;
+    get_workflow_run_row(store, wf_run_id)
+}
+
+fn record_marker_run(
+    store: &Store,
+    wf_run: &WorkflowRun,
+    step_key: &str,
+    via_edge_id: Option<&str>,
+    actor: &str,
+    note: &str,
+    now: i64,
+) -> Result<Run, WorkError> {
+    let attempt = max_attempt_for_step(store, &wf_run.id, step_key)? + 1;
+    let step_order = next_step_order(store, &wf_run.id)?;
+    let run_id = new_id("RUN");
+    store.db().execute(
+        "INSERT INTO runs (
+             id, trigger_kind, trigger_id, workflow_run_id, step_key, attempt, step_order,
+             via_edge_id, project_id, branch, agent_name, prompt, status, outcome,
+             cost_usd, output_comment, created_at, started_at, finished_at
+         ) VALUES (?1, 'system', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'completed', NULL, 0.0, ?11, ?12, ?12, ?12)",
+        &[
+            run_id.as_str().into(),
+            wf_run.workflow_id.as_str().into(),
+            wf_run.id.as_str().into(),
+            step_key.into(),
+            attempt.into(),
+            step_order.into(),
+            via_edge_id.into(),
+            wf_run.project_id.as_str().into(),
+            wf_run.branch.as_deref().into(),
+            actor.into(),
+            note.into(),
+            now.into(),
+        ],
+    )?;
+    get_run(store, &run_id)
+}
+
+/// Resolves the agent name for a workflow step, honoring per-Plan `build_agent` / `review_agent` overrides
+/// and `agent_profiles` role defaults when the step uses generic role names (`"build"` / `"code_review"`).
+fn resolve_step_agent(
+    store: &Store,
+    step: &WorkflowStep,
+    project: &Project,
+    explicit_override: Option<&str>,
+) -> String {
+    if let Some(name) = explicit_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return name.to_string();
+    }
+    let raw = step.agent_name.trim();
+    match raw {
+        "build" => {
+            if let Some(ref b) = project.build_agent
+                && !b.trim().is_empty()
+            {
+                return b.clone();
+            }
+            if let Ok(Some(profile)) = store.default_agent_profile_for_role("build") {
+                return profile.label;
+            }
+            "build".to_string()
+        }
+        "code_review" => {
+            if let Some(ref r) = project.review_agent
+                && !r.trim().is_empty()
+            {
+                return r.clone();
+            }
+            if let Ok(Some(profile)) = store.default_agent_profile_for_role("code_review") {
+                return profile.label;
+            }
+            "code_review".to_string()
+        }
+        _ => raw.to_string(),
+    }
 }
 
 pub(crate) fn render_prompt(
     template: &str,
-    issue: &Issue,
-    state_override: Option<IssueState>,
-    project: Option<&Project>,
+    project: &Project,
+    wf_run: Option<&WorkflowRun>,
 ) -> String {
-    let state = state_override.unwrap_or(issue.state);
-    let project_repo = project.and_then(|p| p.repo.as_deref()).unwrap_or("");
-    let project_default_branch = project.map(|p| p.default_branch.as_str()).unwrap_or("");
-    let project_name = project.map(|p| p.name.as_str()).unwrap_or("");
+    let branch = wf_run
+        .and_then(|r| r.branch.as_deref())
+        .or(project.branch.as_deref())
+        .unwrap_or("");
     template
-        .replace("{{issue.id}}", &issue.id)
-        .replace("{{issue.title}}", &issue.title)
-        .replace("{{issue.state}}", state.as_str())
-        .replace("{{issue.body}}", &issue.body)
-        .replace("{{issue.project}}", issue.project.as_deref().unwrap_or(""))
-        .replace("{{project.repo}}", project_repo)
-        .replace("{{project.default_branch}}", project_default_branch)
-        .replace("{{project.name}}", project_name)
-}
-
-fn new_id(prefix: &str) -> String {
-    let raw = uuid::Uuid::new_v4().simple().to_string();
-    format!("{prefix}-{}", &raw[..8])
-}
-
-/// Distinguishes a missing JSON field (`None`) from an explicit `null` (`Some(None)`) and a value (`Some(Some(v))`).
-fn double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
-where
-    T: Deserialize<'de>,
-    D: Deserializer<'de>,
-{
-    Option::<T>::deserialize(deserializer).map(Some)
-}
-
-fn run_from_row(row: &DbRow) -> Result<Run, DbError> {
-    Ok(Run {
-        id: row.get_string(0)?,
-        trigger_kind: row.get_string(1)?,
-        trigger_id: row.get_opt_string(2)?,
-        workflow_run_id: row.get_opt_string(3)?,
-        step_key: row.get_opt_string(4)?,
-        attempt: row.get_i64(5)?,
-        via_edge_id: row.get_opt_string(6)?,
-        project_id: row.get_opt_string(7)?,
-        issue_id: row.get_opt_string(8)?,
-        agent_name: row.get_string(9)?,
-        prompt: row.get_string(10)?,
-        status: parse_col(RunStatus::parse(&row.get_string(11)?))?,
-        outcome: parse_opt_col(row.get_opt_string(12)?, RunOutcome::parse)?,
-        claimed_by: row.get_opt_string(13)?,
-        lease_until: row.get_opt_i64(14)?,
-        model: row.get_opt_string(15)?,
-        input_tokens: row.get_i64(16)?,
-        output_tokens: row.get_i64(17)?,
-        cache_read_tokens: row.get_i64(18)?,
-        cost_usd: row.get_f64(19)?,
-        comment_id: row.get_opt_i64(20)?,
-        error: row.get_opt_string(21)?,
-        created_at: row.get_i64(22)?,
-        started_at: row.get_opt_i64(23)?,
-        finished_at: row.get_opt_i64(24)?,
-        milestone_id: row.get_opt_string(25)?,
-    })
-}
-
-fn schedule_from_row(row: &DbRow) -> Result<Schedule, DbError> {
-    Ok(Schedule {
-        id: row.get_string(0)?,
-        name: row.get_string(1)?,
-        enabled: row.get_bool(2)?,
-        kind: parse_col(ScheduleKind::parse(&row.get_string(3)?))?,
-        cron_expr: row.get_opt_string(4)?,
-        from_state: parse_opt_col(row.get_opt_string(5)?, IssueState::parse)?,
-        to_state: parse_opt_col(row.get_opt_string(6)?, IssueState::parse)?,
-        label_filter: row.get_opt_string(7)?,
-        project_id: row.get_opt_string(8)?,
-        agent_name: row.get_string(9)?,
-        prompt_template: row.get_string(10)?,
-        webhook_url: row.get_opt_string(11)?,
-        workflow_id: row.get_opt_string(12)?,
-        event_kind: parse_opt_col(row.get_opt_string(13)?, TriggerEventKind::parse)?,
-        mention_filter: row.get_opt_string(14)?,
-        last_run_at: row.get_opt_i64(15)?,
-        next_run_at: row.get_opt_i64(16)?,
-        created_by: row.get_string(17)?,
-        created_at: row.get_i64(18)?,
-        updated_at: row.get_i64(19)?,
-    })
-}
-
-fn workflow_from_row(row: &DbRow) -> Result<Workflow, DbError> {
-    Ok(Workflow {
-        id: row.get_string(0)?,
-        name: row.get_string(1)?,
-        description: row.get_string(2)?,
-        enabled: row.get_bool(3)?,
-        project_id: row.get_opt_string(4)?,
-        trigger_state: parse_opt_col(row.get_opt_string(5)?, IssueState::parse)?,
-        max_loops: row.get_i64(6)?,
-        budget_usd: row.get_opt_f64(7)?,
-        created_by: row.get_string(8)?,
-        created_at: row.get_i64(9)?,
-        updated_at: row.get_i64(10)?,
-        version: row.get_i64(11)?,
-    })
+        .replace("{{project.id}}", &project.id)
+        .replace("{{project.name}}", &project.name)
+        .replace("{{project.summary}}", &project.summary)
+        .replace("{{project.spec}}", &project.spec)
+        .replace(
+            "{{project.spec_version}}",
+            &project.spec_version.to_string(),
+        )
+        .replace("{{project.repo}}", project.repo.as_deref().unwrap_or(""))
+        .replace("{{project.default_branch}}", &project.default_branch)
+        .replace("{{project.branch}}", branch)
+        .replace(
+            "{{project.pr_url}}",
+            project.pr_url.as_deref().unwrap_or(""),
+        )
+        .replace(
+            "{{workflow_run.id}}",
+            wf_run.map(|r| r.id.as_str()).unwrap_or(""),
+        )
+        .replace(
+            "{{slice.key}}",
+            wf_run.and_then(|r| r.slice_key.as_deref()).unwrap_or(""),
+        )
+        .replace(
+            "{{slice.title}}",
+            wf_run.and_then(|r| r.slice_title.as_deref()).unwrap_or(""),
+        )
+        .replace(
+            "{{slice.prompt}}",
+            wf_run.and_then(|r| r.slice_prompt.as_deref()).unwrap_or(""),
+        )
 }
 
 fn execute_check_step(
@@ -3338,7 +3732,7 @@ fn execute_check_step(
     now: i64,
 ) -> Result<(WorkflowRun, Option<Run>, Run), WorkError> {
     let wf_run = get_workflow_run_row(store, wf_run_id)?;
-    let issue = store.issue(&wf_run.issue_id)?;
+    let project = store.project(&wf_run.project_id)?;
     let check_kind = step.check_kind.ok_or_else(|| {
         WorkError::Invalid(format!(
             "workflow step “{}” is a check step without check_kind",
@@ -3346,32 +3740,44 @@ fn execute_check_step(
         ))
     })?;
     let actor = "builtin-check";
-    let result = checks::run_builtin_check(store, check_kind, &issue, actor, now)?;
+    let result = checks::run_builtin_check(
+        store,
+        check_kind,
+        &project,
+        wf_run.branch.as_deref(),
+        actor,
+        now,
+    )?;
     let (outcome, comment_body, is_pending) = match result {
-        CheckResult::Outcome { outcome, comment } => (Some(outcome), comment, false),
+        CheckResult::Outcome {
+            outcome, comment, ..
+        } => (Some(outcome), comment, false),
         CheckResult::Pending { comment } => (None, comment, true),
     };
 
     let posted_comment = if !comment_body.trim().is_empty() {
-        Some(store.comment(&issue.id, actor, &comment_body, now)?)
+        Some(store.comment(
+            &project.id,
+            Some(wf_run_id),
+            None,
+            actor,
+            &comment_body,
+            now,
+        )?)
     } else {
         None
     };
     let comment_id = posted_comment.as_ref().map(|c| c.id);
 
     let attempt = max_attempt_for_step(store, wf_run_id, &step.step_key)? + 1;
-    let step_order = store.db().query_row(
-        "SELECT COALESCE(MAX(step_order), 0) + 1 FROM runs WHERE workflow_run_id = ?1",
-        &[wf_run_id.into()],
-        |row| row.get_i64(0),
-    )?;
+    let step_order = next_step_order(store, wf_run_id)?;
     let run_id = new_id("RUN");
     store.db().execute(
         "INSERT INTO runs (
              id, trigger_kind, trigger_id, workflow_run_id, step_key, attempt, step_order,
-             via_edge_id, project_id, issue_id, agent_name, prompt, status, outcome,
-             cost_usd, comment_id, created_at, started_at, finished_at
-         ) VALUES (?1, 'builtin_check', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0.0, ?14, ?15, ?15, ?15)",
+             via_edge_id, project_id, branch, agent_name, prompt, status, outcome,
+             cost_usd, comment_id, output_comment, created_at, started_at, finished_at
+         ) VALUES (?1, 'builtin_check', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0.0, ?14, ?15, ?16, ?16, ?16)",
         &[
             run_id.as_str().into(),
             wf_run.workflow_id.as_str().into(),
@@ -3380,21 +3786,25 @@ fn execute_check_step(
             attempt.into(),
             step_order.into(),
             via_edge_id.into(),
-            issue.project.as_deref().into(),
-            issue.id.as_str().into(),
+            project.id.as_str().into(),
+            wf_run.branch.as_deref().into(),
             actor.into(),
             check_kind.as_str().into(),
             RunStatus::Completed.into(),
             outcome.into(),
             comment_id.into(),
+            (!comment_body.trim().is_empty())
+                .then_some(comment_body.as_str())
+                .into(),
             now.into(),
         ],
     )?;
     let check_run = get_run(store, &run_id)?;
 
     store.record_event(
-        issue.project.as_deref(),
-        Some(&issue.id),
+        Some(&project.id),
+        Some(wf_run_id),
+        Some(&check_run.id),
         actor,
         "run_finished",
         &serde_json::json!({
@@ -3411,19 +3821,11 @@ fn execute_check_step(
     )?;
 
     if is_pending {
-        let waiting_status = wf_run.status.transition(WorkflowRunStatus::Waiting)?;
-        store.db().execute(
-            "UPDATE workflow_runs SET status = ?2, current_step = ?3, loop_count = ?4, finished_at = NULL WHERE id = ?1",
-            &[
-                wf_run_id.into(),
-                waiting_status.into(),
-                step.step_key.as_str().into(),
-                new_loop_count.into(),
-            ],
-        )?;
+        let waiting_wf = park_at_waiting(store, wf_run_id, &step.step_key, new_loop_count, now)?;
         store.record_event(
-            issue.project.as_deref(),
-            Some(&issue.id),
+            Some(&project.id),
+            Some(wf_run_id),
+            Some(&check_run.id),
             "workflow",
             "workflow_waiting",
             &serde_json::json!({
@@ -3435,7 +3837,7 @@ fn execute_check_step(
             }),
             now,
         )?;
-        return Ok((get_workflow_run_row(store, wf_run_id)?, None, check_run));
+        return Ok((waiting_wf, None, check_run));
     }
 
     let running_status = wf_run.status.transition(WorkflowRunStatus::Running)?;
@@ -3502,7 +3904,7 @@ fn execute_sub_workflow_step(
     now: i64,
 ) -> Result<(WorkflowRun, Option<Run>, Run), WorkError> {
     let wf_run = get_workflow_run_row(store, wf_run_id)?;
-    let issue = store.issue(&wf_run.issue_id)?;
+    let project = store.project(&wf_run.project_id)?;
     let sub_wf_id = step
         .sub_workflow_id
         .as_deref()
@@ -3515,7 +3917,6 @@ fn execute_sub_workflow_step(
             ))
         })?;
 
-    // Check target existence and nesting depth before parking the parent run at Waiting.
     get_workflow(store, sub_wf_id)?;
     let parent_depth = workflow_run_depth(store, wf_run_id)?;
     if parent_depth + 1 > MAX_SUB_WORKFLOW_DEPTH {
@@ -3524,19 +3925,11 @@ fn execute_sub_workflow_step(
         )));
     }
 
-    let waiting_status = wf_run.status.transition(WorkflowRunStatus::Waiting)?;
-    store.db().execute(
-        "UPDATE workflow_runs SET status = ?2, current_step = ?3, loop_count = ?4, finished_at = NULL WHERE id = ?1",
-        &[
-            wf_run_id.into(),
-            waiting_status.into(),
-            step.step_key.as_str().into(),
-            new_loop_count.into(),
-        ],
-    )?;
+    let _ = park_at_waiting(store, wf_run_id, &step.step_key, new_loop_count, now)?;
     store.record_event(
-        issue.project.as_deref(),
-        Some(&issue.id),
+        Some(&project.id),
+        Some(wf_run_id),
+        None,
         "workflow",
         "workflow_waiting",
         &serde_json::json!({
@@ -3549,12 +3942,22 @@ fn execute_sub_workflow_step(
         now,
     )?;
 
-    let (child_wf_run, child_run) =
-        start_workflow_with_parent(store, sub_wf_id, &issue.id, Some(wf_run_id), actor, now)?;
+    let (child_wf_run, child_run) = start_workflow_internal(
+        store,
+        sub_wf_id,
+        &project,
+        Some(wf_run_id),
+        None,
+        wf_run.branch.as_deref(),
+        None,
+        actor,
+        now,
+    )?;
 
     store.record_event(
-        issue.project.as_deref(),
-        Some(&issue.id),
+        Some(&project.id),
+        Some(wf_run_id),
+        Some(&child_run.id),
         actor,
         "sub_workflow_started",
         &serde_json::json!({
@@ -3610,7 +4013,7 @@ fn propagate_to_parent_workflow(
         return Ok(());
     }
 
-    // Roll up child usage/cost onto the parent workflow run regardless of whether it is still waiting.
+    // Roll up child usage/cost onto the parent workflow run regardless of join readiness.
     store.db().execute(
         "UPDATE workflow_runs
          SET total_input_tokens = total_input_tokens + ?2,
@@ -3629,6 +4032,71 @@ fn propagate_to_parent_workflow(
 
     let parent_after = get_workflow_run_row(store, parent_id)?;
     if parent_after.status != WorkflowRunStatus::Waiting {
+        return Ok(());
+    }
+
+    let siblings = child_workflow_runs(store, parent_id)?;
+    if siblings.len() > 1 || child_wf_run.slice_key.is_some() {
+        // Swarm join semantics:
+        // - If ANY slice fails or is canceled, cancel remaining active siblings and fail the parent.
+        // - Otherwise, wait until ALL sibling slices finish completed.
+        if matches!(
+            terminal_status,
+            WorkflowRunStatus::Failed | WorkflowRunStatus::Canceled
+        ) {
+            for sibling in &siblings {
+                if sibling.id != child_wf_run.id
+                    && matches!(
+                        sibling.status,
+                        WorkflowRunStatus::Running
+                            | WorkflowRunStatus::Waiting
+                            | WorkflowRunStatus::PausedMaxLoops
+                            | WorkflowRunStatus::PausedBudget
+                    )
+                {
+                    let _ = cancel_workflow_run(store, &sibling.id, actor, now);
+                }
+            }
+            let summary = format!(
+                "Swarm slice {} ({}) {status_word}; canceled remaining active slices.",
+                child_wf_run
+                    .slice_key
+                    .as_deref()
+                    .unwrap_or(&child_wf_run.id),
+                child_wf_run.id
+            );
+            let _ = signal_workflow_run(
+                store,
+                parent_id,
+                RunOutcome::Failed,
+                Some(&summary),
+                actor,
+                now,
+            )?;
+            return Ok(());
+        }
+
+        let all_completed = siblings
+            .iter()
+            .all(|s| s.status == WorkflowRunStatus::Completed);
+        if !all_completed {
+            return Ok(());
+        }
+
+        let branches: Vec<String> = siblings.iter().filter_map(|s| s.branch.clone()).collect();
+        let summary = format!(
+            "All {} swarm slice(s) completed. Branches: {}",
+            siblings.len(),
+            branches.join(", ")
+        );
+        let _ = signal_workflow_run(
+            store,
+            parent_id,
+            RunOutcome::Done,
+            Some(&summary),
+            actor,
+            now,
+        )?;
         return Ok(());
     }
 
@@ -3654,6 +4122,89 @@ fn propagate_to_parent_workflow(
     Ok(())
 }
 
+fn new_id(prefix: &str) -> String {
+    let raw = uuid::Uuid::new_v4().simple().to_string();
+    format!("{prefix}-{}", &raw[..8])
+}
+
+fn double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+fn run_from_row(row: &DbRow) -> Result<Run, DbError> {
+    Ok(Run {
+        id: row.get_string(0)?,
+        trigger_kind: row.get_string(1)?,
+        trigger_id: row.get_opt_string(2)?,
+        workflow_run_id: row.get_opt_string(3)?,
+        step_key: row.get_opt_string(4)?,
+        attempt: row.get_i64(5)?,
+        via_edge_id: row.get_opt_string(6)?,
+        project_id: row.get_opt_string(7)?,
+        branch: row.get_opt_string(8)?,
+        agent_name: row.get_string(9)?,
+        prompt: row.get_string(10)?,
+        status: parse_col(RunStatus::parse(&row.get_string(11)?))?,
+        outcome: parse_opt_col(row.get_opt_string(12)?, RunOutcome::parse)?,
+        claimed_by: row.get_opt_string(13)?,
+        lease_until: row.get_opt_i64(14)?,
+        model: row.get_opt_string(15)?,
+        input_tokens: row.get_i64(16)?,
+        output_tokens: row.get_i64(17)?,
+        cache_read_tokens: row.get_i64(18)?,
+        cost_usd: row.get_f64(19)?,
+        comment_id: row.get_opt_i64(20)?,
+        output_comment: row.get_opt_string(21)?,
+        error: row.get_opt_string(22)?,
+        created_at: row.get_i64(23)?,
+        started_at: row.get_opt_i64(24)?,
+        finished_at: row.get_opt_i64(25)?,
+    })
+}
+
+fn schedule_from_row(row: &DbRow) -> Result<Schedule, DbError> {
+    Ok(Schedule {
+        id: row.get_string(0)?,
+        name: row.get_string(1)?,
+        enabled: row.get_bool(2)?,
+        kind: parse_col(ScheduleKind::parse(&row.get_string(3)?))?,
+        cron_expr: row.get_opt_string(4)?,
+        project_id: row.get_opt_string(5)?,
+        agent_name: row.get_string(6)?,
+        prompt_template: row.get_string(7)?,
+        webhook_url: row.get_opt_string(8)?,
+        workflow_id: row.get_opt_string(9)?,
+        event_kind: parse_opt_col(row.get_opt_string(10)?, TriggerEventKind::parse)?,
+        mention_filter: row.get_opt_string(11)?,
+        last_run_at: row.get_opt_i64(12)?,
+        next_run_at: row.get_opt_i64(13)?,
+        created_by: row.get_string(14)?,
+        created_at: row.get_i64(15)?,
+        updated_at: row.get_i64(16)?,
+    })
+}
+
+fn workflow_from_row(row: &DbRow) -> Result<Workflow, DbError> {
+    Ok(Workflow {
+        id: row.get_string(0)?,
+        name: row.get_string(1)?,
+        description: row.get_string(2)?,
+        enabled: row.get_bool(3)?,
+        project_id: row.get_opt_string(4)?,
+        is_default: row.get_bool(5)?,
+        max_loops: row.get_i64(6)?,
+        budget_usd: row.get_opt_f64(7)?,
+        created_by: row.get_string(8)?,
+        created_at: row.get_i64(9)?,
+        updated_at: row.get_i64(10)?,
+        version: row.get_i64(11)?,
+    })
+}
+
 fn workflow_step_from_row(row: &DbRow) -> Result<WorkflowStep, DbError> {
     Ok(WorkflowStep {
         id: row.get_string(0)?,
@@ -3665,10 +4216,9 @@ fn workflow_step_from_row(row: &DbRow) -> Result<WorkflowStep, DbError> {
         sub_workflow_id: row.get_opt_string(6)?,
         agent_name: row.get_string(7)?,
         prompt_template: row.get_string(8)?,
-        enter_state: parse_opt_col(row.get_opt_string(9)?, IssueState::parse)?,
-        is_entry: row.get_bool(10)?,
-        pos_x: row.get_f64(11)?,
-        pos_y: row.get_f64(12)?,
+        is_entry: row.get_bool(9)?,
+        pos_x: row.get_f64(10)?,
+        pos_y: row.get_f64(11)?,
     })
 }
 
@@ -3679,7 +4229,7 @@ fn workflow_edge_from_row(row: &DbRow) -> Result<WorkflowEdge, DbError> {
         from_step: row.get_string(2)?,
         to_step: row.get_opt_string(3)?,
         on_outcome: parse_col(RunOutcome::parse(&row.get_string(4)?))?,
-        set_state: parse_opt_col(row.get_opt_string(5)?, IssueState::parse)?,
+        set_project_status: parse_opt_col(row.get_opt_string(5)?, ProjectStatus::parse)?,
         label: row.get_string(6)?,
         max_traversals: row.get_opt_i64(7)?,
     })
@@ -3689,2273 +4239,296 @@ fn workflow_run_from_row(row: &DbRow) -> Result<WorkflowRun, DbError> {
     Ok(WorkflowRun {
         id: row.get_string(0)?,
         workflow_id: row.get_string(1)?,
-        issue_id: row.get_string(2)?,
-        parent_workflow_run_id: row.get_opt_string(3)?,
-        status: parse_col(WorkflowRunStatus::parse(&row.get_string(4)?))?,
-        current_step: row.get_opt_string(5)?,
-        loop_count: row.get_i64(6)?,
-        total_input_tokens: row.get_i64(7)?,
-        total_output_tokens: row.get_i64(8)?,
-        total_cache_read_tokens: row.get_i64(9)?,
-        total_cost_usd: row.get_f64(10)?,
-        started_by: row.get_string(11)?,
-        started_at: row.get_i64(12)?,
-        finished_at: row.get_opt_i64(13)?,
-        milestone_id: row.get_opt_string(14)?,
-        workflow_version: row.get_i64(15)?,
+        workflow_version: row.get_i64(2)?,
+        project_id: row.get_string(3)?,
+        parent_workflow_run_id: row.get_opt_string(4)?,
+        slice_key: row.get_opt_string(5)?,
+        slice_title: row.get_opt_string(6)?,
+        slice_prompt: row.get_opt_string(7)?,
+        branch: row.get_opt_string(8)?,
+        status: parse_col(WorkflowRunStatus::parse(&row.get_string(9)?))?,
+        current_step: row.get_opt_string(10)?,
+        loop_count: row.get_i64(11)?,
+        total_input_tokens: row.get_i64(12)?,
+        total_output_tokens: row.get_i64(13)?,
+        total_cache_read_tokens: row.get_i64(14)?,
+        total_cost_usd: row.get_f64(15)?,
+        started_by: row.get_string(16)?,
+        started_at: row.get_i64(17)?,
+        finished_at: row.get_opt_i64(18)?,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::IssueDraft;
-
-    const LEASE: i64 = 600;
-
-    fn assert_close(actual: f64, expected: f64) {
-        assert!(
-            (actual - expected).abs() < 1e-9,
-            "expected {expected}, got {actual}"
-        );
-    }
-
-    fn impl_review_workflow(max_loops: i64, budget_usd: Option<f64>) -> WorkflowInput {
-        WorkflowInput {
-            name: "Implement & Review".to_string(),
-            description: "Two-agent build and review loop.".to_string(),
-            enabled: true,
-            project_id: None,
-            trigger_state: Some(IssueState::Todo),
-            max_loops,
-            budget_usd,
-            steps: vec![
-                WorkflowStepInput {
-                    step_key: "implement".to_string(),
-                    name: "Implement".to_string(),
-                    step_kind: StepKind::Agent,
-                    check_kind: None,
-                    sub_workflow_id: None,
-                    agent_name: "builder".to_string(),
-                    prompt_template: "Implement {{issue.id}}: {{issue.title}} ({{issue.state}})"
-                        .to_string(),
-                    enter_state: Some(IssueState::InProgress),
-                    is_entry: true,
-                    pos_x: 0.0,
-                    pos_y: 0.0,
-                },
-                WorkflowStepInput {
-                    step_key: "review".to_string(),
-                    name: "Review".to_string(),
-                    step_kind: StepKind::Agent,
-                    check_kind: None,
-                    sub_workflow_id: None,
-                    agent_name: "reviewer".to_string(),
-                    prompt_template: "Review {{issue.id}}: {{issue.title}}".to_string(),
-                    enter_state: Some(IssueState::InReview),
-                    is_entry: false,
-                    pos_x: 200.0,
-                    pos_y: 0.0,
-                },
-            ],
-            edges: vec![
-                WorkflowEdgeInput {
-                    from_step: "implement".to_string(),
-                    to_step: Some("review".to_string()),
-                    on_outcome: RunOutcome::Done,
-                    set_state: None,
-                    label: "ready for review".to_string(),
-                    max_traversals: None,
-                },
-                WorkflowEdgeInput {
-                    from_step: "review".to_string(),
-                    to_step: Some("implement".to_string()),
-                    on_outcome: RunOutcome::ChangesRequested,
-                    set_state: None,
-                    label: "rework".to_string(),
-                    max_traversals: None,
-                },
-                WorkflowEdgeInput {
-                    from_step: "review".to_string(),
-                    to_step: None,
-                    on_outcome: RunOutcome::Approved,
-                    set_state: Some(IssueState::Done),
-                    label: "ship".to_string(),
-                    max_traversals: None,
-                },
-            ],
-        }
-    }
 
     #[test]
-    fn cron_schedule_fires_once_when_due_and_advances_next_run_at() {
+    fn default_plan_workflow_seeds_once_and_runs_review_loop_with_feedback() {
         let store = Store::in_memory().unwrap();
-        let t0 = 1_700_000_000;
-        let expected_first = CronExpr::parse("*/15 * * * *")
-            .unwrap()
-            .next_after(t0)
-            .unwrap();
-        let expected_second = CronExpr::parse("*/15 * * * *")
-            .unwrap()
-            .next_after(expected_first)
-            .unwrap();
+        let wf1 = ensure_default_plan_workflow(&store, 1_000).unwrap();
+        let wf2 = ensure_default_plan_workflow(&store, 1_010).unwrap();
+        assert_eq!(wf1.workflow.id, wf2.workflow.id);
+        assert!(wf1.workflow.is_default);
+        assert_eq!(wf1.steps.len(), 6);
 
-        let schedule = create_schedule(
-            &store,
-            &ScheduleInput {
-                name: "Sweep".to_string(),
-                enabled: true,
-                kind: ScheduleKind::Cron,
-                cron_expr: Some("*/15 * * * *".to_string()),
-                from_state: None,
-                to_state: None,
-                label_filter: None,
-                project_id: None,
-                agent_name: "sweeper".to_string(),
-                prompt_template: "Run sweep".to_string(),
-                webhook_url: Some("https://hook.example.test/sweep".to_string()),
-                workflow_id: None,
-                event_kind: None,
-                mention_filter: None,
-            },
-            "sam",
-            t0,
-        )
-        .unwrap();
-        assert_eq!(schedule.next_run_at, Some(expected_first));
-
-        // Before the due time nothing fires.
-        assert!(
-            tick_cron_schedules(&store, expected_first - 1)
-                .unwrap()
-                .is_empty()
-        );
-
-        // At the due time it fires once and advances.
-        let fired = tick_cron_schedules(&store, expected_first).unwrap();
-        assert_eq!(fired.len(), 1);
-        assert_eq!(fired[0].0.trigger_kind, "cron");
-        assert_eq!(fired[0].0.agent_name, "sweeper");
-        assert_eq!(
-            fired[0].1.as_deref(),
-            Some("https://hook.example.test/sweep")
-        );
-
-        // Calling tick again at the same timestamp does not re-fire.
-        assert!(
-            tick_cron_schedules(&store, expected_first)
-                .unwrap()
-                .is_empty()
-        );
-
-        let updated = get_schedule(&store, &schedule.id).unwrap();
-        assert_eq!(updated.last_run_at, Some(expected_first));
-        assert_eq!(updated.next_run_at, Some(expected_second));
-        assert_eq!(runs_for_schedule(&store, &schedule.id).unwrap().len(), 1);
-
-        // Manual trigger adds another run without disturbing next_run_at.
-        let (manual, hook) =
-            trigger_schedule(&store, &schedule.id, "sam", expected_first + 10).unwrap();
-        assert_eq!(manual.trigger_kind, "manual");
-        assert_eq!(hook.as_deref(), Some("https://hook.example.test/sweep"));
-        assert_eq!(
-            get_schedule(&store, &schedule.id).unwrap().next_run_at,
-            Some(expected_second)
-        );
-        assert_eq!(runs_for_schedule(&store, &schedule.id).unwrap().len(), 2);
-
-        // Disabling clears next_run_at; deleting removes the schedule.
-        let disabled = update_schedule(
-            &store,
-            &schedule.id,
-            &SchedulePatch {
-                enabled: Some(false),
-                ..SchedulePatch::default()
-            },
-            expected_first + 20,
-        )
-        .unwrap();
-        assert!(!disabled.enabled);
-        assert_eq!(disabled.next_run_at, None);
-        delete_schedule(&store, &schedule.id).unwrap();
-        assert!(matches!(
-            get_schedule(&store, &schedule.id),
-            Err(WorkError::NotFound(_))
-        ));
-    }
-
-    #[test]
-    fn state_transition_schedule_fires_on_todo_to_in_review_and_deduplicates() {
-        let store = Store::in_memory().unwrap();
-        let project = store.create_project("Core", "", "", "sam", 1_000).unwrap();
-        let labels = vec!["rust".to_string()];
-        let issue = store
-            .create_issue_in(
-                &IssueDraft {
-                    title: "Add parser",
-                    project: Some(&project.id),
-                    state: Some(IssueState::InReview),
-                    labels: &labels,
-                    ..IssueDraft::default()
-                },
-                1_000,
-            )
-            .unwrap();
-
-        let schedule = create_schedule(
-            &store,
-            &ScheduleInput {
-                name: "Auto review".to_string(),
-                enabled: true,
-                kind: ScheduleKind::StateTransition,
-                cron_expr: None,
-                from_state: Some(IssueState::Todo),
-                to_state: Some(IssueState::InReview),
-                label_filter: Some("rust".to_string()),
-                project_id: Some(project.id),
-                agent_name: "reviewer".to_string(),
-                prompt_template: "Review {{issue.id}} {{issue.title}} [{{issue.state}}]"
-                    .to_string(),
-                webhook_url: Some("https://hook.example.test/review".to_string()),
-                workflow_id: None,
-                event_kind: None,
-                mention_filter: None,
-            },
-            "sam",
-            1_000,
-        )
-        .unwrap();
-
-        // Wrong from_state does not match.
-        assert!(
-            on_issue_state_changed(
-                &store,
-                &issue,
-                IssueState::InProgress,
-                IssueState::InReview,
-                "sam",
-                1_010
-            )
-            .unwrap()
-            .is_empty()
-        );
-
-        // Matching transition enqueues a run with rendered prompt.
-        let fired = on_issue_state_changed(
-            &store,
-            &issue,
-            IssueState::Todo,
-            IssueState::InReview,
-            "sam",
-            1_020,
-        )
-        .unwrap();
-        assert_eq!(fired.len(), 1);
-        assert_eq!(fired[0].0.trigger_id.as_deref(), Some(schedule.id.as_str()));
-        assert_eq!(
-            fired[0].0.prompt,
-            format!("Review {} Add parser [in_review]", issue.id)
-        );
-        assert_eq!(
-            fired[0].1.as_deref(),
-            Some("https://hook.example.test/review")
-        );
-
-        // Duplicate transition while queued is deduplicated.
-        assert!(
-            on_issue_state_changed(
-                &store,
-                &issue,
-                IssueState::Todo,
-                IssueState::InReview,
-                "sam",
-                1_030
-            )
-            .unwrap()
-            .is_empty()
-        );
-
-        // Still deduplicated while running.
-        let claimed = claim_next_run(&store, "reviewer", LEASE, 1_040)
-            .unwrap()
-            .unwrap();
-        assert_eq!(claimed.id, fired[0].0.id);
-        assert!(
-            on_issue_state_changed(
-                &store,
-                &issue,
-                IssueState::Todo,
-                IssueState::InReview,
-                "sam",
-                1_050
-            )
-            .unwrap()
-            .is_empty()
-        );
-
-        // Once finished, a later transition may fire again.
-        finish_run(
-            &store,
-            &claimed.id,
-            "reviewer",
-            &FinishRunInput {
-                outcome: RunOutcome::Done,
-                comment: None,
-                error: None,
-                usage: Usage::default(),
-            },
-            1_060,
-        )
-        .unwrap();
-        let refired = on_issue_state_changed(
-            &store,
-            &issue,
-            IssueState::Todo,
-            IssueState::InReview,
-            "sam",
-            1_070,
-        )
-        .unwrap();
-        assert_eq!(refired.len(), 1);
-    }
-
-    #[test]
-    fn workflow_loops_back_with_feedback_rolls_up_cost_and_completes_issue() {
-        let store = Store::in_memory().unwrap();
-        let wf = create_workflow(&store, &impl_review_workflow(3, None), "sam", 1_000).unwrap();
-        let issue = store
-            .create_issue("Fix queue", "Make it durable", 1_000)
-            .unwrap();
-
-        let (wf_run, first_run) =
-            start_workflow(&store, &wf.workflow.id, &issue.id, "sam", 1_010).unwrap();
-        assert_eq!(wf_run.status, WorkflowRunStatus::Running);
-        assert_eq!(wf_run.current_step.as_deref(), Some("implement"));
-        assert_eq!(
-            store.issue(&issue.id).unwrap().state,
-            IssueState::InProgress
-        );
-        assert_eq!(first_run.agent_name, "builder");
-        assert_eq!(first_run.attempt, 1);
-
-        // Step 1: implement finishes done with 10k input / 2k output tokens.
-        let claimed1 = claim_next_run(&store, "builder", LEASE, 1_020)
-            .unwrap()
-            .unwrap();
-        let finished1 = finish_run(
-            &store,
-            &claimed1.id,
-            "builder",
-            &FinishRunInput {
-                outcome: RunOutcome::Done,
-                comment: Some("Initial patch".to_string()),
-                error: None,
-                usage: Usage {
-                    model: Some("claude-sonnet-4".to_string()),
-                    input_tokens: 10_000,
-                    output_tokens: 2_000,
-                    cache_read_tokens: 0,
-                    cost_usd: None,
-                },
-            },
-            1_030,
-        )
-        .unwrap();
-        let review_run1 = finished1.next_run.unwrap();
-        assert_eq!(review_run1.step_key.as_deref(), Some("review"));
-        assert_eq!(review_run1.agent_name, "reviewer");
-        assert_eq!(review_run1.attempt, 1);
-        assert_eq!(store.issue(&issue.id).unwrap().state, IssueState::InReview);
-        assert_eq!(finished1.workflow_run.as_ref().unwrap().loop_count, 0);
-
-        // Step 2: review requests changes with feedback comment.
-        let claimed2 = claim_next_run(&store, "reviewer", LEASE, 1_040)
-            .unwrap()
-            .unwrap();
-        let finished2 = finish_run(
-            &store,
-            &claimed2.id,
-            "reviewer",
-            &FinishRunInput {
-                outcome: RunOutcome::ChangesRequested,
-                comment: Some("fix edge case".to_string()),
-                error: None,
-                usage: Usage {
-                    model: Some("claude-sonnet-4".to_string()),
-                    input_tokens: 5_000,
-                    output_tokens: 1_000,
-                    cache_read_tokens: 0,
-                    cost_usd: None,
-                },
-            },
-            1_050,
-        )
-        .unwrap();
-        let impl_run2 = finished2.next_run.unwrap();
-        assert_eq!(impl_run2.step_key.as_deref(), Some("implement"));
-        assert_eq!(impl_run2.attempt, 2);
-        assert!(
-            impl_run2
-                .prompt
-                .contains("Feedback from previous step (reviewer):\nfix edge case"),
-            "unexpected prompt: {}",
-            impl_run2.prompt
-        );
-        assert_eq!(finished2.workflow_run.as_ref().unwrap().loop_count, 1);
-        assert_eq!(
-            store.issue(&issue.id).unwrap().state,
-            IssueState::InProgress
-        );
-
-        // Step 3: implement fixes edge case and completes.
-        let claimed3 = claim_next_run(&store, "builder", LEASE, 1_060)
-            .unwrap()
-            .unwrap();
-        let finished3 = finish_run(
-            &store,
-            &claimed3.id,
-            "builder",
-            &FinishRunInput {
-                outcome: RunOutcome::Done,
-                comment: None,
-                error: None,
-                usage: Usage {
-                    model: Some("claude-sonnet-4".to_string()),
-                    input_tokens: 4_000,
-                    output_tokens: 500,
-                    cache_read_tokens: 0,
-                    cost_usd: None,
-                },
-            },
-            1_070,
-        )
-        .unwrap();
-        assert_eq!(finished3.workflow_run.as_ref().unwrap().loop_count, 1);
-        let review_run2 = finished3.next_run.unwrap();
-        assert_eq!(review_run2.step_key.as_deref(), Some("review"));
-        assert_eq!(review_run2.attempt, 2);
-
-        // Step 4: review approves -> workflow completed, issue state done.
-        let claimed4 = claim_next_run(&store, "reviewer", LEASE, 1_080)
-            .unwrap()
-            .unwrap();
-        let finished4 = finish_run(
-            &store,
-            &claimed4.id,
-            "reviewer",
-            &FinishRunInput {
-                outcome: RunOutcome::Approved,
-                comment: Some("LGTM".to_string()),
-                error: None,
-                usage: Usage {
-                    model: Some("claude-sonnet-4".to_string()),
-                    input_tokens: 1_000,
-                    output_tokens: 500,
-                    cache_read_tokens: 0,
-                    cost_usd: None,
-                },
-            },
-            1_090,
-        )
-        .unwrap();
-        assert!(finished4.next_run.is_none());
-        let done_wf = finished4.workflow_run.unwrap();
-        assert_eq!(done_wf.status, WorkflowRunStatus::Completed);
-        assert_eq!(done_wf.finished_at, Some(1_090));
-        assert_eq!(done_wf.loop_count, 1);
-        assert_eq!(done_wf.total_input_tokens, 20_000);
-        assert_eq!(done_wf.total_output_tokens, 4_000);
-        // claude-sonnet-4: $3/M input, $15/M output -> 0.06 + 0.06 = 0.12
-        assert_close(done_wf.total_cost_usd, 0.12);
-        assert_eq!(store.issue(&issue.id).unwrap().state, IssueState::Done);
-
-        let detail = get_workflow_run(&store, &wf_run.id).unwrap();
-        assert_eq!(detail.steps_runs.len(), 4);
-    }
-
-    #[test]
-    fn max_loops_pauses_a_runaway_loop_and_resume_continues_it() {
-        let store = Store::in_memory().unwrap();
-        let wf = create_workflow(&store, &impl_review_workflow(1, None), "sam", 1_000).unwrap();
-        let issue = store.create_issue("Loop test", "", 1_000).unwrap();
-        let (wf_run, _) = start_workflow(&store, &wf.workflow.id, &issue.id, "sam", 1_010).unwrap();
-
-        // Loop 1 allowed: implement -> review (changes_requested) -> implement (loop_count = 1).
-        let r1 = claim_next_run(&store, "builder", LEASE, 1_020)
-            .unwrap()
-            .unwrap();
-        finish_run(
-            &store,
-            &r1.id,
-            "builder",
-            &FinishRunInput {
-                outcome: RunOutcome::Done,
-                comment: None,
-                error: None,
-                usage: Usage::default(),
-            },
-            1_030,
-        )
-        .unwrap();
-
-        let r2 = claim_next_run(&store, "reviewer", LEASE, 1_040)
-            .unwrap()
-            .unwrap();
-        let f2 = finish_run(
-            &store,
-            &r2.id,
-            "reviewer",
-            &FinishRunInput {
-                outcome: RunOutcome::ChangesRequested,
-                comment: Some("Try again".to_string()),
-                error: None,
-                usage: Usage::default(),
-            },
-            1_050,
-        )
-        .unwrap();
-        assert!(f2.next_run.is_some());
-        assert_eq!(f2.workflow_run.unwrap().loop_count, 1);
-
-        // Second loop exceeds max_loops = 1: pauses before repeating implement.
-        let r3 = claim_next_run(&store, "builder", LEASE, 1_060)
-            .unwrap()
-            .unwrap();
-        finish_run(
-            &store,
-            &r3.id,
-            "builder",
-            &FinishRunInput {
-                outcome: RunOutcome::Done,
-                comment: None,
-                error: None,
-                usage: Usage::default(),
-            },
-            1_070,
-        )
-        .unwrap();
-
-        let r4 = claim_next_run(&store, "reviewer", LEASE, 1_080)
-            .unwrap()
-            .unwrap();
-        let paused = finish_run(
-            &store,
-            &r4.id,
-            "reviewer",
-            &FinishRunInput {
-                outcome: RunOutcome::ChangesRequested,
-                comment: Some("Still needs work".to_string()),
-                error: None,
-                usage: Usage::default(),
-            },
-            1_090,
-        )
-        .unwrap();
-        assert!(paused.next_run.is_none());
-        let paused_wf = paused.workflow_run.unwrap();
-        assert_eq!(paused_wf.status, WorkflowRunStatus::PausedMaxLoops);
-        assert_eq!(paused_wf.current_step.as_deref(), Some("implement"));
-        assert_eq!(paused_wf.loop_count, 2);
-        assert!(
-            store
-                .comments(&issue.id)
-                .unwrap()
-                .iter()
-                .any(|c| c.body.contains("max_loops"))
-        );
-
-        // Human resumes the workflow, which re-enqueues implement as attempt 3 and completes cleanly.
-        let (resumed_wf, resumed_run) =
-            resume_workflow_run(&store, &wf_run.id, "sam", 1_100).unwrap();
-        assert_eq!(resumed_wf.status, WorkflowRunStatus::Running);
-        assert_eq!(resumed_run.step_key.as_deref(), Some("implement"));
-        assert_eq!(resumed_run.attempt, 3);
-
-        let r5 = claim_next_run(&store, "builder", LEASE, 1_110)
-            .unwrap()
-            .unwrap();
-        let f5 = finish_run(
-            &store,
-            &r5.id,
-            "builder",
-            &FinishRunInput {
-                outcome: RunOutcome::Done,
-                comment: None,
-                error: None,
-                usage: Usage::default(),
-            },
-            1_120,
-        )
-        .unwrap();
-        assert!(f5.next_run.is_some());
-
-        let r6 = claim_next_run(&store, "reviewer", LEASE, 1_130)
-            .unwrap()
-            .unwrap();
-        let f6 = finish_run(
-            &store,
-            &r6.id,
-            "reviewer",
-            &FinishRunInput {
-                outcome: RunOutcome::Approved,
-                comment: None,
-                error: None,
-                usage: Usage::default(),
-            },
-            1_140,
-        )
-        .unwrap();
-        assert_eq!(
-            f6.workflow_run.unwrap().status,
-            WorkflowRunStatus::Completed
-        );
-        assert_eq!(store.issue(&issue.id).unwrap().state, IssueState::Done);
-    }
-
-    #[test]
-    fn budget_cap_pauses_workflow_and_posts_comment() {
-        let store = Store::in_memory().unwrap();
-        let wf =
-            create_workflow(&store, &impl_review_workflow(3, Some(0.05)), "sam", 1_000).unwrap();
-        let issue = store.create_issue("Expensive task", "", 1_000).unwrap();
-        let (wf_run, _) = start_workflow(&store, &wf.workflow.id, &issue.id, "sam", 1_010).unwrap();
-
-        let r1 = claim_next_run(&store, "builder", LEASE, 1_020)
-            .unwrap()
-            .unwrap();
-        let finished = finish_run(
-            &store,
-            &r1.id,
-            "builder",
-            &FinishRunInput {
-                outcome: RunOutcome::Done,
-                comment: Some("Done".to_string()),
-                error: None,
-                usage: Usage {
-                    model: Some("claude-opus-4".to_string()),
-                    input_tokens: 10_000,
-                    output_tokens: 0,
-                    cache_read_tokens: 0,
-                    cost_usd: None,
-                },
-            },
-            1_030,
-        )
-        .unwrap();
-        assert!(finished.next_run.is_none());
-        let paused = finished.workflow_run.unwrap();
-        assert_eq!(paused.status, WorkflowRunStatus::PausedBudget);
-        assert_eq!(paused.current_step.as_deref(), Some("review"));
-        assert_close(paused.total_cost_usd, 0.15);
-        assert!(
-            store
-                .comments(&issue.id)
-                .unwrap()
-                .iter()
-                .any(|c| c.body.contains("budget cap"))
-        );
-
-        let canceled = cancel_workflow_run(&store, &wf_run.id, "sam", 1_040).unwrap();
-        assert_eq!(canceled.status, WorkflowRunStatus::Canceled);
-    }
-
-    #[test]
-    fn expired_run_lease_can_be_reclaimed_and_stale_holder_is_rejected() {
-        let store = Store::in_memory().unwrap();
-        let enqueued = enqueue_run(
-            &store,
-            &EnqueueRun {
-                trigger_kind: "manual",
-                agent_name: "builder",
-                prompt: "Do work",
-                ..EnqueueRun::default()
-            },
-            1_000,
-        )
-        .unwrap();
-        assert_eq!(enqueued.status, RunStatus::Queued);
-        assert_eq!(
-            list_runs(&store, Some("builder"), Some(RunStatus::Queued), 10)
-                .unwrap()
-                .len(),
-            1
-        );
-
-        let first_claim = claim_next_run(&store, "builder", 60, 1_000)
-            .unwrap()
-            .unwrap();
-        assert_eq!(first_claim.status, RunStatus::Running);
-        assert_eq!(first_claim.lease_until, Some(1_060));
-
-        // Renewal works before expiry and lapses at expiry.
-        let renewed = renew_run(&store, &first_claim.id, "builder", 60, 1_030).unwrap();
-        assert_eq!(renewed.lease_until, Some(1_090));
-        assert!(matches!(
-            renew_run(&store, &first_claim.id, "builder", 60, 1_090),
-            Err(WorkError::Lapsed { .. })
-        ));
-        assert!(matches!(
-            finish_run(
-                &store,
-                &first_claim.id,
-                "builder",
-                &FinishRunInput {
-                    outcome: RunOutcome::Done,
-                    comment: None,
-                    error: None,
-                    usage: Usage::default(),
-                },
-                1_090
-            ),
-            Err(WorkError::Lapsed { .. })
-        ));
-
-        // Expired running run can be reclaimed, preserving original started_at.
-        let reclaimed = claim_next_run(&store, "builder", 120, 1_100)
-            .unwrap()
-            .unwrap();
-        assert_eq!(reclaimed.id, first_claim.id);
-        assert_eq!(reclaimed.started_at, Some(1_000));
-        assert_eq!(reclaimed.lease_until, Some(1_220));
-
-        let canceled = cancel_run(&store, &reclaimed.id, "sam", 1_110).unwrap();
-        assert_eq!(canceled.status, RunStatus::Canceled);
-    }
-
-    #[test]
-    fn workflow_validation_and_auto_trigger_work() {
-        let store = Store::in_memory().unwrap();
-        let bad = WorkflowInput {
-            name: "Bad".to_string(),
-            description: String::new(),
-            enabled: true,
-            project_id: None,
-            trigger_state: None,
-            max_loops: 1,
-            budget_usd: None,
-            steps: vec![WorkflowStepInput {
-                step_key: "only".to_string(),
-                name: "Only".to_string(),
-                step_kind: StepKind::Agent,
-                check_kind: None,
-                sub_workflow_id: None,
-                agent_name: "builder".to_string(),
-                prompt_template: String::new(),
-                enter_state: None,
-                is_entry: false,
-                pos_x: 0.0,
-                pos_y: 0.0,
-            }],
-            edges: vec![WorkflowEdgeInput {
-                from_step: "only".to_string(),
-                to_step: Some("missing".to_string()),
-                on_outcome: RunOutcome::Done,
-                set_state: None,
-                label: String::new(),
-                max_traversals: None,
-            }],
-        };
-        assert!(matches!(
-            create_workflow(&store, &bad, "sam", 1_000),
-            Err(WorkError::Invalid(_))
-        ));
-
-        let wf = create_workflow(&store, &impl_review_workflow(2, None), "sam", 1_000).unwrap();
-        let issue = store.create_issue("Auto wf", "", 1_000).unwrap();
-
-        let spawned = on_issue_state_changed(
-            &store,
-            &issue,
-            IssueState::Backlog,
-            IssueState::Todo,
-            "sam",
-            1_010,
-        )
-        .unwrap();
-        assert_eq!(spawned.len(), 1);
-        assert_eq!(spawned[0].0.trigger_kind, "workflow");
-
-        // Active workflow_run deduplicates a second transition into todo.
-        assert!(
-            on_issue_state_changed(
-                &store,
-                &issue,
-                IssueState::Backlog,
-                IssueState::Todo,
-                "sam",
-                1_020
-            )
-            .unwrap()
-            .is_empty()
-        );
-        assert_eq!(
-            list_workflow_runs(&store, Some(&wf.workflow.id), Some(&issue.id))
-                .unwrap()
-                .len(),
-            1
-        );
-
-        // Replace and delete work cleanly.
-        let replaced = replace_workflow(
-            &store,
-            &wf.workflow.id,
-            &impl_review_workflow(5, None),
-            1_030,
-        )
-        .unwrap();
-        assert_eq!(replaced.workflow.max_loops, 5);
-        assert_eq!(list_workflows(&store).unwrap().len(), 1);
-        delete_workflow(&store, &wf.workflow.id).unwrap();
-        assert!(list_workflows(&store).unwrap().is_empty());
-    }
-
-    #[test]
-    fn edge_max_traversals_pauses_when_limit_reached_and_allows_resume() {
-        let store = Store::in_memory().unwrap();
-        let mut input = impl_review_workflow(10, None);
-        input.edges[1].max_traversals = Some(2);
-        let wf = create_workflow(&store, &input, "sam", 1_000).unwrap();
-        let rework_edge = wf
-            .edges
-            .iter()
-            .find(|e| e.from_step == "review" && e.on_outcome == RunOutcome::ChangesRequested)
-            .unwrap();
-        assert_eq!(rework_edge.max_traversals, Some(2));
-
-        let issue = store.create_issue("Edge limit test", "", 1_000).unwrap();
-        let (wf_run, _) = start_workflow(&store, &wf.workflow.id, &issue.id, "sam", 1_010).unwrap();
-
-        // Bounce-back 1 and 2 are allowed.
-        for cycle in 1..=2 {
-            let base = 1_020 + cycle * 40;
-            let impl_run = claim_next_run(&store, "builder", LEASE, base)
-                .unwrap()
-                .unwrap();
-            finish_run(
-                &store,
-                &impl_run.id,
-                "builder",
-                &FinishRunInput {
-                    outcome: RunOutcome::Done,
-                    comment: None,
-                    error: None,
-                    usage: Usage::default(),
-                },
-                base + 10,
-            )
-            .unwrap();
-
-            let rev_run = claim_next_run(&store, "reviewer", LEASE, base + 20)
-                .unwrap()
-                .unwrap();
-            let finished = finish_run(
-                &store,
-                &rev_run.id,
-                "reviewer",
-                &FinishRunInput {
-                    outcome: RunOutcome::ChangesRequested,
-                    comment: Some(format!("Needs rework #{cycle}")),
-                    error: None,
-                    usage: Usage::default(),
-                },
-                base + 30,
-            )
-            .unwrap();
-            assert!(
-                finished.next_run.is_some(),
-                "bounce-back {cycle} should proceed"
-            );
-            assert_eq!(
-                finished.workflow_run.unwrap().status,
-                WorkflowRunStatus::Running
-            );
-        }
-
-        // Third changes_requested hits the edge limit (2/2) and pauses.
-        let impl_run3 = claim_next_run(&store, "builder", LEASE, 1_200)
-            .unwrap()
-            .unwrap();
-        finish_run(
-            &store,
-            &impl_run3.id,
-            "builder",
-            &FinishRunInput {
-                outcome: RunOutcome::Done,
-                comment: None,
-                error: None,
-                usage: Usage::default(),
-            },
-            1_210,
-        )
-        .unwrap();
-
-        let rev_run3 = claim_next_run(&store, "reviewer", LEASE, 1_220)
-            .unwrap()
-            .unwrap();
-        let paused = finish_run(
-            &store,
-            &rev_run3.id,
-            "reviewer",
-            &FinishRunInput {
-                outcome: RunOutcome::ChangesRequested,
-                comment: Some("Still needs rework".to_string()),
-                error: None,
-                usage: Usage::default(),
-            },
-            1_230,
-        )
-        .unwrap();
-        assert!(paused.next_run.is_none());
-        let paused_wf = paused.workflow_run.unwrap();
-        assert_eq!(paused_wf.status, WorkflowRunStatus::PausedMaxLoops);
-        assert_eq!(paused_wf.current_step.as_deref(), Some("implement"));
-        let run_detail = get_workflow_run(&store, &wf_run.id).unwrap();
-        assert_eq!(run_detail.steps_runs[0].via_edge_id, None);
-        let rework_traversals = run_detail
-            .steps_runs
-            .iter()
-            .filter(|r| r.via_edge_id.as_deref() == Some(rework_edge.id.as_str()))
-            .count();
-        assert_eq!(rework_traversals, 2);
-        assert!(store.comments(&issue.id).unwrap().iter().any(|c| {
-            c.body.contains("review --(changes_requested)--> implement") && c.body.contains("2/2")
-        }));
-        assert!(store.events_for_issue(&issue.id).unwrap().iter().any(|e| {
-            e.kind == "workflow_paused"
-                && e.detail.get("reason").and_then(|v| v.as_str()) == Some("edge_limit")
-        }));
-
-        // Resuming continues cleanly and completes on approval.
-        let (resumed_wf, resumed_run) =
-            resume_workflow_run(&store, &wf_run.id, "sam", 1_240).unwrap();
-        assert_eq!(resumed_wf.status, WorkflowRunStatus::Running);
-        assert_eq!(resumed_run.step_key.as_deref(), Some("implement"));
-        assert_eq!(resumed_run.attempt, 4);
-
-        let impl_run4 = claim_next_run(&store, "builder", LEASE, 1_250)
-            .unwrap()
-            .unwrap();
-        finish_run(
-            &store,
-            &impl_run4.id,
-            "builder",
-            &FinishRunInput {
-                outcome: RunOutcome::Done,
-                comment: None,
-                error: None,
-                usage: Usage::default(),
-            },
-            1_260,
-        )
-        .unwrap();
-
-        let rev_run4 = claim_next_run(&store, "reviewer", LEASE, 1_270)
-            .unwrap()
-            .unwrap();
-        let done = finish_run(
-            &store,
-            &rev_run4.id,
-            "reviewer",
-            &FinishRunInput {
-                outcome: RunOutcome::Approved,
-                comment: Some("Looks good now".to_string()),
-                error: None,
-                usage: Usage::default(),
-            },
-            1_280,
-        )
-        .unwrap();
-        assert_eq!(
-            done.workflow_run.unwrap().status,
-            WorkflowRunStatus::Completed
-        );
-        assert_eq!(store.issue(&issue.id).unwrap().state, IssueState::Done);
-    }
-
-    #[test]
-    fn edge_max_traversals_rejects_zero_or_negative() {
-        let store = Store::in_memory().unwrap();
-        for bad_limit in [0, -1, -5] {
-            let mut input = impl_review_workflow(5, None);
-            input.edges[1].max_traversals = Some(bad_limit);
-            let err = create_workflow(&store, &input, "sam", 1_000).unwrap_err();
-            assert!(
-                matches!(err, WorkError::Invalid(ref msg) if msg == "edge max_traversals must be at least 1"),
-                "expected invalid error for {bad_limit}, got {err:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn cron_and_state_transition_schedules_launch_workflows_and_deduplicate() {
-        let store = Store::in_memory().unwrap();
         let project = store
-            .create_project("Auto WF", "", "", "sam", 1_000)
-            .unwrap();
-        let issue = store
-            .create_issue_in(
-                &IssueDraft {
-                    title: "Ship feature",
-                    project: Some(&project.id),
-                    state: Some(IssueState::Todo),
-                    ..IssueDraft::default()
-                },
-                1_000,
-            )
-            .unwrap();
-        let mut wf_input = impl_review_workflow(2, None);
-        wf_input.trigger_state = None;
-        let wf = create_workflow(&store, &wf_input, "sam", 1_000).unwrap();
-
-        // Cron schedule targeting a workflow with no agent_name starts on the top ready issue.
-        let cron_due = CronExpr::parse("*/5 * * * *")
-            .unwrap()
-            .next_after(1_000)
-            .unwrap();
-        let cron_sched = create_schedule(
-            &store,
-            &ScheduleInput {
-                name: "Pick ready".to_string(),
-                enabled: true,
-                kind: ScheduleKind::Cron,
-                cron_expr: Some("*/5 * * * *".to_string()),
-                from_state: None,
-                to_state: None,
-                label_filter: None,
-                project_id: Some(project.id.clone()),
-                agent_name: String::new(),
-                prompt_template: String::new(),
-                webhook_url: None,
-                workflow_id: Some(wf.workflow.id.clone()),
-                event_kind: None,
-                mention_filter: None,
-            },
-            "sam",
-            1_000,
-        )
-        .unwrap();
-        let fired = tick_cron_schedules(&store, cron_due).unwrap();
-        assert_eq!(fired.len(), 1);
-        assert_eq!(fired[0].0.trigger_kind, "workflow");
-        assert_eq!(fired[0].0.issue_id.as_deref(), Some(issue.id.as_str()));
-        assert_eq!(
-            list_workflow_runs(&store, Some(&wf.workflow.id), Some(&issue.id))
-                .unwrap()
-                .len(),
-            1
-        );
-
-        // Re-running cron when no ready issues remain advances next_run_at cleanly without panicking.
-        let next_due = get_schedule(&store, &cron_sched.id)
-            .unwrap()
-            .next_run_at
-            .unwrap();
-        assert!(tick_cron_schedules(&store, next_due).unwrap().is_empty());
-
-        // State-transition schedule targeting a workflow is deduplicated while workflow run is active.
-        let st_sched = create_schedule(
-            &store,
-            &ScheduleInput {
-                name: "Transition WF".to_string(),
-                enabled: true,
-                kind: ScheduleKind::StateTransition,
-                cron_expr: None,
-                from_state: Some(IssueState::Todo),
-                to_state: Some(IssueState::InReview),
-                label_filter: None,
-                project_id: Some(project.id.clone()),
-                agent_name: String::new(),
-                prompt_template: String::new(),
-                webhook_url: None,
-                workflow_id: Some(wf.workflow.id.clone()),
-                event_kind: None,
-                mention_filter: None,
-            },
-            "sam",
-            1_000,
-        )
-        .unwrap();
-        assert!(
-            on_issue_state_changed(
-                &store,
-                &issue,
-                IssueState::Todo,
-                IssueState::InReview,
-                "sam",
-                1_050
-            )
-            .unwrap()
-            .is_empty()
-        );
-        delete_schedule(&store, &st_sched.id).unwrap();
-
-        // Validation requires event_kind for event schedules and either workflow_id or agent_name.
-        assert!(matches!(
-            create_schedule(
-                &store,
-                &ScheduleInput {
-                    name: "Missing event kind".to_string(),
-                    enabled: true,
-                    kind: ScheduleKind::Event,
-                    cron_expr: None,
-                    from_state: None,
-                    to_state: None,
-                    label_filter: None,
-                    project_id: None,
-                    agent_name: "builder".to_string(),
-                    prompt_template: String::new(),
-                    webhook_url: None,
-                    workflow_id: None,
-                    event_kind: None,
-                    mention_filter: None,
-                },
-                "sam",
-                1_000
-            ),
-            Err(WorkError::Invalid(_))
-        ));
-        assert!(matches!(
-            create_schedule(
-                &store,
-                &ScheduleInput {
-                    name: "No target".to_string(),
-                    enabled: true,
-                    kind: ScheduleKind::Event,
-                    cron_expr: None,
-                    from_state: None,
-                    to_state: None,
-                    label_filter: None,
-                    project_id: None,
-                    agent_name: "   ".to_string(),
-                    prompt_template: String::new(),
-                    webhook_url: None,
-                    workflow_id: None,
-                    event_kind: Some(TriggerEventKind::IssueCreated),
-                    mention_filter: None,
-                },
-                "sam",
-                1_000
-            ),
-            Err(WorkError::Invalid(_))
-        ));
-    }
-
-    #[test]
-    fn plan_approved_event_trigger_auto_starts_workflow_on_ready_issues() {
-        let store = Store::in_memory().unwrap();
-        let project = store
-            .create_project("Launch", "Go live", "Spec", "sam", 1_000)
-            .unwrap();
-        let first = store
-            .create_issue_in(
-                &IssueDraft {
-                    title: "Ready task",
-                    project: Some(&project.id),
-                    state: Some(IssueState::Todo),
-                    ..IssueDraft::default()
-                },
-                1_000,
-            )
-            .unwrap();
-        let blocked = store
-            .create_issue_in(
-                &IssueDraft {
-                    title: "Blocked task",
-                    project: Some(&project.id),
-                    state: Some(IssueState::Todo),
-                    ..IssueDraft::default()
-                },
-                1_000,
-            )
-            .unwrap();
-        store
-            .add_link(&first.id, &blocked.id, crate::state::LinkKind::Blocks)
-            .unwrap();
-
-        let mut wf_input = impl_review_workflow(2, None);
-        wf_input.trigger_state = None;
-        let wf = create_workflow(&store, &wf_input, "sam", 1_000).unwrap();
-
-        let sched = create_schedule(
-            &store,
-            &ScheduleInput {
-                name: "Auto-start on approval".to_string(),
-                enabled: true,
-                kind: ScheduleKind::Event,
-                cron_expr: None,
-                from_state: None,
-                to_state: None,
-                label_filter: None,
-                project_id: Some(project.id.clone()),
-                agent_name: String::new(),
-                prompt_template: String::new(),
-                webhook_url: Some("https://hook.example.test/approved".to_string()),
-                workflow_id: Some(wf.workflow.id.clone()),
-                event_kind: Some(TriggerEventKind::PlanApproved),
-                mention_filter: None,
-            },
-            "sam",
-            1_000,
-        )
-        .unwrap();
-
-        let started = on_plan_approved(&store, &project.id, "sam", 1_100).unwrap();
-        assert_eq!(started.len(), 1);
-        assert_eq!(started[0].0.issue_id.as_deref(), Some(first.id.as_str()));
-        assert_eq!(started[0].0.trigger_kind, "workflow");
-        assert_eq!(
-            started[0].1.as_deref(),
-            Some("https://hook.example.test/approved")
-        );
-        assert_eq!(
-            get_schedule(&store, &sched.id).unwrap().last_run_at,
-            Some(1_100)
-        );
-
-        // Second approval call does not duplicate the active workflow run on `first` (and `blocked` is still blocked).
-        assert!(
-            on_plan_approved(&store, &project.id, "sam", 1_200)
-                .unwrap()
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn issue_created_and_comment_created_event_triggers_respect_filters_and_self_loop_guard() {
-        let store = Store::in_memory().unwrap();
-        let project = store
-            .create_project("Support", "", "", "sam", 1_000)
-            .unwrap();
-        let labels = vec!["Bug".to_string()];
-        let issue = store
-            .create_issue_in(
-                &IssueDraft {
-                    title: "Crash on save",
-                    project: Some(&project.id),
-                    labels: &labels,
-                    ..IssueDraft::default()
-                },
-                1_000,
-            )
-            .unwrap();
-
-        // issue_created matches case-insensitively on label_filter.
-        let ic_sched = create_schedule(
-            &store,
-            &ScheduleInput {
-                name: "Triage bugs".to_string(),
-                enabled: true,
-                kind: ScheduleKind::Event,
-                cron_expr: None,
-                from_state: None,
-                to_state: None,
-                label_filter: Some("bug".to_string()),
-                project_id: Some(project.id.clone()),
-                agent_name: "triager".to_string(),
-                prompt_template: "Triage {{issue.title}}".to_string(),
-                webhook_url: None,
-                workflow_id: None,
-                event_kind: Some(TriggerEventKind::IssueCreated),
-                mention_filter: None,
-            },
-            "sam",
-            1_000,
-        )
-        .unwrap();
-        let ic_runs = on_issue_created(&store, &issue, "sam", 1_010).unwrap();
-        assert_eq!(ic_runs.len(), 1);
-        assert_eq!(ic_runs[0].0.prompt, "Triage Crash on save");
-        assert_eq!(ic_runs[0].0.trigger_kind, "event");
-        assert_eq!(runs_for_schedule(&store, &ic_sched.id).unwrap().len(), 1);
-
-        // Non-matching label does not trigger.
-        let chore = store
-            .create_issue_in(
-                &IssueDraft {
-                    title: "Bump docs",
-                    project: Some(&project.id),
-                    labels: &["docs".to_string()],
-                    ..IssueDraft::default()
-                },
+            .create_project_with_repo(
+                "Ship it",
+                "Summary",
+                "# Spec",
+                Some("org/repo"),
+                Some("main"),
+                "alice",
                 1_020,
             )
             .unwrap();
-        assert!(
-            on_issue_created(&store, &chore, "sam", 1_020)
-                .unwrap()
-                .is_empty()
-        );
+        let (wf_run, impl_run) =
+            start_workflow(&store, &wf1.workflow.id, &project.id, "alice", 1_030).unwrap();
+        assert_eq!(wf_run.project_id, project.id);
+        assert_eq!(impl_run.step_key.as_deref(), Some("implement"));
+        assert!(impl_run.branch.as_deref().unwrap().starts_with("plan/prj-"));
+        assert!(impl_run.prompt.contains("# Spec"));
 
-        // comment_created filters by case-insensitive mention_filter and guards against self-loops.
-        let cc_sched = create_schedule(
-            &store,
-            &ScheduleInput {
-                name: "Mention helper".to_string(),
-                enabled: true,
-                kind: ScheduleKind::Event,
-                cron_expr: None,
-                from_state: None,
-                to_state: None,
-                label_filter: None,
-                project_id: Some(project.id.clone()),
-                agent_name: "helper".to_string(),
-                prompt_template: "Respond to {{issue.id}}".to_string(),
-                webhook_url: None,
-                workflow_id: None,
-                event_kind: Some(TriggerEventKind::CommentCreated),
-                mention_filter: Some("@helper".to_string()),
-            },
-            "sam",
-            1_030,
-        )
-        .unwrap();
-
-        let no_mention = store
-            .comment(&issue.id, "sam", "Just a status note", 1_040)
-            .unwrap();
-        assert!(
-            on_comment_created(&store, &issue, &no_mention, "sam", 1_040)
-                .unwrap()
-                .is_empty()
-        );
-
-        let self_comment = store
-            .comment(&issue.id, "helper", "@helper talking to myself", 1_050)
-            .unwrap();
-        assert!(
-            on_comment_created(&store, &issue, &self_comment, "helper", 1_050)
-                .unwrap()
-                .is_empty()
-        );
-
-        let mention = store
-            .comment(&issue.id, "sam", "Hey @HELPER please investigate", 1_060)
-            .unwrap();
-        let cc_runs = on_comment_created(&store, &issue, &mention, "sam", 1_060).unwrap();
-        assert_eq!(cc_runs.len(), 1);
-        assert_eq!(cc_runs[0].0.agent_name, "helper");
-        assert!(
-            cc_runs[0]
-                .0
-                .prompt
-                .contains("Hey @HELPER please investigate")
-        );
-        assert!(
-            cc_runs[0]
-                .0
-                .prompt
-                .contains(&format!("Respond to {}", issue.id))
-        );
-        assert_eq!(runs_for_schedule(&store, &cc_sched.id).unwrap().len(), 1);
-    }
-
-    #[test]
-    fn workflow_entering_wait_step_parks_without_enqueueing_run() {
-        let store = Store::in_memory().unwrap();
-        let issue = store
-            .create_issue("Wait gate issue", "Implement PR gate", 1_000)
-            .unwrap();
-
-        let wf = create_workflow(
-            &store,
-            &WorkflowInput {
-                name: "PR Gate".to_string(),
-                description: "Implement then wait for PR".to_string(),
-                enabled: true,
-                project_id: None,
-                trigger_state: None,
-                max_loops: 3,
-                budget_usd: None,
-                steps: vec![
-                    WorkflowStepInput {
-                        step_key: "implement".to_string(),
-                        name: "Implement".to_string(),
-                        step_kind: StepKind::Agent,
-                        check_kind: None,
-                        sub_workflow_id: None,
-                        agent_name: "builder".to_string(),
-                        prompt_template: "Open a PR".to_string(),
-                        enter_state: Some(IssueState::InProgress),
-                        is_entry: true,
-                        pos_x: 0.0,
-                        pos_y: 0.0,
-                    },
-                    WorkflowStepInput {
-                        step_key: "wait-pr".to_string(),
-                        name: "Wait for PR".to_string(),
-                        step_kind: StepKind::Wait,
-                        check_kind: None,
-                        sub_workflow_id: None,
-                        agent_name: String::new(),
-                        prompt_template: String::new(),
-                        enter_state: Some(IssueState::InReview),
-                        is_entry: false,
-                        pos_x: 200.0,
-                        pos_y: 0.0,
-                    },
-                ],
-                edges: vec![WorkflowEdgeInput {
-                    from_step: "implement".to_string(),
-                    to_step: Some("wait-pr".to_string()),
-                    on_outcome: RunOutcome::Done,
-                    set_state: None,
-                    label: "pr opened".to_string(),
-                    max_traversals: None,
-                }],
-            },
-            "sam",
-            1_000,
-        )
-        .unwrap();
-
-        assert_eq!(wf.steps[0].step_kind, StepKind::Agent);
-        assert_eq!(wf.steps[1].step_kind, StepKind::Wait);
-        assert_eq!(wf.steps[1].agent_name, "");
-
-        let (wf_run, first_run) =
-            start_workflow(&store, &wf.workflow.id, &issue.id, "sam", 1_010).unwrap();
-        assert_eq!(wf_run.status, WorkflowRunStatus::Running);
-        assert_eq!(first_run.step_key.as_deref(), Some("implement"));
-
-        let claimed = claim_next_run(&store, "builder", LEASE, 1_020)
-            .unwrap()
-            .unwrap();
+        let claimed = claim_next_run(&store, "build", 60, 1_040).unwrap().unwrap();
         let finished = finish_run(
             &store,
             &claimed.id,
-            "builder",
+            "build",
             &FinishRunInput {
                 outcome: RunOutcome::Done,
-                comment: Some("Opened PR".to_string()),
+                comment: Some("Implemented feature".to_string()),
                 error: None,
                 usage: Usage::default(),
+                defer_advance: false,
+                worker_reaped: false,
             },
-            1_030,
+            1_050,
         )
         .unwrap();
-
-        assert!(finished.next_run.is_none());
-        let waiting = finished.workflow_run.unwrap();
-        assert_eq!(waiting.status, WorkflowRunStatus::Waiting);
-        assert_eq!(waiting.current_step.as_deref(), Some("wait-pr"));
-        assert!(waiting.finished_at.is_none());
-        assert_eq!(store.issue(&issue.id).unwrap().state, IssueState::InReview);
-        assert!(has_active_workflow_run(&store, &wf.workflow.id, &issue.id).unwrap());
-        assert!(
-            list_runs(&store, None, Some(RunStatus::Queued), 10)
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            finished.run.output_comment.as_deref(),
+            Some("Implemented feature")
         );
-    }
+        assert_eq!(store.comments(&project.id).unwrap().len(), 1);
+        let review_run = finished.next_run.unwrap();
+        assert_eq!(review_run.step_key.as_deref(), Some("code_review"));
+        assert!(review_run.prompt.contains("Implemented feature"));
 
-    #[test]
-    fn workflow_wait_gate_loops_back_on_changes_requested_and_completes_on_approved() {
-        let store = Store::in_memory().unwrap();
-        let issue = store
-            .create_issue("PR feedback loop", "Ship feature with PR", 1_000)
-            .unwrap();
-
-        let wf = create_workflow(
-            &store,
-            &WorkflowInput {
-                name: "PR Loop".to_string(),
-                description: "Implement -> wait-pr -> loop or done".to_string(),
-                enabled: true,
-                project_id: None,
-                trigger_state: None,
-                max_loops: 2,
-                budget_usd: None,
-                steps: vec![
-                    WorkflowStepInput {
-                        step_key: "implement".to_string(),
-                        name: "Implement".to_string(),
-                        step_kind: StepKind::Agent,
-                        check_kind: None,
-                        sub_workflow_id: None,
-                        agent_name: "builder".to_string(),
-                        prompt_template: "Implement {{issue.id}}".to_string(),
-                        enter_state: Some(IssueState::InProgress),
-                        is_entry: true,
-                        pos_x: 0.0,
-                        pos_y: 0.0,
-                    },
-                    WorkflowStepInput {
-                        step_key: "wait-pr".to_string(),
-                        name: "Wait for PR".to_string(),
-                        step_kind: StepKind::Wait,
-                        check_kind: None,
-                        sub_workflow_id: None,
-                        agent_name: String::new(),
-                        prompt_template: String::new(),
-                        enter_state: Some(IssueState::InReview),
-                        is_entry: false,
-                        pos_x: 200.0,
-                        pos_y: 0.0,
-                    },
-                ],
-                edges: vec![
-                    WorkflowEdgeInput {
-                        from_step: "implement".to_string(),
-                        to_step: Some("wait-pr".to_string()),
-                        on_outcome: RunOutcome::Done,
-                        set_state: None,
-                        label: "pr opened".to_string(),
-                        max_traversals: None,
-                    },
-                    WorkflowEdgeInput {
-                        from_step: "wait-pr".to_string(),
-                        to_step: Some("implement".to_string()),
-                        on_outcome: RunOutcome::ChangesRequested,
-                        set_state: None,
-                        label: "changes requested".to_string(),
-                        max_traversals: Some(2),
-                    },
-                    WorkflowEdgeInput {
-                        from_step: "wait-pr".to_string(),
-                        to_step: None,
-                        on_outcome: RunOutcome::Approved,
-                        set_state: Some(IssueState::Done),
-                        label: "approved".to_string(),
-                        max_traversals: None,
-                    },
-                ],
-            },
-            "sam",
-            1_000,
-        )
-        .unwrap();
-
-        let (wf_run, _) = start_workflow(&store, &wf.workflow.id, &issue.id, "sam", 1_010).unwrap();
-
-        // Signaling a running (non-waiting) workflow is rejected with Conflict.
-        let err = signal_workflow_run(
-            &store,
-            &wf_run.id,
-            RunOutcome::Approved,
-            None,
-            "reviewer",
-            1_015,
-        )
-        .unwrap_err();
-        assert!(matches!(err, WorkError::Conflict(_)));
-
-        // First implement pass finishes and parks at wait-pr.
-        let run1 = claim_next_run(&store, "builder", LEASE, 1_020)
+        // Request changes -> loops back to implement with feedback.
+        let claimed_rev = claim_next_run(&store, "code_review", 60, 1_060)
             .unwrap()
             .unwrap();
-        let fin1 = finish_run(
+        let rev_done = finish_run(
             &store,
-            &run1.id,
-            "builder",
+            &claimed_rev.id,
+            "code_review",
             &FinishRunInput {
-                outcome: RunOutcome::Done,
-                comment: Some("PR #1 opened".to_string()),
+                outcome: RunOutcome::ChangesRequested,
+                comment: Some("Add edge-case test".to_string()),
                 error: None,
                 usage: Usage::default(),
+                defer_advance: false,
+                worker_reaped: false,
             },
-            1_030,
-        )
-        .unwrap();
-        assert_eq!(
-            fin1.workflow_run.unwrap().status,
-            WorkflowRunStatus::Waiting
-        );
-        assert!(fin1.next_run.is_none());
-
-        // Signal changes_requested -> posts comment, records event, loops back to implement with feedback.
-        let (wf_after_reject, next_run, comment) = signal_workflow_run(
-            &store,
-            &wf_run.id,
-            RunOutcome::ChangesRequested,
-            Some("fix tests"),
-            "reviewer",
-            1_040,
-        )
-        .unwrap();
-        assert_eq!(wf_after_reject.status, WorkflowRunStatus::Running);
-        assert_eq!(wf_after_reject.current_step.as_deref(), Some("implement"));
-        assert_eq!(wf_after_reject.loop_count, 1);
-        assert_eq!(comment.unwrap().body, "fix tests");
-        let run2_queued = next_run.unwrap();
-        assert_eq!(run2_queued.step_key.as_deref(), Some("implement"));
-        assert_eq!(run2_queued.attempt, 2);
-        assert!(run2_queued.prompt.contains("fix tests"));
-        assert_eq!(
-            store.issue(&issue.id).unwrap().state,
-            IssueState::InProgress
-        );
-
-        // Second implement pass finishes and parks at wait-pr again.
-        let run2 = claim_next_run(&store, "builder", LEASE, 1_050)
-            .unwrap()
-            .unwrap();
-        let fin2 = finish_run(
-            &store,
-            &run2.id,
-            "builder",
-            &FinishRunInput {
-                outcome: RunOutcome::Done,
-                comment: Some("Fixed tests".to_string()),
-                error: None,
-                usage: Usage::default(),
-            },
-            1_060,
-        )
-        .unwrap();
-        assert_eq!(
-            fin2.workflow_run.unwrap().status,
-            WorkflowRunStatus::Waiting
-        );
-
-        // Signal approved -> completes workflow and moves Issue to done.
-        let (wf_done, no_next, approve_comment) = signal_workflow_run(
-            &store,
-            &wf_run.id,
-            RunOutcome::Approved,
-            Some("LGTM"),
-            "reviewer",
             1_070,
         )
         .unwrap();
-        assert_eq!(wf_done.status, WorkflowRunStatus::Completed);
-        assert!(wf_done.current_step.is_none());
-        assert_eq!(wf_done.finished_at, Some(1_070));
-        assert!(no_next.is_none());
-        assert_eq!(approve_comment.unwrap().body, "LGTM");
-        assert_eq!(store.issue(&issue.id).unwrap().state, IssueState::Done);
-
-        let events = store.events_for_issue(&issue.id).unwrap();
-        assert_eq!(
-            events
-                .iter()
-                .filter(|e| e.kind == "workflow_signaled")
-                .count(),
-            2
-        );
+        let impl_retry = rev_done.next_run.unwrap();
+        assert_eq!(impl_retry.step_key.as_deref(), Some("implement"));
+        assert_eq!(impl_retry.attempt, 2);
+        assert!(impl_retry.prompt.contains("Add edge-case test"));
     }
 
     #[test]
-    fn workflow_builtin_checks_loop_back_with_feedback_then_complete_at_zero_cost() {
+    fn swarm_fan_out_joins_on_all_completed_and_rolls_up_cost() {
         let store = Store::in_memory().unwrap();
-        let issue = store
-            .create_issue("Ship checks", "- [x] Write code\n- [x] Run tests\n", 1_000)
-            .unwrap();
-
-        // Check steps require check_kind.
-        let invalid = create_workflow(
+        let wf = create_workflow(
             &store,
             &WorkflowInput {
-                name: "Missing check kind".to_string(),
+                name: "Slice".to_string(),
                 description: String::new(),
                 enabled: true,
                 project_id: None,
-                trigger_state: None,
-                max_loops: 2,
+                is_default: false,
+                max_loops: 3,
                 budget_usd: None,
                 steps: vec![WorkflowStepInput {
-                    step_key: "check-pr".to_string(),
-                    name: "Has PR".to_string(),
-                    step_kind: StepKind::Check,
+                    step_key: "work".to_string(),
+                    name: "Work".to_string(),
+                    step_kind: StepKind::Agent,
                     check_kind: None,
                     sub_workflow_id: None,
-                    agent_name: String::new(),
-                    prompt_template: String::new(),
-                    enter_state: None,
+                    agent_name: "builder".to_string(),
+                    prompt_template: "Slice {{slice.key}}: {{slice.prompt}}".to_string(),
                     is_entry: true,
                     pos_x: 0.0,
                     pos_y: 0.0,
                 }],
-                edges: vec![],
+                edges: vec![WorkflowEdgeInput {
+                    from_step: "work".to_string(),
+                    to_step: None,
+                    on_outcome: RunOutcome::Done,
+                    set_project_status: None,
+                    label: "done".to_string(),
+                    max_traversals: None,
+                }],
             },
-            "sam",
+            "alice",
             1_000,
+        )
+        .unwrap();
+
+        let project = store
+            .create_project("Big Plan", "", "", "alice", 1_010)
+            .unwrap();
+        let (parent, children) = swarm_plan(
+            &store,
+            &project.id,
+            &[
+                SwarmSliceInput {
+                    key: "api".to_string(),
+                    title: "API".to_string(),
+                    prompt: "Build API".to_string(),
+                    agent: None,
+                },
+                SwarmSliceInput {
+                    key: "ui".to_string(),
+                    title: "UI".to_string(),
+                    prompt: "Build UI".to_string(),
+                    agent: Some("ui-specialist".to_string()),
+                },
+            ],
+            Some(&wf.workflow.id),
+            "alice",
+            1_020,
+        )
+        .unwrap();
+        assert_eq!(parent.status, WorkflowRunStatus::Waiting);
+        assert_eq!(children.len(), 2);
+
+        // Complete first slice (default step agent "builder") -> parent still waiting.
+        let r1 = claim_next_run(&store, "builder", 60, 1_030)
+            .unwrap()
+            .unwrap();
+        // Second slice used per-slice agent override "ui-specialist".
+        let r2_override = claim_next_run(&store, "ui-specialist", 60, 1_035)
+            .unwrap()
+            .unwrap();
+        assert_eq!(r2_override.agent_name, "ui-specialist");
+        // Release r2_override back to queued so the rest of the test completes normally,
+        // or complete it directly below after finishing r1.
+        finish_run(
+            &store,
+            &r1.id,
+            "builder",
+            &FinishRunInput {
+                outcome: RunOutcome::Done,
+                comment: Some("Slice 1 done".to_string()),
+                error: None,
+                usage: Usage {
+                    cost_usd: Some(0.25),
+                    ..Usage::default()
+                },
+                defer_advance: false,
+                worker_reaped: false,
+            },
+            1_040,
+        )
+        .unwrap();
+        assert_eq!(
+            get_workflow_run_row(&store, &parent.id).unwrap().status,
+            WorkflowRunStatus::Waiting
         );
-        assert!(matches!(invalid, Err(WorkError::Invalid(_))));
 
-        let wf = create_workflow(
+        // Complete second slice -> parent completes and rolls up cost.
+        finish_run(
             &store,
-            &WorkflowInput {
-                name: "Implement & Check".to_string(),
-                description: "implement -> has_pr -> criteria_complete -> done".to_string(),
-                enabled: true,
-                project_id: None,
-                trigger_state: None,
-                max_loops: 3,
-                budget_usd: None,
-                steps: vec![
-                    WorkflowStepInput {
-                        step_key: "implement".to_string(),
-                        name: "Implement".to_string(),
-                        step_kind: StepKind::Agent,
-                        check_kind: None,
-                        sub_workflow_id: None,
-                        agent_name: "builder".to_string(),
-                        prompt_template: "Implement {{issue.id}}".to_string(),
-                        enter_state: Some(IssueState::InProgress),
-                        is_entry: true,
-                        pos_x: 0.0,
-                        pos_y: 0.0,
-                    },
-                    WorkflowStepInput {
-                        step_key: "has-pr".to_string(),
-                        name: "Has PR".to_string(),
-                        step_kind: StepKind::Check,
-                        check_kind: Some(BuiltinCheck::HasPr),
-                        sub_workflow_id: None,
-                        agent_name: String::new(),
-                        prompt_template: String::new(),
-                        enter_state: Some(IssueState::InReview),
-                        is_entry: false,
-                        pos_x: 200.0,
-                        pos_y: 0.0,
-                    },
-                    WorkflowStepInput {
-                        step_key: "criteria".to_string(),
-                        name: "Criteria complete".to_string(),
-                        step_kind: StepKind::Check,
-                        check_kind: Some(BuiltinCheck::CriteriaComplete),
-                        sub_workflow_id: None,
-                        agent_name: String::new(),
-                        prompt_template: String::new(),
-                        enter_state: None,
-                        is_entry: false,
-                        pos_x: 400.0,
-                        pos_y: 0.0,
-                    },
-                ],
-                edges: vec![
-                    WorkflowEdgeInput {
-                        from_step: "implement".to_string(),
-                        to_step: Some("has-pr".to_string()),
-                        on_outcome: RunOutcome::Done,
-                        set_state: None,
-                        label: "check pr".to_string(),
-                        max_traversals: None,
-                    },
-                    WorkflowEdgeInput {
-                        from_step: "has-pr".to_string(),
-                        to_step: Some("implement".to_string()),
-                        on_outcome: RunOutcome::ChangesRequested,
-                        set_state: None,
-                        label: "missing pr".to_string(),
-                        max_traversals: None,
-                    },
-                    WorkflowEdgeInput {
-                        from_step: "has-pr".to_string(),
-                        to_step: Some("criteria".to_string()),
-                        on_outcome: RunOutcome::Done,
-                        set_state: None,
-                        label: "pr attached".to_string(),
-                        max_traversals: None,
-                    },
-                    WorkflowEdgeInput {
-                        from_step: "criteria".to_string(),
-                        to_step: None,
-                        on_outcome: RunOutcome::Done,
-                        set_state: Some(IssueState::Done),
-                        label: "done".to_string(),
-                        max_traversals: None,
-                    },
-                ],
-            },
-            "sam",
-            1_000,
-        )
-        .unwrap();
-
-        let (wf_run, _) = start_workflow(&store, &wf.workflow.id, &issue.id, "sam", 1_010).unwrap();
-
-        // First implement pass finishes without attaching a PR -> check fails at $0.00 and loops back.
-        let run1 = claim_next_run(&store, "builder", LEASE, 1_020)
-            .unwrap()
-            .unwrap();
-        let fin1 = finish_run(
-            &store,
-            &run1.id,
-            "builder",
+            &r2_override.id,
+            "ui-specialist",
             &FinishRunInput {
                 outcome: RunOutcome::Done,
-                comment: Some("First try".to_string()),
+                comment: Some("Slice 2 done".to_string()),
                 error: None,
-                usage: Usage::default(),
-            },
-            1_030,
-        )
-        .unwrap();
-
-        let wf_looped = fin1.workflow_run.unwrap();
-        assert_eq!(wf_looped.status, WorkflowRunStatus::Running);
-        assert_eq!(wf_looped.current_step.as_deref(), Some("implement"));
-        assert_eq!(wf_looped.loop_count, 1);
-        let retry_run = fin1.next_run.unwrap();
-        assert_eq!(retry_run.step_key.as_deref(), Some("implement"));
-        assert_eq!(retry_run.attempt, 2);
-        assert!(retry_run.prompt.contains("No GitHub PR URL"));
-
-        // Second implement pass attaches the PR URL and finishes.
-        store
-            .attach_url(
-                &issue.id,
-                "https://github.com/phin-tech/infinite-monkeys/pull/99",
-                "PR #99",
-                "builder",
-                1_040,
-            )
-            .unwrap();
-        let run2 = claim_next_run(&store, "builder", LEASE, 1_050)
-            .unwrap()
-            .unwrap();
-        assert_eq!(run2.id, retry_run.id);
-        let fin2 = finish_run(
-            &store,
-            &run2.id,
-            "builder",
-            &FinishRunInput {
-                outcome: RunOutcome::Done,
-                comment: Some("Attached PR #99".to_string()),
-                error: None,
-                usage: Usage::default(),
+                usage: Usage {
+                    cost_usd: Some(0.5),
+                    ..Usage::default()
+                },
+                defer_advance: false,
+                worker_reaped: false,
             },
             1_060,
         )
         .unwrap();
-
-        let wf_done = fin2.workflow_run.unwrap();
-        assert_eq!(wf_done.status, WorkflowRunStatus::Completed);
-        assert!(fin2.next_run.is_none());
-        assert_eq!(store.issue(&issue.id).unwrap().state, IssueState::Done);
-
-        let detail = get_workflow_run(&store, &wf_run.id).unwrap();
-        let check_runs: Vec<_> = detail
-            .steps_runs
-            .iter()
-            .filter(|r| r.trigger_kind == "builtin_check")
-            .collect();
-        assert_eq!(check_runs.len(), 3);
-        assert!(check_runs.iter().all(|r| r.status == RunStatus::Completed));
-        assert!(check_runs.iter().all(|r| r.cost_usd == 0.0));
-        assert!(check_runs.iter().all(|r| r.comment_id.is_some()));
-        assert_eq!(check_runs[0].step_key.as_deref(), Some("has-pr"));
-        assert_eq!(check_runs[0].outcome, Some(RunOutcome::ChangesRequested));
-        assert_eq!(check_runs[1].step_key.as_deref(), Some("has-pr"));
-        assert_eq!(check_runs[1].outcome, Some(RunOutcome::Done));
-        assert_eq!(check_runs[2].step_key.as_deref(), Some("criteria"));
-        assert_eq!(check_runs[2].outcome, Some(RunOutcome::Done));
+        let parent_after = get_workflow_run_row(&store, &parent.id).unwrap();
+        assert_eq!(parent_after.status, WorkflowRunStatus::Completed);
+        assert!((parent_after.total_cost_usd - 0.75).abs() < 1e-6);
     }
 
     #[test]
-    fn render_prompt_substitutes_project_repo_branch_and_name() {
+    fn finish_run_defer_advance_waits_for_worker_reaped_before_advancing_workflow() {
         let store = Store::in_memory().unwrap();
+        let wf = ensure_default_plan_workflow(&store, 1_000).unwrap();
         let project = store
-            .create_project_with_repo(
-                "Monkeys",
-                "",
-                "",
-                Some("phin-tech/infinite-monkeys"),
-                Some("develop"),
-                "sam",
-                1_000,
-            )
+            .create_project("Deferred Plan", "", "Spec body", "alice", 1_010)
             .unwrap();
-        let issue = store
-            .create_issue_in(
-                &IssueDraft {
-                    title: "Add repo context",
-                    project: Some(&project.id),
-                    ..IssueDraft::default()
-                },
-                1_000,
-            )
-            .unwrap();
+        let (wf_run, first_run) =
+            start_workflow(&store, &wf.workflow.id, &project.id, "alice", 1_020).unwrap();
+        let claimed = claim_run_by_id(&store, &first_run.id, "worker-1", 300, 1_030).unwrap();
 
-        let rendered = render_prompt(
-            "Project {{project.name}} ({{issue.project}}) repo={{project.repo}} base={{project.default_branch}} issue={{issue.id}}",
-            &issue,
-            Some(IssueState::InReview),
-            Some(&project),
-        );
-        assert_eq!(
-            rendered,
-            format!(
-                "Project Monkeys ({}) repo=phin-tech/infinite-monkeys base=develop issue={}",
-                project.id, issue.id
-            )
-        );
-
-        let standalone = render_prompt(
-            "repo={{project.repo}} base={{project.default_branch}} name={{project.name}}",
-            &issue,
-            None,
-            None,
-        );
-        assert_eq!(standalone, "repo= base= name=");
-    }
-
-    #[test]
-    fn sub_workflow_parks_parent_rolls_up_usage_and_advances_parent_on_completion() {
-        let store = Store::in_memory().unwrap();
-        let issue = store
-            .create_issue("Feature with CI sub-workflow", "Build it", 1_000)
-            .unwrap();
-
-        // Missing sub_workflow_id is rejected.
-        let missing_target = create_workflow(
+        // 1. Agent calls MCP finish_run (defer_advance = true): run moves to `completing`
+        //    and MUST NOT enqueue `code_review` yet.
+        let deferred = finish_run(
             &store,
-            &WorkflowInput {
-                name: "Bad Sub".to_string(),
-                description: String::new(),
-                enabled: true,
-                project_id: None,
-                trigger_state: None,
-                max_loops: 2,
-                budget_usd: None,
-                steps: vec![WorkflowStepInput {
-                    step_key: "sub".to_string(),
-                    name: "Sub".to_string(),
-                    step_kind: StepKind::SubWorkflow,
-                    check_kind: None,
-                    sub_workflow_id: None,
-                    agent_name: String::new(),
-                    prompt_template: String::new(),
-                    enter_state: None,
-                    is_entry: true,
-                    pos_x: 0.0,
-                    pos_y: 0.0,
-                }],
-                edges: vec![],
-            },
-            "sam",
-            1_000,
-        );
-        assert!(matches!(missing_target, Err(WorkError::Invalid(_))));
-
-        // Child workflow: check(has_pr) --changes_requested--> fix-ci -> check(has_pr) --done--> Finish.
-        let child_wf = create_workflow(
-            &store,
-            &WorkflowInput {
-                name: "CI Resolution".to_string(),
-                description: "Ensure PR exists and CI is green.".to_string(),
-                enabled: true,
-                project_id: None,
-                trigger_state: None,
-                max_loops: 3,
-                budget_usd: None,
-                steps: vec![
-                    WorkflowStepInput {
-                        step_key: "check-pr".to_string(),
-                        name: "Check PR".to_string(),
-                        step_kind: StepKind::Check,
-                        check_kind: Some(BuiltinCheck::HasPr),
-                        sub_workflow_id: None,
-                        agent_name: String::new(),
-                        prompt_template: String::new(),
-                        enter_state: None,
-                        is_entry: true,
-                        pos_x: 0.0,
-                        pos_y: 0.0,
-                    },
-                    WorkflowStepInput {
-                        step_key: "fix-ci".to_string(),
-                        name: "Fix CI".to_string(),
-                        step_kind: StepKind::Agent,
-                        check_kind: None,
-                        sub_workflow_id: None,
-                        agent_name: "ci-fixer".to_string(),
-                        prompt_template: "Fix CI for {{issue.id}}".to_string(),
-                        enter_state: None,
-                        is_entry: false,
-                        pos_x: 200.0,
-                        pos_y: 0.0,
-                    },
-                ],
-                edges: vec![
-                    WorkflowEdgeInput {
-                        from_step: "check-pr".to_string(),
-                        to_step: Some("fix-ci".to_string()),
-                        on_outcome: RunOutcome::ChangesRequested,
-                        set_state: None,
-                        label: "missing pr".to_string(),
-                        max_traversals: None,
-                    },
-                    WorkflowEdgeInput {
-                        from_step: "fix-ci".to_string(),
-                        to_step: Some("check-pr".to_string()),
-                        on_outcome: RunOutcome::Done,
-                        set_state: None,
-                        label: "recheck".to_string(),
-                        max_traversals: None,
-                    },
-                    WorkflowEdgeInput {
-                        from_step: "check-pr".to_string(),
-                        to_step: None,
-                        on_outcome: RunOutcome::Done,
-                        set_state: None,
-                        label: "ok".to_string(),
-                        max_traversals: None,
-                    },
-                ],
-            },
-            "sam",
-            1_000,
-        )
-        .unwrap();
-
-        // Direct self-recursion is rejected on replace_workflow.
-        let self_ref = replace_workflow(
-            &store,
-            &child_wf.workflow.id,
-            &WorkflowInput {
-                name: "CI Resolution".to_string(),
-                description: String::new(),
-                enabled: true,
-                project_id: None,
-                trigger_state: None,
-                max_loops: 3,
-                budget_usd: None,
-                steps: vec![WorkflowStepInput {
-                    step_key: "loop".to_string(),
-                    name: "Self".to_string(),
-                    step_kind: StepKind::SubWorkflow,
-                    check_kind: None,
-                    sub_workflow_id: Some(child_wf.workflow.id.clone()),
-                    agent_name: String::new(),
-                    prompt_template: String::new(),
-                    enter_state: None,
-                    is_entry: true,
-                    pos_x: 0.0,
-                    pos_y: 0.0,
-                }],
-                edges: vec![],
-            },
-            1_005,
-        );
-        assert!(matches!(self_ref, Err(WorkError::Invalid(_))));
-
-        // Parent workflow: implement -> ci-pipeline (sub_workflow) -> Finish (set_state: done).
-        let parent_wf = create_workflow(
-            &store,
-            &WorkflowInput {
-                name: "Feature Pipeline".to_string(),
-                description: "Implement then run CI Resolution sub-workflow.".to_string(),
-                enabled: true,
-                project_id: None,
-                trigger_state: None,
-                max_loops: 3,
-                budget_usd: None,
-                steps: vec![
-                    WorkflowStepInput {
-                        step_key: "implement".to_string(),
-                        name: "Implement".to_string(),
-                        step_kind: StepKind::Agent,
-                        check_kind: None,
-                        sub_workflow_id: None,
-                        agent_name: "builder".to_string(),
-                        prompt_template: "Implement {{issue.id}}".to_string(),
-                        enter_state: Some(IssueState::InProgress),
-                        is_entry: true,
-                        pos_x: 0.0,
-                        pos_y: 0.0,
-                    },
-                    WorkflowStepInput {
-                        step_key: "ci-pipeline".to_string(),
-                        name: "CI Pipeline".to_string(),
-                        step_kind: StepKind::SubWorkflow,
-                        check_kind: None,
-                        sub_workflow_id: Some(child_wf.workflow.id.clone()),
-                        agent_name: String::new(),
-                        prompt_template: String::new(),
-                        enter_state: Some(IssueState::InReview),
-                        is_entry: false,
-                        pos_x: 240.0,
-                        pos_y: 0.0,
-                    },
-                ],
-                edges: vec![
-                    WorkflowEdgeInput {
-                        from_step: "implement".to_string(),
-                        to_step: Some("ci-pipeline".to_string()),
-                        on_outcome: RunOutcome::Done,
-                        set_state: None,
-                        label: "run ci".to_string(),
-                        max_traversals: None,
-                    },
-                    WorkflowEdgeInput {
-                        from_step: "ci-pipeline".to_string(),
-                        to_step: None,
-                        on_outcome: RunOutcome::Done,
-                        set_state: Some(IssueState::Done),
-                        label: "ship".to_string(),
-                        max_traversals: None,
-                    },
-                ],
-            },
-            "sam",
-            1_010,
-        )
-        .unwrap();
-
-        let (parent_run, _) =
-            start_workflow(&store, &parent_wf.workflow.id, &issue.id, "sam", 1_020).unwrap();
-
-        // Finish implement step with token usage & cost.
-        let impl_run = claim_next_run(&store, "builder", LEASE, 1_030)
-            .unwrap()
-            .unwrap();
-        let impl_fin = finish_run(
-            &store,
-            &impl_run.id,
-            "builder",
+            &claimed.id,
+            "worker-1",
             &FinishRunInput {
                 outcome: RunOutcome::Done,
                 comment: Some("Implemented feature".to_string()),
                 error: None,
                 usage: Usage {
-                    model: Some("test-model".to_string()),
-                    input_tokens: 1_000,
-                    output_tokens: 200,
-                    cache_read_tokens: 50,
-                    cost_usd: Some(0.10),
+                    cost_usd: Some(0.12),
+                    ..Usage::default()
                 },
+                defer_advance: true,
+                worker_reaped: false,
             },
             1_040,
         )
         .unwrap();
+        assert_eq!(deferred.run.status, RunStatus::Completing);
+        assert_eq!(deferred.run.outcome, Some(RunOutcome::Done));
+        assert!(deferred.next_run.is_none());
+        let runs_before_reap = list_runs(&store, None, None, 10).unwrap();
+        assert_eq!(runs_before_reap.len(), 1);
 
-        // Parent parks at waiting on ci-pipeline.
-        let parked_parent = impl_fin.workflow_run.unwrap();
-        assert_eq!(parked_parent.id, parent_run.id);
-        assert_eq!(parked_parent.status, WorkflowRunStatus::Waiting);
-        assert_eq!(parked_parent.current_step.as_deref(), Some("ci-pipeline"));
-        assert_eq!(store.issue(&issue.id).unwrap().state, IssueState::InReview);
-
-        // Child workflow run was spawned with parent_workflow_run_id pointing to parent_run.
-        let child_runs =
-            list_workflow_runs(&store, Some(&child_wf.workflow.id), Some(&issue.id)).unwrap();
-        assert_eq!(child_runs.len(), 1);
-        let child_run = &child_runs[0];
-        assert_eq!(
-            child_run.parent_workflow_run_id.as_deref(),
-            Some(parent_run.id.as_str())
-        );
-        assert_eq!(child_run.status, WorkflowRunStatus::Running);
-        assert_eq!(child_run.current_step.as_deref(), Some("fix-ci"));
-
-        // fix-ci attaches a PR, reports token usage & cost, and finishes -> check-pr passes -> child completes
-        // -> parent rolls up usage & cost, auto-advances to completed, and sets Issue state to done.
-        store
-            .attach_url(
-                &issue.id,
-                "https://github.com/phin-tech/infinite-monkeys/pull/123",
-                "PR #123",
-                "ci-fixer",
-                1_050,
-            )
-            .unwrap();
-        let fix_run = claim_next_run(&store, "ci-fixer", LEASE, 1_060)
-            .unwrap()
-            .unwrap();
-        let fix_fin = finish_run(
+        // 2. Worker reaps child process (worker_reaped = true): run moves to `completed`,
+        //    preserves agent's comment/cost, and NOW enqueues `code_review`.
+        let finalized = finish_run(
             &store,
-            &fix_run.id,
-            "ci-fixer",
+            &claimed.id,
+            "worker-1",
             &FinishRunInput {
                 outcome: RunOutcome::Done,
-                comment: Some("Attached PR #123 and fixed CI".to_string()),
+                comment: Some("Exited 0".to_string()),
                 error: None,
-                usage: Usage {
-                    model: Some("test-model".to_string()),
-                    input_tokens: 500,
-                    output_tokens: 300,
-                    cache_read_tokens: 25,
-                    cost_usd: Some(0.25),
-                },
+                usage: Usage::default(),
+                defer_advance: false,
+                worker_reaped: true,
             },
-            1_070,
+            1_050,
         )
         .unwrap();
-
-        let completed_child = fix_fin.workflow_run.unwrap();
-        assert_eq!(completed_child.id, child_run.id);
-        assert_eq!(completed_child.status, WorkflowRunStatus::Completed);
-        assert_eq!(completed_child.total_input_tokens, 500);
-        assert_eq!(completed_child.total_output_tokens, 300);
-        assert_eq!(completed_child.total_cache_read_tokens, 25);
-        assert_close(completed_child.total_cost_usd, 0.25);
-
-        let completed_parent = get_workflow_run(&store, &parent_run.id)
-            .unwrap()
-            .workflow_run;
-        assert_eq!(completed_parent.status, WorkflowRunStatus::Completed);
-        assert_eq!(completed_parent.current_step, None);
-        assert_eq!(completed_parent.total_input_tokens, 1_500);
-        assert_eq!(completed_parent.total_output_tokens, 500);
-        assert_eq!(completed_parent.total_cache_read_tokens, 75);
-        assert_close(completed_parent.total_cost_usd, 0.35);
-        assert_eq!(store.issue(&issue.id).unwrap().state, IssueState::Done);
-
-        let comments = store.comments(&issue.id).unwrap();
-        assert!(comments.iter().any(|c| c.body.contains(&format!(
-            "Sub-workflow CI Resolution ({}) completed.",
-            child_run.id
-        ))));
-    }
-
-    #[test]
-    fn claim_run_by_id_rejects_double_claim_and_reclaims_expired() {
-        let store = Store::in_memory().unwrap();
-        let issue = store.create_issue("Test issue", "", 1_000).unwrap();
-        let run = enqueue_run(
-            &store,
-            &EnqueueRun {
-                trigger_kind: "manual",
-                issue_id: Some(&issue.id),
-                agent_name: "builder",
-                prompt: "do work",
-                ..Default::default()
-            },
-            1_000,
-        )
-        .unwrap();
-
-        // Invalid lease duration.
-        assert!(matches!(
-            claim_run_by_id(&store, &run.id, "worker-a", 0, 1_000),
-            Err(WorkError::Invalid(_))
-        ));
-        // Missing run.
-        assert!(matches!(
-            claim_run_by_id(&store, "RUN-missing", "worker-a", 60, 1_000),
-            Err(WorkError::NotFound(_))
-        ));
-
-        // First claim succeeds.
-        let claimed = claim_run_by_id(&store, &run.id, "worker-a", 60, 1_000).unwrap();
-        assert_eq!(claimed.status, RunStatus::Running);
-        assert_eq!(claimed.claimed_by.as_deref(), Some("worker-a"));
-        assert_eq!(claimed.lease_until, Some(1_060));
-        assert_eq!(claimed.started_at, Some(1_000));
-
-        // Second claim while active lease holds fails with Conflict.
-        let err = claim_run_by_id(&store, &run.id, "worker-b", 60, 1_030).unwrap_err();
-        assert!(matches!(err, WorkError::Conflict(_)));
-
-        // Re-claim after lease expires succeeds and records comment + event.
-        let reclaimed = claim_run_by_id(&store, &run.id, "worker-b", 120, 1_060).unwrap();
-        assert_eq!(reclaimed.status, RunStatus::Running);
-        assert_eq!(reclaimed.claimed_by.as_deref(), Some("worker-b"));
-        assert_eq!(reclaimed.lease_until, Some(1_180));
-        assert_eq!(reclaimed.started_at, Some(1_000));
-
-        let comments = store.comments(&issue.id).unwrap();
-        assert!(comments.iter().any(|c| {
-            c.body.contains("Re-claimed run")
-                && c.body.contains("worker-a")
-                && c.body.contains("1060")
-        }));
-
-        // Terminal run cannot be claimed.
-        cancel_run(&store, &run.id, "worker-b", 1_070).unwrap();
-        let canceled_err = claim_run_by_id(&store, &run.id, "worker-c", 60, 1_080).unwrap_err();
-        assert!(matches!(canceled_err, WorkError::Conflict(_)));
+        assert_eq!(finalized.run.status, RunStatus::Completed);
+        assert_eq!(
+            finalized.run.output_comment.as_deref(),
+            Some("Implemented feature")
+        );
+        assert!((finalized.run.cost_usd - 0.12).abs() < 1e-6);
+        let next = finalized
+            .next_run
+            .expect("code_review should be queued now");
+        assert_eq!(next.step_key.as_deref(), Some("code_review"));
+        assert_eq!(next.workflow_run_id.as_deref(), Some(wf_run.id.as_str()));
     }
 }

@@ -1,0 +1,690 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Infinite Monkeys — 3-Layer State Machine Architecture</title>
+  <style>
+    :root {
+      --bg: #0e1014;
+      --surface: #151820;
+      --surface-2: #1c202a;
+      --border: #272c38;
+      --border-strong: #3a4152;
+      --text: #e6e9ef;
+      --muted: #8b93a6;
+      --accent: #6ea8fe;
+      --green: #4ade80;
+      --amber: #fbbf24;
+      --red: #f87171;
+      --purple: #c084fc;
+      --teal: #2dd4bf;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+      --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: var(--font-sans);
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    header {
+      border-bottom: 1px solid var(--border);
+      padding: 28px 32px 20px;
+      background: var(--surface);
+    }
+
+    .header-inner {
+      max-width: 1240px;
+      margin: 0 auto;
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-end;
+      gap: 24px;
+      flex-wrap: wrap;
+    }
+
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--accent);
+      margin-bottom: 6px;
+    }
+
+    h1 {
+      font-size: 24px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+    }
+
+    .subtitle {
+      color: var(--muted);
+      font-size: 14px;
+      margin-top: 4px;
+      max-width: 720px;
+    }
+
+    .legend {
+      display: flex;
+      gap: 14px;
+      flex-wrap: wrap;
+      font-size: 12px;
+      color: var(--muted);
+      font-family: var(--font-mono);
+    }
+
+    .legend-item { display: flex; align-items: center; gap: 6px; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+
+    nav.tabs {
+      border-bottom: 1px solid var(--border);
+      background: var(--surface);
+      position: sticky;
+      top: 0;
+      z-index: 20;
+    }
+
+    .tabs-inner {
+      max-width: 1240px;
+      margin: 0 auto;
+      padding: 0 32px;
+      display: flex;
+      gap: 4px;
+      overflow-x: auto;
+    }
+
+    .tab-btn {
+      background: none;
+      border: none;
+      color: var(--muted);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      font-weight: 500;
+      padding: 13px 16px;
+      cursor: pointer;
+      border-bottom: 2px solid transparent;
+      white-space: nowrap;
+      transition: color 0.15s, border-color 0.15s;
+    }
+
+    .tab-btn:hover { color: var(--text); }
+    .tab-btn.active { color: var(--text); border-bottom-color: var(--accent); }
+
+    main {
+      max-width: 1240px;
+      margin: 0 auto;
+      padding: 28px 32px 64px;
+    }
+
+    .panel { display: none; }
+    .panel.active { display: block; }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: 1fr 340px;
+      gap: 20px;
+      align-items: start;
+    }
+
+    @media (max-width: 960px) {
+      .grid-2 { grid-template-columns: 1fr; }
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+      margin-bottom: 20px;
+    }
+
+    .card-header {
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .card-title { font-size: 14px; font-weight: 600; }
+    .card-meta { font-family: var(--font-mono); font-size: 11px; color: var(--muted); }
+
+    .diagram-wrap {
+      padding: 20px;
+      overflow-x: auto;
+      background: radial-gradient(circle at 1px 1px, rgba(255,255,255,0.035) 1px, transparent 0);
+      background-size: 20px 20px;
+    }
+
+    svg { display: block; margin: 0 auto; max-width: 100%; height: auto; user-select: none; }
+    .node { cursor: pointer; transition: opacity 0.15s; }
+    .node rect { transition: stroke 0.15s, stroke-width 0.15s; }
+    .node:hover rect { stroke-width: 2.2; }
+    .node.selected rect { stroke-width: 2.5; filter: drop-shadow(0 0 8px rgba(110,168,254,0.35)); }
+
+    .inspector {
+      padding: 18px;
+    }
+
+    .inspector h3 { font-size: 15px; font-weight: 600; margin-bottom: 4px; }
+    .inspector .code-tag {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--accent);
+      margin-bottom: 12px;
+      display: inline-block;
+    }
+    .inspector p { font-size: 13px; color: var(--muted); margin-bottom: 14px; }
+    .inspector h4 {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      margin: 14px 0 8px;
+    }
+
+    .edge-list { list-style: none; display: flex; flex-direction: column; gap: 6px; }
+    .edge-item {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      font-size: 12px;
+      font-family: var(--font-mono);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+    th, td {
+      text-align: left;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+      background: var(--surface-2);
+    }
+    code {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 1px 5px;
+      color: var(--text);
+    }
+    .pill {
+      display: inline-block;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      border: 1px solid var(--border-strong);
+      color: var(--muted);
+    }
+    .pill.agent { color: var(--accent); border-color: rgba(110,168,254,0.4); }
+    .pill.check { color: var(--green); border-color: rgba(74,222,128,0.4); }
+    .pill.swarm { color: var(--purple); border-color: rgba(192,132,252,0.4); }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="header-inner">
+      <div>
+        <div class="eyebrow">ADR 0003 · Architecture Reference</div>
+        <h1>Infinite Monkeys — 3-Layer State Machine</h1>
+        <p class="subtitle">
+          Plans execute multi-agent workflows directly without mandatory Issues or Milestones:
+          <strong>Plan (Project + Spec) → WorkflowRun → Run</strong>, with opt-in <strong>Swarm</strong> fan-out.
+        </p>
+      </div>
+      <div class="legend">
+        <span class="legend-item"><span class="dot" style="background: var(--accent)"></span>Agent / Active</span>
+        <span class="legend-item"><span class="dot" style="background: var(--green)"></span>Check ($0) / Completed</span>
+        <span class="legend-item"><span class="dot" style="background: var(--amber)"></span>Waiting / Rework</span>
+        <span class="legend-item"><span class="dot" style="background: var(--purple)"></span>Swarm Fan-Out</span>
+        <span class="legend-item"><span class="dot" style="background: var(--red)"></span>Failed / Canceled</span>
+      </div>
+    </div>
+  </header>
+
+  <nav class="tabs" aria-label="State machine views">
+    <div class="tabs-inner">
+      <button class="tab-btn active" data-tab="overview">Overview (3 Layers)</button>
+      <button class="tab-btn" data-tab="default-workflow">Default Plan Workflow &amp; Swarm</button>
+      <button class="tab-btn" data-tab="plan">Plan (Approval × Status)</button>
+      <button class="tab-btn" data-tab="workflow-run">WorkflowRun FSM</button>
+      <button class="tab-btn" data-tab="run">Run FSM</button>
+    </div>
+  </nav>
+
+  <main>
+    <!-- OVERVIEW -->
+    <section id="tab-overview" class="panel active">
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">Collapsed 3-Layer Execution Hierarchy</span>
+          <span class="card-meta">src/state.rs · src/plan.rs · src/automation.rs</span>
+        </div>
+        <div class="diagram-wrap">
+          <svg viewBox="0 0 980 260" width="980" height="260">
+            <defs>
+              <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#6ea8fe" />
+              </marker>
+              <marker id="arr-p" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#c084fc" />
+              </marker>
+            </defs>
+
+            <!-- Layer 1 -->
+            <rect x="24" y="42" width="270" height="170" rx="12" fill="#1c202a" stroke="#6ea8fe" stroke-width="1.6" />
+            <text x="42" y="70" fill="#6ea8fe" font-family="ui-monospace, monospace" font-size="11">LAYER 1 · INTENT</text>
+            <text x="42" y="96" fill="#e6e9ef" font-size="17" font-weight="600">Plan (projects)</text>
+            <text x="42" y="122" fill="#8b93a6" font-size="12">spec + revisions + spec_comments</text>
+            <text x="42" y="144" fill="#8b93a6" font-size="12">repo, default_branch, branch, pr_url</text>
+            <text x="42" y="166" fill="#8b93a6" font-size="12">ApprovalStatus × ProjectStatus</text>
+            <text x="42" y="192" fill="#4ade80" font-family="ui-monospace, monospace" font-size="11">POST /projects/:id/build</text>
+
+            <!-- Arrow 1->2 -->
+            <line x1="294" y1="127" x2="352" y2="127" stroke="#6ea8fe" stroke-width="2" marker-end="url(#arr)" />
+
+            <!-- Layer 2 -->
+            <rect x="358" y="42" width="270" height="170" rx="12" fill="#1c202a" stroke="#c084fc" stroke-width="1.6" />
+            <text x="376" y="70" fill="#c084fc" font-family="ui-monospace, monospace" font-size="11">LAYER 2 · ORCHESTRATION</text>
+            <text x="376" y="96" fill="#e6e9ef" font-size="17" font-weight="600">WorkflowRun</text>
+            <text x="376" y="122" fill="#8b93a6" font-size="12">keyed directly on project_id</text>
+            <text x="376" y="144" fill="#8b93a6" font-size="12">max_loops, budget_usd, cost rollup</text>
+            <text x="376" y="166" fill="#8b93a6" font-size="12">optional parent_workflow_run_id</text>
+            <text x="376" y="192" fill="#c084fc" font-family="ui-monospace, monospace" font-size="11">Swarm child slices (opt-in)</text>
+
+            <!-- Arrow 2->3 -->
+            <line x1="628" y1="127" x2="686" y2="127" stroke="#6ea8fe" stroke-width="2" marker-end="url(#arr)" />
+
+            <!-- Layer 3 -->
+            <rect x="692" y="42" width="264" height="170" rx="12" fill="#1c202a" stroke="#4ade80" stroke-width="1.6" />
+            <text x="710" y="70" fill="#4ade80" font-family="ui-monospace, monospace" font-size="11">LAYER 3 · EXECUTION</text>
+            <text x="710" y="96" fill="#e6e9ef" font-size="17" font-weight="600">Run (durable queue)</text>
+            <text x="710" y="122" fill="#8b93a6" font-size="12">leased by external workers</text>
+            <text x="710" y="144" fill="#8b93a6" font-size="12">or evaluated at $0 by Check</text>
+            <text x="710" y="166" fill="#8b93a6" font-size="12">branch + output_comment persisted</text>
+            <text x="710" y="192" fill="#4ade80" font-family="ui-monospace, monospace" font-size="11">RunStatus × RunOutcome</text>
+          </svg>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">Retired Concepts (Removed in ADR 0003)</span>
+          <span class="card-meta">schema v22</span>
+        </div>
+        <table>
+          <thead>
+            <tr><th>Retired Layer / Table</th><th>Replaced By</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>milestones</code> &amp; <code>IntegrationStatus</code></td><td><code>projects.branch</code>, <code>projects.pr_url</code>, <code>projects.merge_method</code></td></tr>
+            <tr><td><code>issues</code>, <code>IssueState</code>, <code>links</code>, <code>attachments</code></td><td>Plan-scoped <code>workflow_runs</code> + opt-in <code>StepKind::Swarm</code> child runs</td></tr>
+            <tr><td><code>ScheduleKind::StateTransition</code> &amp; <code>issue_created</code></td><td><code>cron</code> + <code>event</code> (<code>plan_approved</code>, <code>plan_changes_requested</code>, <code>plan_completed</code>, <code>comment_created</code>)</td></tr>
+            <tr><td><code>workflow_edges.set_state</code></td><td><code>workflow_edges.set_project_status</code> (<code>ProjectStatus</code>)</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- DEFAULT PLAN WORKFLOW & SWARM -->
+    <section id="tab-default-workflow" class="panel">
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">Default Plan Workflow Graph</span>
+          <span class="card-meta">implement ↔ code_review → create_pr → ci_and_pr_gate ↔ fix_pr → merge</span>
+        </div>
+        <div class="diagram-wrap">
+          <svg viewBox="0 0 1120 340" width="1120" height="340">
+            <defs>
+              <marker id="wf-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#6ea8fe" />
+              </marker>
+              <marker id="wf-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24" />
+              </marker>
+              <marker id="wf-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#4ade80" />
+              </marker>
+            </defs>
+
+            <!-- implement -->
+            <rect x="20" y="70" width="145" height="72" rx="10" fill="#1c202a" stroke="#6ea8fe" stroke-width="1.8" />
+            <text x="34" y="96" fill="#6ea8fe" font-family="ui-monospace, monospace" font-size="10">AGENT · build</text>
+            <text x="34" y="120" fill="#e6e9ef" font-size="14" font-weight="600">implement</text>
+
+            <!-- code_review -->
+            <rect x="215" y="70" width="150" height="72" rx="10" fill="#1c202a" stroke="#6ea8fe" stroke-width="1.8" />
+            <text x="229" y="96" fill="#6ea8fe" font-family="ui-monospace, monospace" font-size="10">AGENT · code_review</text>
+            <text x="229" y="120" fill="#e6e9ef" font-size="14" font-weight="600">code_review</text>
+
+            <!-- create_pr -->
+            <rect x="415" y="70" width="145" height="72" rx="10" fill="#1c202a" stroke="#4ade80" stroke-width="1.8" />
+            <text x="429" y="96" fill="#4ade80" font-family="ui-monospace, monospace" font-size="10">CHECK · create_pr</text>
+            <text x="429" y="120" fill="#e6e9ef" font-size="14" font-weight="600">create_pr</text>
+
+            <!-- ci_and_pr_gate -->
+            <rect x="610" y="70" width="165" height="72" rx="10" fill="#1c202a" stroke="#4ade80" stroke-width="1.8" />
+            <text x="624" y="96" fill="#4ade80" font-family="ui-monospace, monospace" font-size="10">CHECK · pr_gate</text>
+            <text x="624" y="120" fill="#e6e9ef" font-size="14" font-weight="600">ci_and_pr_gate</text>
+
+            <!-- fix_pr -->
+            <rect x="610" y="220" width="165" height="72" rx="10" fill="#1c202a" stroke="#fbbf24" stroke-width="1.8" />
+            <text x="624" y="246" fill="#fbbf24" font-family="ui-monospace, monospace" font-size="10">AGENT · build</text>
+            <text x="624" y="270" fill="#e6e9ef" font-size="14" font-weight="600">fix_pr</text>
+
+            <!-- merge -->
+            <rect x="825" y="70" width="140" height="72" rx="10" fill="#1c202a" stroke="#4ade80" stroke-width="1.8" />
+            <text x="839" y="96" fill="#4ade80" font-family="ui-monospace, monospace" font-size="10">CHECK · merge_pr</text>
+            <text x="839" y="120" fill="#e6e9ef" font-size="14" font-weight="600">merge</text>
+
+            <!-- completed -->
+            <rect x="1005" y="82" width="95" height="48" rx="24" fill="rgba(74,222,128,0.12)" stroke="#4ade80" stroke-width="1.8" />
+            <text x="1052" y="111" text-anchor="middle" fill="#4ade80" font-size="12" font-weight="600">Completed</text>
+
+            <!-- Forward edges -->
+            <line x1="165" y1="106" x2="210" y2="106" stroke="#6ea8fe" stroke-width="2" marker-end="url(#wf-blue)" />
+            <text x="188" y="98" text-anchor="middle" fill="#8b93a6" font-family="ui-monospace, monospace" font-size="10">done</text>
+
+            <line x1="365" y1="106" x2="410" y2="106" stroke="#6ea8fe" stroke-width="2" marker-end="url(#wf-blue)" />
+            <text x="388" y="98" text-anchor="middle" fill="#8b93a6" font-family="ui-monospace, monospace" font-size="10">approved</text>
+
+            <line x1="560" y1="106" x2="605" y2="106" stroke="#6ea8fe" stroke-width="2" marker-end="url(#wf-blue)" />
+            <text x="583" y="98" text-anchor="middle" fill="#8b93a6" font-family="ui-monospace, monospace" font-size="10">done</text>
+
+            <line x1="775" y1="106" x2="820" y2="106" stroke="#4ade80" stroke-width="2" marker-end="url(#wf-green)" />
+            <text x="798" y="98" text-anchor="middle" fill="#8b93a6" font-family="ui-monospace, monospace" font-size="10">approved</text>
+
+            <line x1="965" y1="106" x2="1000" y2="106" stroke="#4ade80" stroke-width="2" marker-end="url(#wf-green)" />
+            <text x="983" y="98" text-anchor="middle" fill="#4ade80" font-family="ui-monospace, monospace" font-size="10">done</text>
+
+            <!-- Review loop back -->
+            <path d="M 290 142 L 290 190 L 92 190 L 92 147" fill="none" stroke="#fbbf24" stroke-width="1.8" stroke-dasharray="5 4" marker-end="url(#wf-amber)" />
+            <text x="191" y="206" text-anchor="middle" fill="#fbbf24" font-family="ui-monospace, monospace" font-size="10">changes_requested (max 3)</text>
+
+            <!-- Gate -> fix_pr -> Gate -->
+            <path d="M 665 142 L 665 215" fill="none" stroke="#fbbf24" stroke-width="1.8" stroke-dasharray="5 4" marker-end="url(#wf-amber)" />
+            <text x="655" y="182" text-anchor="end" fill="#fbbf24" font-family="ui-monospace, monospace" font-size="10">CI/conflict/review (max 5)</text>
+
+            <path d="M 720 220 L 720 147" fill="none" stroke="#6ea8fe" stroke-width="1.8" marker-end="url(#wf-blue)" />
+            <text x="730" y="182" text-anchor="start" fill="#6ea8fe" font-family="ui-monospace, monospace" font-size="10">done</text>
+
+            <!-- Merge SHA race loop back -->
+            <path d="M 895 70 L 895 34 L 692 34 L 692 65" fill="none" stroke="#fbbf24" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#wf-amber)" />
+            <text x="794" y="26" text-anchor="middle" fill="#fbbf24" font-family="ui-monospace, monospace" font-size="10">changes_requested (SHA race)</text>
+
+            <!-- Waiting self-loop on gate -->
+            <path d="M 640 70 C 640 34, 745 34, 745 65" fill="none" stroke="#2dd4bf" stroke-width="1.5" stroke-dasharray="3 3" marker-end="url(#wf-blue)" />
+            <text x="692" y="22" text-anchor="middle" fill="#2dd4bf" font-family="ui-monospace, monospace" font-size="10">pending (webhook/ticker)</text>
+          </svg>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">Opt-In Swarm Fan-Out / Join</span>
+          <span class="card-meta">StepKind::Swarm · POST /projects/:id/swarm</span>
+        </div>
+        <table>
+          <thead>
+            <tr><th>Stage</th><th>Mechanism</th><th>Branch</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><span class="pill swarm">Fan-out</span></td><td>Parent <code>WorkflowRun</code> parks in <code>waiting</code> and spawns N child runs with <code>parent_workflow_run_id</code>.</td><td><code>plan/&lt;project_id&gt;/&lt;slice_key&gt;</code></td></tr>
+            <tr><td><span class="pill agent">Parallel Execution</span></td><td>External workers claim child runs concurrently (up to worker concurrency).</td><td>Isolated worktree per slice</td></tr>
+            <tr><td><span class="pill check">Join &amp; Rollup</span></td><td><code>propagate_to_parent_workflow</code> aggregates tokens/cost and wakes parent when all siblings finish.</td><td>Merged onto <code>projects.branch</code></td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- PLAN -->
+    <section id="tab-plan" class="panel">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <span class="card-title">Plan Lifecycle (ApprovalStatus × ProjectStatus)</span>
+            <span class="card-meta">src/state.rs · src/plan.rs</span>
+          </div>
+          <div class="diagram-wrap">
+            <svg viewBox="0 0 680 310" width="680" height="310">
+              <defs>
+                <marker id="p-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#6ea8fe" />
+                </marker>
+              </defs>
+              <text x="20" y="28" fill="#8b93a6" font-family="ui-monospace, monospace" font-size="11">APPROVAL STATUS</text>
+              <g class="node" data-group="plan" data-id="draft">
+                <rect x="20" y="46" width="140" height="52" rx="8" fill="#1c202a" stroke="#8b93a6" stroke-width="1.5" />
+                <text x="90" y="77" text-anchor="middle" fill="#e6e9ef" font-family="ui-monospace, monospace" font-size="13">draft</text>
+              </g>
+              <g class="node" data-group="plan" data-id="changes_requested">
+                <rect x="220" y="46" width="190" height="52" rx="8" fill="#1c202a" stroke="#fbbf24" stroke-width="1.5" />
+                <text x="315" y="77" text-anchor="middle" fill="#fbbf24" font-family="ui-monospace, monospace" font-size="13">changes_requested</text>
+              </g>
+              <g class="node" data-group="plan" data-id="approved">
+                <rect x="470" y="46" width="160" height="52" rx="8" fill="#1c202a" stroke="#4ade80" stroke-width="1.5" />
+                <text x="550" y="77" text-anchor="middle" fill="#4ade80" font-family="ui-monospace, monospace" font-size="13">approved</text>
+              </g>
+              <line x1="160" y1="64" x2="215" y2="64" stroke="#6ea8fe" stroke-width="1.6" marker-end="url(#p-arr)" />
+              <line x1="220" y1="84" x2="165" y2="84" stroke="#6ea8fe" stroke-width="1.6" marker-end="url(#p-arr)" />
+              <line x1="410" y1="72" x2="465" y2="72" stroke="#4ade80" stroke-width="1.6" marker-end="url(#p-arr)" />
+              <path d="M 90 98 L 90 124 L 550 124 L 550 103" fill="none" stroke="#4ade80" stroke-width="1.6" marker-end="url(#p-arr)" />
+
+              <text x="20" y="176" fill="#8b93a6" font-family="ui-monospace, monospace" font-size="11">PROJECT STATUS</text>
+              <g class="node" data-group="plan" data-id="planned">
+                <rect x="20" y="196" width="110" height="50" rx="8" fill="#1c202a" stroke="#8b93a6" stroke-width="1.5" />
+                <text x="75" y="226" text-anchor="middle" fill="#e6e9ef" font-family="ui-monospace, monospace" font-size="12">planned</text>
+              </g>
+              <g class="node" data-group="plan" data-id="started">
+                <rect x="165" y="196" width="110" height="50" rx="8" fill="#1c202a" stroke="#6ea8fe" stroke-width="1.5" />
+                <text x="220" y="226" text-anchor="middle" fill="#6ea8fe" font-family="ui-monospace, monospace" font-size="12">started</text>
+              </g>
+              <g class="node" data-group="plan" data-id="paused">
+                <rect x="310" y="196" width="105" height="50" rx="8" fill="#1c202a" stroke="#fbbf24" stroke-width="1.5" />
+                <text x="362" y="226" text-anchor="middle" fill="#fbbf24" font-family="ui-monospace, monospace" font-size="12">paused</text>
+              </g>
+              <g class="node" data-group="plan" data-id="completed">
+                <rect x="450" y="196" width="110" height="50" rx="8" fill="#1c202a" stroke="#4ade80" stroke-width="1.5" />
+                <text x="505" y="226" text-anchor="middle" fill="#4ade80" font-family="ui-monospace, monospace" font-size="12">completed</text>
+              </g>
+              <g class="node" data-group="plan" data-id="canceled">
+                <rect x="580" y="196" width="90" height="50" rx="8" fill="#1c202a" stroke="#f87171" stroke-width="1.5" />
+                <text x="625" y="226" text-anchor="middle" fill="#f87171" font-family="ui-monospace, monospace" font-size="12">canceled</text>
+              </g>
+              <line x1="130" y1="221" x2="160" y2="221" stroke="#6ea8fe" stroke-width="1.6" marker-end="url(#p-arr)" />
+              <line x1="275" y1="213" x2="305" y2="213" stroke="#6ea8fe" stroke-width="1.6" marker-end="url(#p-arr)" />
+              <line x1="310" y1="229" x2="280" y2="229" stroke="#6ea8fe" stroke-width="1.6" marker-end="url(#p-arr)" />
+              <line x1="220" y1="246" x2="220" y2="274" stroke="#4ade80" stroke-width="1.6" />
+              <path d="M 220 274 L 505 274 L 505 251" fill="none" stroke="#4ade80" stroke-width="1.6" marker-end="url(#p-arr)" />
+            </svg>
+          </div>
+        </div>
+        <div class="card inspector" id="inspector-plan">
+          <h3>Plan States</h3>
+          <span class="code-tag">Click any state node</span>
+          <p><code>approval_status</code> gates build execution. <code>POST /projects/:id/build</code> requires <code>approved</code> and <code>repo</code> set; terminal merge edge sets <code>status = completed</code>.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- WORKFLOW RUN FSM -->
+    <section id="tab-workflow-run" class="panel">
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">WorkflowRunStatus Transition Matrix</span>
+          <span class="card-meta">src/state.rs::WorkflowRunStatus::transition</span>
+        </div>
+        <table>
+          <thead>
+            <tr><th>From State</th><th>Allowed Next States</th><th>Notes</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>running</code> | <code>waiting</code></td>
+              <td><code>running</code>, <code>waiting</code>, <code>completed</code>, <code>failed</code>, <code>paused_max_loops</code>, <code>paused_budget</code>, <code>canceled</code></td>
+              <td>Active graph states. <code>waiting</code> parks on <code>Wait</code>, pending <code>Check</code>, or active <code>Swarm</code> children.</td>
+            </tr>
+            <tr>
+              <td><code>paused_max_loops</code> | <code>paused_budget</code></td>
+              <td><code>running</code>, <code>canceled</code></td>
+              <td>Resumed manually via <code>POST /workflow-runs/:id/resume</code> or canceled.</td>
+            </tr>
+            <tr>
+              <td><code>completed</code> | <code>failed</code> | <code>canceled</code></td>
+              <td><em>None (terminal)</em></td>
+              <td>All further transitions rejected with <code>WorkError::Conflict</code>.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- RUN FSM -->
+    <section id="tab-run" class="panel">
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">RunStatus Transition Matrix</span>
+          <span class="card-meta">src/state.rs::RunStatus::transition</span>
+        </div>
+        <table>
+          <thead>
+            <tr><th>From State</th><th>Allowed Next States</th><th>Notes</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>queued</code></td>
+              <td><code>running</code>, <code>canceled</code></td>
+              <td>Claimed via <code>POST /runs/next</code> or <code>POST /runs/:id/claim</code>.</td>
+            </tr>
+            <tr>
+              <td><code>running</code></td>
+              <td><code>queued</code> (release), <code>running</code> (renew / reclaim), <code>completed</code>, <code>failed</code>, <code>canceled</code></td>
+              <td>Finished via <code>POST /runs/:id/finish</code> with <code>outcome</code>, token usage, and <code>output_comment</code>.</td>
+            </tr>
+            <tr>
+              <td><code>completed</code> | <code>failed</code> | <code>canceled</code></td>
+              <td><em>None (terminal)</em></td>
+              <td>Immutable historical record used for step attempts and cost rollups.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const planDocs = {
+      draft: {
+        title: "draft",
+        tag: "ApprovalStatus::Draft",
+        desc: "Initial state for a new Plan while the spec is authored collaboratively via ACP chat or editor.",
+        edges: ["-> approved (POST /projects/:id/approve)", "-> changes_requested (POST /projects/:id/reviews)"]
+      },
+      changes_requested: {
+        title: "changes_requested",
+        tag: "ApprovalStatus::ChangesRequested",
+        desc: "Review feedback requested revisions; optionally enqueues a plan_review Run on project.review_agent.",
+        edges: ["-> approved (after revisions)", "-> draft (reset)"]
+      },
+      approved: {
+        title: "approved",
+        tag: "ApprovalStatus::Approved",
+        desc: "Unlocks POST /projects/:id/build and triggers plan_approved event schedules.",
+        edges: ["Triggers start_build -> WorkflowRun"]
+      },
+      planned: {
+        title: "planned",
+        tag: "ProjectStatus::Planned",
+        desc: "Default lifecycle status before execution starts.",
+        edges: ["-> started (on start_build)"]
+      },
+      started: {
+        title: "started",
+        tag: "ProjectStatus::Started",
+        desc: "Active execution on project.branch.",
+        edges: ["-> paused", "-> completed (merge edge set_project_status)", "-> canceled"]
+      },
+      paused: {
+        title: "paused",
+        tag: "ProjectStatus::Paused",
+        desc: "Temporarily paused Plan execution.",
+        edges: ["-> started", "-> canceled"]
+      },
+      completed: {
+        title: "completed",
+        tag: "ProjectStatus::Completed",
+        desc: "PR merged and terminal workflow edge transitioned Plan status to completed.",
+        edges: ["Triggers plan_completed event schedules"]
+      },
+      canceled: {
+        title: "canceled",
+        tag: "ProjectStatus::Canceled",
+        desc: "Plan canceled before merge.",
+        edges: ["Terminal unless reopened"]
+      }
+    };
+
+    document.querySelectorAll(".tab-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+        document.querySelectorAll(".panel").forEach((p) => p.classList.remove("active"));
+        btn.classList.add("active");
+        const target = document.getElementById("tab-" + btn.dataset.tab);
+        if (target) target.classList.add("active");
+      });
+    });
+
+    document.querySelectorAll(".node[data-group='plan']").forEach((node) => {
+      node.addEventListener("click", () => {
+        document.querySelectorAll(".node[data-group='plan']").forEach((n) => n.classList.remove("selected"));
+        node.classList.add("selected");
+        const info = planDocs[node.dataset.id];
+        const el = document.getElementById("inspector-plan");
+        if (!info || !el) return;
+        el.innerHTML = "";
+        const h3 = document.createElement("h3");
+        h3.textContent = info.title;
+        const tag = document.createElement("span");
+        tag.className = "code-tag";
+        tag.textContent = info.tag;
+        const p = document.createElement("p");
+        p.textContent = info.desc;
+        const h4 = document.createElement("h4");
+        h4.textContent = "Transitions";
+        const ul = document.createElement("ul");
+        ul.className = "edge-list";
+        info.edges.forEach((txt) => {
+          const li = document.createElement("li");
+          li.className = "edge-item";
+          li.textContent = txt;
+          ul.appendChild(li);
+        });
+        el.append(h3, tag, p, h4, ul);
+      });
+    });
+  </script>
+</body>
+</html>

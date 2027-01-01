@@ -1,9 +1,7 @@
-//! The work server's own store: Projects, Milestones, Issues, Links, Attachments, Events, Comments, the agents
-//! allowed to take work, and the tables for Schedules, Workflows, and Runs.
+//! The work server's own store: Plans (`Project` + spec), Events, Comments, agent profiles/types, workers,
+//! auth sessions, and the tables for Schedules, Webhooks, Workflows, and Runs.
 //!
-//! Every rule that decides who holds an Issue or what state values are accepted is here, not in the HTTP layer, so it
-//! can be tested without a socket. Times are whole seconds since the Unix epoch, passed in by the caller, so a test
-//! can say when things happen.
+//! Times are whole seconds since the Unix epoch, passed in by the caller, so a test can say when things happen.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -13,22 +11,16 @@ use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::db::{Db, DbError, DbRow};
-use crate::state::{ApprovalStatus, IntegrationStatus, IssueState, LinkKind, ProjectStatus};
+use crate::state::{ApprovalStatus, ProjectStatus};
 
 /// How long a sign-in may take between starting at the provider and coming back: ten minutes.
 const LOGIN_SECS: i64 = 600;
 /// How long a session lasts before the person must sign in again: a week.
 const SESSION_SECS: i64 = 7 * 24 * 3600;
 
-const ISSUE_COLUMNS: &str = "id, title, body, project, milestone, parent, state, priority, \
-    position, labels, verification, claimed_by, lease_until, created_at, updated_at, archived_at";
-
 const PROJECT_COLUMNS: &str = "id, name, summary, spec, status, approval_status, approved_by, \
     approved_at, approval_note, created_by, created_at, updated_at, archived_at, repo, default_branch, \
-    spec_version, review_agent, build_agent, auto_advance";
-
-const MILESTONE_COLUMNS: &str = "id, project, name, description, position, target_date, \
-    branch, pr_url, integration_status, created_at, updated_at";
+    branch, pr_url, workflow_id, merge_method, spec_version, review_agent, build_agent";
 
 const AGENT_TYPE_COLUMNS: &str = "id, label, bin, subcommand_json, model_flag, prompt_flag, \
     print_prompt_flag, ask_args_json, auto_edit_args_json, yolo_args_json, sandbox_off_args_json, \
@@ -63,51 +55,14 @@ pub(crate) const AGENT_TYPES_TABLE_AND_SEED_SQL: &str = r#"
         ('codex', 'Codex', 'codex', '[]', '--model', NULL, NULL, '[]', '["--full-auto"]', '["--dangerously-bypass-approvals-and-sandbox"]', '["--sandbox","danger-full-access"]', NULL, '[]', '[]', '[]', 0, 0),
         ('gemini', 'Gemini CLI', 'gemini', '[]', '--model', NULL, NULL, '[]', '["--approval-mode","auto_edit"]', '["--yolo"]', '[]', NULL, '[]', '[]', '[]', 0, 0),
         ('opencode', 'OpenCode', 'opencode', '["run"]', '--model', NULL, NULL, '[]', '["--auto"]', '["--auto"]', '[]', '--variant', '[]', '[]', '[]', 0, 0),
-        ('agy', 'Antigravity (agy)', 'agy', '[]', '--model', '-i', '-p', '[]', '["--mode","accept-edits"]', '["--dangerously-skip-permissions"]', '[]', '--effort', '[]', '["acp"]', '[]', 0, 0),
+        ('agy', 'Antigravity (agy)', 'agy', '[]', '--model', '-i', '-p', '[]', '["--mode","accept-edits"]', '["--dangerously-skip-permissions"]', '[]', '--effort', '[]', '["acp"]', '["--output-format","stream-json"]', 0, 0),
         ('pi', 'Pi', 'pi', '[]', '--model', NULL, '-p', '["--no-approve"]', '[]', '[]', '[]', '--thinking', '[]', '[]', '[]', 0, 0),
         ('omp', 'Oh My Pi (omp)', 'omp', '[]', '--model', NULL, '-p', '["--approval-mode","always-ask"]', '["--approval-mode","write"]', '["--approval-mode","yolo"]', '[]', '--thinking', '[]', '["--mode=acp"]', '[]', 0, 0),
         ('cursor-agent', 'Cursor Agent', 'cursor-agent', '[]', '--model', NULL, '-p', '[]', '["--trust"]', '["--yolo"]', '["--sandbox","disabled"]', NULL, '["--approve-mcps"]', '[]', '[]', 0, 0)
     ON CONFLICT (id) DO NOTHING;
 "#;
 
-const BASELINE_SCHEMA: &str = "
-    CREATE TABLE IF NOT EXISTS issues (
-        id TEXT PRIMARY KEY,
-        title TEXT NOT NULL,
-        body TEXT NOT NULL DEFAULT '',
-        claimed_by TEXT,
-        lease_until INTEGER,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS comments (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        issue TEXT NOT NULL REFERENCES issues (id),
-        agent TEXT NOT NULL,
-        body TEXT NOT NULL,
-        created_at INTEGER NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS agents (
-        name TEXT PRIMARY KEY,
-        token_hash TEXT NOT NULL UNIQUE,
-        revoked INTEGER NOT NULL DEFAULT 0
-    );
-    -- A sign-in that has started and not yet come back: its state, nonce and PKCE verifier.
-    CREATE TABLE IF NOT EXISTS oidc_logins (
-        state TEXT PRIMARY KEY,
-        nonce TEXT NOT NULL,
-        verifier TEXT NOT NULL,
-        created_at INTEGER NOT NULL
-    );
-    -- A person who has signed in with the provider, for as long as the session cookie is good.
-    CREATE TABLE IF NOT EXISTS sessions (
-        id TEXT PRIMARY KEY,
-        username TEXT NOT NULL,
-        expires_at INTEGER NOT NULL
-    );
-";
-
-const V2_TABLES: &str = "
+const SQLITE_SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS projects (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
@@ -124,13 +79,16 @@ const V2_TABLES: &str = "
         archived_at INTEGER,
         repo TEXT,
         default_branch TEXT NOT NULL DEFAULT 'main',
+        branch TEXT,
+        pr_url TEXT,
+        workflow_id TEXT,
+        merge_method TEXT NOT NULL DEFAULT 'squash',
         spec_version INTEGER NOT NULL DEFAULT 1,
         review_agent TEXT,
-        build_agent TEXT,
-        auto_advance INTEGER NOT NULL DEFAULT 0
+        build_agent TEXT
     );
     CREATE TABLE IF NOT EXISTS project_spec_revisions (
-        project_id TEXT NOT NULL,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
         version INTEGER NOT NULL,
         spec TEXT NOT NULL,
         actor TEXT NOT NULL,
@@ -139,7 +97,7 @@ const V2_TABLES: &str = "
     );
     CREATE TABLE IF NOT EXISTS spec_comments (
         id TEXT PRIMARY KEY,
-        project_id TEXT NOT NULL,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
         spec_version INTEGER NOT NULL,
         heading TEXT,
         quote TEXT,
@@ -194,46 +152,142 @@ const V2_TABLES: &str = "
         ('codex', 'Codex', 'codex', '[]', '--model', NULL, NULL, '[]', '[\"--full-auto\"]', '[\"--dangerously-bypass-approvals-and-sandbox\"]', '[\"--sandbox\",\"danger-full-access\"]', NULL, '[]', '[]', '[]', 0, 0),
         ('gemini', 'Gemini CLI', 'gemini', '[]', '--model', NULL, NULL, '[]', '[\"--approval-mode\",\"auto_edit\"]', '[\"--yolo\"]', '[]', NULL, '[]', '[]', '[]', 0, 0),
         ('opencode', 'OpenCode', 'opencode', '[\"run\"]', '--model', NULL, NULL, '[]', '[\"--auto\"]', '[\"--auto\"]', '[]', '--variant', '[]', '[]', '[]', 0, 0),
-        ('agy', 'Antigravity (agy)', 'agy', '[]', '--model', '-i', '-p', '[]', '[\"--mode\",\"accept-edits\"]', '[\"--dangerously-skip-permissions\"]', '[]', '--effort', '[]', '[\"acp\"]', '[]', 0, 0),
+        ('agy', 'Antigravity (agy)', 'agy', '[]', '--model', '-i', '-p', '[]', '[\"--mode\",\"accept-edits\"]', '[\"--dangerously-skip-permissions\"]', '[]', '--effort', '[]', '[\"acp\"]', '[\"--output-format\",\"stream-json\"]', 0, 0),
         ('pi', 'Pi', 'pi', '[]', '--model', NULL, '-p', '[\"--no-approve\"]', '[]', '[]', '[]', '--thinking', '[]', '[]', '[]', 0, 0),
         ('omp', 'Oh My Pi (omp)', 'omp', '[]', '--model', NULL, '-p', '[\"--approval-mode\",\"always-ask\"]', '[\"--approval-mode\",\"write\"]', '[\"--approval-mode\",\"yolo\"]', '[]', '--thinking', '[]', '[\"--mode=acp\"]', '[]', 0, 0),
         ('cursor-agent', 'Cursor Agent', 'cursor-agent', '[]', '--model', NULL, '-p', '[]', '[\"--trust\"]', '[\"--yolo\"]', '[\"--sandbox\",\"disabled\"]', NULL, '[\"--approve-mcps\"]', '[]', '[]', 0, 0)
     ON CONFLICT (id) DO NOTHING;
-    CREATE TABLE IF NOT EXISTS milestones (
+    CREATE TABLE IF NOT EXISTS agents (
+        name TEXT PRIMARY KEY,
+        token_hash TEXT NOT NULL UNIQUE,
+        revoked INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS oidc_logins (
+        state TEXT PRIMARY KEY,
+        nonce TEXT NOT NULL,
+        verifier TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS sessions (
         id TEXT PRIMARY KEY,
-        project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-        name TEXT NOT NULL,
-        description TEXT NOT NULL DEFAULT '',
-        position REAL NOT NULL DEFAULT 0,
-        target_date TEXT,
-        branch TEXT,
-        pr_url TEXT,
-        integration_status TEXT NOT NULL DEFAULT 'open',
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS links (
-        issue TEXT NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
-        other TEXT NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
-        kind TEXT NOT NULL,
-        PRIMARY KEY (issue, other, kind)
-    );
-    CREATE TABLE IF NOT EXISTS attachments (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        issue TEXT NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
-        url TEXT NOT NULL,
-        label TEXT NOT NULL DEFAULT '',
-        added_by TEXT NOT NULL,
-        created_at INTEGER NOT NULL,
-        UNIQUE(issue, url)
+        username TEXT NOT NULL,
+        expires_at INTEGER NOT NULL
     );
     CREATE TABLE IF NOT EXISTS events (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         project TEXT,
-        issue TEXT,
+        workflow_run_id TEXT,
+        run_id TEXT,
         actor TEXT NOT NULL,
         kind TEXT NOT NULL,
         detail TEXT NOT NULL DEFAULT '{}',
+        created_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS workflows (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+        is_default INTEGER NOT NULL DEFAULT 0,
+        max_loops INTEGER NOT NULL DEFAULT 3,
+        budget_usd REAL,
+        version INTEGER NOT NULL DEFAULT 1,
+        created_by TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS workflow_revisions (
+        id TEXT PRIMARY KEY,
+        workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+        version INTEGER NOT NULL,
+        snapshot_json TEXT NOT NULL,
+        created_by TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        UNIQUE (workflow_id, version)
+    );
+    CREATE TABLE IF NOT EXISTS workflow_steps (
+        id TEXT PRIMARY KEY,
+        workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+        step_key TEXT NOT NULL,
+        name TEXT NOT NULL,
+        step_kind TEXT NOT NULL DEFAULT 'agent',
+        check_kind TEXT,
+        sub_workflow_id TEXT REFERENCES workflows(id) ON DELETE SET NULL,
+        agent_name TEXT NOT NULL,
+        prompt_template TEXT NOT NULL DEFAULT '',
+        is_entry INTEGER NOT NULL DEFAULT 0,
+        pos_x REAL NOT NULL DEFAULT 0,
+        pos_y REAL NOT NULL DEFAULT 0,
+        UNIQUE(workflow_id, step_key)
+    );
+    CREATE TABLE IF NOT EXISTS workflow_edges (
+        id TEXT PRIMARY KEY,
+        workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+        from_step TEXT NOT NULL,
+        to_step TEXT,
+        on_outcome TEXT NOT NULL,
+        set_project_status TEXT,
+        label TEXT NOT NULL DEFAULT '',
+        max_traversals INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS workflow_runs (
+        id TEXT PRIMARY KEY,
+        workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+        workflow_version INTEGER NOT NULL DEFAULT 1,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        parent_workflow_run_id TEXT REFERENCES workflow_runs(id) ON DELETE SET NULL,
+        slice_key TEXT,
+        slice_title TEXT,
+        slice_prompt TEXT,
+        branch TEXT,
+        status TEXT NOT NULL,
+        current_step TEXT,
+        loop_count INTEGER NOT NULL DEFAULT 0,
+        total_input_tokens INTEGER NOT NULL DEFAULT 0,
+        total_output_tokens INTEGER NOT NULL DEFAULT 0,
+        total_cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+        total_cost_usd REAL NOT NULL DEFAULT 0.0,
+        started_by TEXT NOT NULL,
+        started_at INTEGER NOT NULL,
+        finished_at INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS runs (
+        id TEXT PRIMARY KEY,
+        trigger_kind TEXT NOT NULL,
+        trigger_id TEXT,
+        workflow_run_id TEXT REFERENCES workflow_runs(id) ON DELETE SET NULL,
+        step_key TEXT,
+        attempt INTEGER NOT NULL DEFAULT 1,
+        step_order INTEGER NOT NULL DEFAULT 0,
+        via_edge_id TEXT,
+        project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+        branch TEXT,
+        agent_name TEXT NOT NULL,
+        prompt TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'queued',
+        outcome TEXT,
+        claimed_by TEXT,
+        lease_until INTEGER,
+        model TEXT,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+        cost_usd REAL NOT NULL DEFAULT 0.0,
+        comment_id INTEGER,
+        output_comment TEXT,
+        error TEXT,
+        created_at INTEGER NOT NULL,
+        started_at INTEGER,
+        finished_at INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS comments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        workflow_run_id TEXT REFERENCES workflow_runs(id) ON DELETE SET NULL,
+        run_id TEXT REFERENCES runs(id) ON DELETE SET NULL,
+        agent TEXT NOT NULL,
+        body TEXT NOT NULL,
         created_at INTEGER NOT NULL
     );
     CREATE TABLE IF NOT EXISTS schedules (
@@ -242,9 +296,6 @@ const V2_TABLES: &str = "
         enabled INTEGER NOT NULL DEFAULT 1,
         kind TEXT NOT NULL,
         cron_expr TEXT,
-        from_state TEXT,
-        to_state TEXT,
-        label_filter TEXT,
         project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
         agent_name TEXT NOT NULL,
         prompt_template TEXT NOT NULL DEFAULT '',
@@ -273,102 +324,6 @@ const V2_TABLES: &str = "
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
     );
-    CREATE TABLE IF NOT EXISTS workflows (
-        id TEXT PRIMARY KEY,
-        name TEXT NOT NULL,
-        description TEXT NOT NULL DEFAULT '',
-        enabled INTEGER NOT NULL DEFAULT 1,
-        project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
-        trigger_state TEXT,
-        max_loops INTEGER NOT NULL DEFAULT 3,
-        budget_usd REAL,
-        version INTEGER NOT NULL DEFAULT 1,
-        created_by TEXT NOT NULL,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS workflow_revisions (
-        id TEXT PRIMARY KEY,
-        workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
-        version INTEGER NOT NULL,
-        snapshot_json TEXT NOT NULL,
-        created_by TEXT NOT NULL,
-        created_at INTEGER NOT NULL,
-        UNIQUE (workflow_id, version)
-    );
-    CREATE TABLE IF NOT EXISTS workflow_steps (
-        id TEXT PRIMARY KEY,
-        workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
-        step_key TEXT NOT NULL,
-        name TEXT NOT NULL,
-        step_kind TEXT NOT NULL DEFAULT 'agent',
-        check_kind TEXT,
-        sub_workflow_id TEXT REFERENCES workflows(id) ON DELETE SET NULL,
-        agent_name TEXT NOT NULL,
-        prompt_template TEXT NOT NULL DEFAULT '',
-        enter_state TEXT,
-        is_entry INTEGER NOT NULL DEFAULT 0,
-        pos_x REAL NOT NULL DEFAULT 0,
-        pos_y REAL NOT NULL DEFAULT 0,
-        UNIQUE(workflow_id, step_key)
-    );
-    CREATE TABLE IF NOT EXISTS workflow_edges (
-        id TEXT PRIMARY KEY,
-        workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
-        from_step TEXT NOT NULL,
-        to_step TEXT,
-        on_outcome TEXT NOT NULL,
-        set_state TEXT,
-        label TEXT NOT NULL DEFAULT '',
-        max_traversals INTEGER
-    );
-    CREATE TABLE IF NOT EXISTS workflow_runs (
-        id TEXT PRIMARY KEY,
-        workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
-        workflow_version INTEGER NOT NULL DEFAULT 1,
-        issue_id TEXT NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
-        milestone_id TEXT REFERENCES milestones(id) ON DELETE SET NULL,
-        parent_workflow_run_id TEXT REFERENCES workflow_runs(id) ON DELETE SET NULL,
-        status TEXT NOT NULL,
-        current_step TEXT,
-        loop_count INTEGER NOT NULL DEFAULT 0,
-        total_input_tokens INTEGER NOT NULL DEFAULT 0,
-        total_output_tokens INTEGER NOT NULL DEFAULT 0,
-        total_cache_read_tokens INTEGER NOT NULL DEFAULT 0,
-        total_cost_usd REAL NOT NULL DEFAULT 0.0,
-        started_by TEXT NOT NULL,
-        started_at INTEGER NOT NULL,
-        finished_at INTEGER
-    );
-    CREATE TABLE IF NOT EXISTS runs (
-        id TEXT PRIMARY KEY,
-        trigger_kind TEXT NOT NULL,
-        trigger_id TEXT,
-        workflow_run_id TEXT REFERENCES workflow_runs(id) ON DELETE SET NULL,
-        step_key TEXT,
-        attempt INTEGER NOT NULL DEFAULT 1,
-        step_order INTEGER NOT NULL DEFAULT 0,
-        via_edge_id TEXT,
-        project_id TEXT,
-        milestone_id TEXT REFERENCES milestones(id) ON DELETE SET NULL,
-        issue_id TEXT,
-        agent_name TEXT NOT NULL,
-        prompt TEXT NOT NULL DEFAULT '',
-        status TEXT NOT NULL DEFAULT 'queued',
-        outcome TEXT,
-        claimed_by TEXT,
-        lease_until INTEGER,
-        model TEXT,
-        input_tokens INTEGER NOT NULL DEFAULT 0,
-        output_tokens INTEGER NOT NULL DEFAULT 0,
-        cache_read_tokens INTEGER NOT NULL DEFAULT 0,
-        cost_usd REAL NOT NULL DEFAULT 0.0,
-        comment_id INTEGER,
-        error TEXT,
-        created_at INTEGER NOT NULL,
-        started_at INTEGER,
-        finished_at INTEGER
-    );
     CREATE TABLE IF NOT EXISTS workers (
         id TEXT PRIMARY KEY,
         owner TEXT NOT NULL,
@@ -380,48 +335,24 @@ const V2_TABLES: &str = "
         created_at BIGINT NOT NULL,
         UNIQUE (owner, name)
     );
-";
-
-const V2_ISSUE_COLUMNS: &[(&str, &str)] = &[
-    ("project", "TEXT REFERENCES projects(id) ON DELETE SET NULL"),
-    (
-        "milestone",
-        "TEXT REFERENCES milestones(id) ON DELETE SET NULL",
-    ),
-    ("parent", "TEXT REFERENCES issues(id) ON DELETE SET NULL"),
-    ("state", "TEXT NOT NULL DEFAULT 'todo'"),
-    ("priority", "INTEGER NOT NULL DEFAULT 0"),
-    ("position", "REAL NOT NULL DEFAULT 0"),
-    ("labels", "TEXT NOT NULL DEFAULT '[]'"),
-    ("verification", "TEXT NOT NULL DEFAULT ''"),
-    ("archived_at", "INTEGER"),
-];
-
-const V2_INDEXES: &str = "
-    CREATE INDEX IF NOT EXISTS idx_milestones_project ON milestones(project);
-    CREATE INDEX IF NOT EXISTS idx_issues_project ON issues(project);
-    CREATE INDEX IF NOT EXISTS idx_issues_milestone ON issues(milestone);
-    CREATE INDEX IF NOT EXISTS idx_issues_state ON issues(state);
-    CREATE INDEX IF NOT EXISTS idx_links_other ON links(other);
-    CREATE INDEX IF NOT EXISTS idx_attachments_issue ON attachments(issue);
     CREATE INDEX IF NOT EXISTS idx_events_project ON events(project, id);
-    CREATE INDEX IF NOT EXISTS idx_events_issue ON events(issue, id);
+    CREATE INDEX IF NOT EXISTS idx_comments_project ON comments(project_id, id);
     CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status, created_at);
+    CREATE INDEX IF NOT EXISTS idx_runs_workflow_run ON runs(workflow_run_id, step_order);
     CREATE INDEX IF NOT EXISTS idx_workflow_runs_workflow ON workflow_runs(workflow_id);
-    CREATE INDEX IF NOT EXISTS idx_workflow_runs_issue ON workflow_runs(issue_id);
+    CREATE INDEX IF NOT EXISTS idx_workflow_runs_project ON workflow_runs(project_id);
+    CREATE INDEX IF NOT EXISTS idx_workflow_runs_parent ON workflow_runs(parent_workflow_run_id);
+    CREATE INDEX IF NOT EXISTS idx_workflow_runs_waiting ON workflow_runs(status);
 ";
 
 #[derive(Debug, thiserror::Error)]
 pub enum WorkError {
-    #[error("there is no Issue called {0}")]
+    #[error("not found: {0}")]
     NotFound(String),
-    /// Another agent holds the Issue, and its lease hasn't run out.
-    #[error("{id} is claimed by {by} until {until}")]
-    Held { id: String, by: String, until: i64 },
-    /// The agent doesn't hold the Issue, so it can't renew or release it.
+    /// The agent doesn't hold the Run, so it can't renew or release it.
     #[error("{id} is not claimed by {agent}")]
     NotHolder { id: String, agent: String },
-    /// The agent held the Issue, but its lease ran out before it renewed, so the Issue is free again.
+    /// The agent held the Run, but its lease ran out before it renewed.
     #[error("{id}'s claim by {agent} ran out; claim it again")]
     Lapsed { id: String, agent: String },
     /// The request carried a value or reference the store cannot accept.
@@ -457,10 +388,13 @@ pub struct Project {
     pub archived_at: Option<i64>,
     pub repo: Option<String>,
     pub default_branch: String,
+    pub branch: Option<String>,
+    pub pr_url: Option<String>,
+    pub workflow_id: Option<String>,
+    pub merge_method: String,
     pub spec_version: i64,
     pub review_agent: Option<String>,
     pub build_agent: Option<String>,
-    pub auto_advance: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -473,14 +407,20 @@ pub struct ProjectPatch {
     pub repo: Option<String>,
     #[serde(default)]
     pub default_branch: Option<String>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub branch: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub pr_url: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub workflow_id: Option<Option<String>>,
+    #[serde(default)]
+    pub merge_method: Option<String>,
     #[serde(default)]
     pub base_spec_version: Option<i64>,
     #[serde(default, deserialize_with = "double_option")]
     pub review_agent: Option<Option<String>>,
     #[serde(default, deserialize_with = "double_option")]
     pub build_agent: Option<Option<String>>,
-    #[serde(default)]
-    pub auto_advance: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -641,108 +581,11 @@ pub struct AgentTypePatch {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct Milestone {
-    pub id: String,
-    pub project: String,
-    pub name: String,
-    pub description: String,
-    pub position: f64,
-    pub target_date: Option<String>,
-    pub branch: Option<String>,
-    pub pr_url: Option<String>,
-    pub integration_status: IntegrationStatus,
-    pub created_at: i64,
-    pub updated_at: i64,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct MilestonePatch {
-    pub name: Option<String>,
-    pub description: Option<String>,
-    pub position: Option<f64>,
-    #[serde(default, deserialize_with = "double_option")]
-    pub target_date: Option<Option<String>>,
-    #[serde(default, deserialize_with = "double_option")]
-    pub branch: Option<Option<String>>,
-    #[serde(default, deserialize_with = "double_option")]
-    pub pr_url: Option<Option<String>>,
-    pub integration_status: Option<IntegrationStatus>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct Issue {
-    pub id: String,
-    pub title: String,
-    pub body: String,
-    pub project: Option<String>,
-    pub milestone: Option<String>,
-    pub parent: Option<String>,
-    pub state: IssueState,
-    pub priority: i64,
-    pub position: f64,
-    pub labels: Vec<String>,
-    pub verification: String,
-    /// Who holds the Issue, if anyone; a claim past its lease is still listed here until someone else takes it.
-    pub claimed_by: Option<String>,
-    pub lease_until: Option<i64>,
-    pub created_at: i64,
-    pub updated_at: i64,
-    pub archived_at: Option<i64>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct IssueDraft<'a> {
-    pub title: &'a str,
-    pub body: &'a str,
-    pub project: Option<&'a str>,
-    pub milestone: Option<&'a str>,
-    pub parent: Option<&'a str>,
-    pub state: Option<IssueState>,
-    pub priority: i64,
-    pub position: f64,
-    pub labels: &'a [String],
-    pub verification: &'a str,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct IssuePatch {
-    pub title: Option<String>,
-    pub body: Option<String>,
-    #[serde(default, deserialize_with = "double_option")]
-    pub project: Option<Option<String>>,
-    #[serde(default, deserialize_with = "double_option")]
-    pub milestone: Option<Option<String>>,
-    #[serde(default, deserialize_with = "double_option")]
-    pub parent: Option<Option<String>>,
-    pub state: Option<IssueState>,
-    pub priority: Option<i64>,
-    pub position: Option<f64>,
-    pub labels: Option<Vec<String>>,
-    pub verification: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Link {
-    pub issue: String,
-    pub other: String,
-    pub kind: LinkKind,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Attachment {
-    pub id: i64,
-    pub issue: String,
-    pub url: String,
-    pub label: String,
-    pub added_by: String,
-    pub created_at: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Event {
     pub id: i64,
     pub project: Option<String>,
-    pub issue: Option<String>,
+    pub workflow_run_id: Option<String>,
+    pub run_id: Option<String>,
     pub actor: String,
     pub kind: String,
     pub detail: serde_json::Value,
@@ -752,14 +595,19 @@ pub struct Event {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Comment {
     pub id: i64,
-    pub issue: String,
+    pub project_id: String,
+    pub workflow_run_id: Option<String>,
+    pub run_id: Option<String>,
     pub agent: String,
     pub body: String,
     pub created_at: i64,
 }
 
+type EventListener = std::sync::Arc<dyn Fn(&Event) + Send + Sync>;
+
 pub struct Store {
     db: Db,
+    event_listener: Option<EventListener>,
 }
 
 impl Store {
@@ -772,7 +620,10 @@ impl Store {
     pub fn open_postgres(url: &str) -> Result<Store, WorkError> {
         let db = Db::open_postgres(url)?;
         db.migrate_postgres()?;
-        Ok(Store { db })
+        Ok(Store {
+            db,
+            event_listener: None,
+        })
     }
 
     /// A store in memory, for tests.
@@ -781,73 +632,21 @@ impl Store {
         Store::with_sqlite(Connection::open_in_memory()?)
     }
 
-    fn with_sqlite(mut connection: Connection) -> Result<Store, WorkError> {
-        // Comments and child records belong to parents, so the database enforces every foreign key.
+    /// Installs a non-blocking callback invoked after each event is persisted to the `events` table.
+    pub fn set_event_listener(&mut self, listener: impl Fn(&Event) + Send + Sync + 'static) {
+        self.event_listener = Some(std::sync::Arc::new(listener));
+    }
+
+    fn with_sqlite(connection: Connection) -> Result<Store, WorkError> {
         connection.execute_batch("PRAGMA foreign_keys = ON;")?;
-        connection.execute_batch(BASELINE_SCHEMA)?;
         let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version < 2 {
-            migrate_v2(&mut connection)?;
-        }
-        if version < 3 {
-            migrate_v3(&mut connection)?;
-        }
-        if version < 4 {
-            migrate_v4(&mut connection)?;
-        }
-        if version < 5 {
-            migrate_v5(&mut connection)?;
-        }
-        if version < 6 {
-            migrate_v6(&mut connection)?;
-        }
-        if version < 7 {
-            migrate_v7(&mut connection)?;
-        }
-        if version < 8 {
-            migrate_v8(&mut connection)?;
-        }
-        if version < 9 {
-            migrate_v9(&mut connection)?;
-        }
-        if version < 10 {
-            migrate_v10(&mut connection)?;
-        }
-        if version < 11 {
-            migrate_v11(&mut connection)?;
-        }
-        if version < 12 {
-            migrate_v12(&mut connection)?;
-        }
-        if version < 13 {
-            migrate_v13(&mut connection)?;
-        }
-        if version < 14 {
-            migrate_v14(&mut connection)?;
-        }
-        if version < 15 {
-            migrate_v15(&mut connection)?;
-        }
-        if version < 16 {
-            migrate_v16(&mut connection)?;
-        }
-        if version < 17 {
-            migrate_v17(&mut connection)?;
-        }
-        if version < 18 {
-            migrate_v18(&mut connection)?;
-        }
-        if version < 19 {
-            migrate_v19(&mut connection)?;
-        }
-        if version < 20 {
-            migrate_v20(&mut connection)?;
-        }
-        if version < 21 {
-            migrate_v21(&mut connection)?;
+        if version < 1 {
+            connection.execute_batch(SQLITE_SCHEMA)?;
+            connection.pragma_update(None, "user_version", 1)?;
         }
         Ok(Store {
             db: Db::Sqlite(connection),
+            event_listener: None,
         })
     }
 
@@ -1025,6 +824,7 @@ impl Store {
         self.record_event(
             Some(id),
             None,
+            None,
             actor,
             kind,
             &serde_json::json!({ "archived": archived }),
@@ -1038,6 +838,26 @@ impl Store {
         self.db
             .query_opt(&sql, &[id.into()], project_from_row)?
             .ok_or_else(|| WorkError::NotFound(id.to_string()))
+    }
+
+    /// Looks up the first Project with matching canonical `pr_url`.
+    pub fn find_project_by_pr_url(&self, url: &str) -> Result<Option<Project>, WorkError> {
+        let trimmed = url.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let sql = format!(
+            "SELECT {PROJECT_COLUMNS} FROM projects
+             WHERE pr_url = ?1 OR pr_url = ?2
+             ORDER BY updated_at DESC, id ASC
+             LIMIT 1"
+        );
+        let with_slash = format!("{trimmed}/");
+        Ok(self.db.query_opt(
+            &sql,
+            &[trimmed.into(), with_slash.as_str().into()],
+            project_from_row,
+        )?)
     }
 
     pub fn update_project(
@@ -1092,6 +912,22 @@ impl Store {
                 Some(raw) => normalize_default_branch(Some(raw)),
                 None => current.default_branch.clone(),
             };
+            let branch = match &patch.branch {
+                Some(opt) => normalize_opt_string(opt.as_deref()),
+                None => current.branch.clone(),
+            };
+            let pr_url = match &patch.pr_url {
+                Some(opt) => normalize_opt_string(opt.as_deref()),
+                None => current.pr_url.clone(),
+            };
+            let workflow_id = match &patch.workflow_id {
+                Some(opt) => normalize_opt_string(opt.as_deref()),
+                None => current.workflow_id.clone(),
+            };
+            let merge_method = match patch.merge_method.as_deref() {
+                Some(raw) => validate_merge_method(raw)?,
+                None => current.merge_method.clone(),
+            };
             let review_agent = match &patch.review_agent {
                 Some(opt) => opt
                     .as_deref()
@@ -1108,12 +944,12 @@ impl Store {
                     .map(str::to_string),
                 None => current.build_agent.clone(),
             };
-            let auto_advance = patch.auto_advance.unwrap_or(current.auto_advance);
 
             db.execute(
                 "UPDATE projects
                  SET name = ?2, summary = ?3, spec = ?4, status = ?5, repo = ?6, default_branch = ?7,
-                     spec_version = ?8, review_agent = ?9, build_agent = ?10, auto_advance = ?11, updated_at = ?12
+                     branch = ?8, pr_url = ?9, workflow_id = ?10, merge_method = ?11,
+                     spec_version = ?12, review_agent = ?13, build_agent = ?14, updated_at = ?15
                  WHERE id = ?1",
                 &[
                     id.into(),
@@ -1123,10 +959,13 @@ impl Store {
                     status.into(),
                     repo.as_deref().into(),
                     default_branch.as_str().into(),
+                    branch.as_deref().into(),
+                    pr_url.as_deref().into(),
+                    workflow_id.as_deref().into(),
+                    merge_method.as_str().into(),
                     next_spec_version.into(),
                     review_agent.as_deref().into(),
                     build_agent.as_deref().into(),
-                    i64::from(auto_advance).into(),
                     now.into(),
                 ],
             )?;
@@ -1148,632 +987,16 @@ impl Store {
         })
     }
 
-    #[cfg(test)]
-    pub fn set_project_approval(
-        &self,
-        id: &str,
-        approval_status: ApprovalStatus,
-        actor: &str,
-        note: Option<&str>,
-        now: i64,
-    ) -> Result<Project, WorkError> {
-        self.project(id)?;
-        let (approved_by, approved_at) = if approval_status == ApprovalStatus::Draft {
-            (None, None)
-        } else {
-            (Some(actor), Some(now))
-        };
-        self.db.execute(
-            "UPDATE projects
-             SET approval_status = ?2, approved_by = ?3, approved_at = ?4, approval_note = ?5, updated_at = ?6
-             WHERE id = ?1",
-            &[
-                id.into(),
-                approval_status.into(),
-                approved_by.into(),
-                approved_at.into(),
-                note.into(),
-                now.into(),
-            ],
-        )?;
-        self.project(id)
-    }
-
-    // -------------------------------------------------------------------------
-    // Milestones
-    // -------------------------------------------------------------------------
-
-    pub fn add_milestone(
-        &self,
-        project: &str,
-        name: &str,
-        description: &str,
-        position: f64,
-        target_date: Option<&str>,
-        now: i64,
-    ) -> Result<Milestone, WorkError> {
-        self.project(project)?;
-        if name.trim().is_empty() {
-            return Err(WorkError::Invalid(
-                "milestone name must not be empty".to_string(),
-            ));
-        }
-        let id = new_id("MLS");
-        self.db.execute(
-            "INSERT INTO milestones (id, project, name, description, position, target_date, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
-            &[
-                id.as_str().into(),
-                project.into(),
-                name.into(),
-                description.into(),
-                position.into(),
-                target_date.into(),
-                now.into(),
-            ],
-        )?;
-        self.milestone(&id)
-    }
-
-    pub fn milestones(&self, project: &str) -> Result<Vec<Milestone>, WorkError> {
-        self.project(project)?;
-        let sql = format!(
-            "SELECT {MILESTONE_COLUMNS} FROM milestones WHERE project = ?1 ORDER BY position, created_at, id"
-        );
-        Ok(self
-            .db
-            .query_all(&sql, &[project.into()], milestone_from_row)?)
-    }
-
-    pub fn milestone(&self, id: &str) -> Result<Milestone, WorkError> {
-        let sql = format!("SELECT {MILESTONE_COLUMNS} FROM milestones WHERE id = ?1");
-        self.db
-            .query_opt(&sql, &[id.into()], milestone_from_row)?
-            .ok_or_else(|| WorkError::NotFound(id.to_string()))
-    }
-
-    pub fn update_milestone(
-        &self,
-        id: &str,
-        patch: &MilestonePatch,
-        now: i64,
-    ) -> Result<Milestone, WorkError> {
-        let current = self.milestone(id)?;
-        let name = patch.name.as_deref().unwrap_or(&current.name);
-        if name.trim().is_empty() {
-            return Err(WorkError::Invalid(
-                "milestone name must not be empty".to_string(),
-            ));
-        }
-        let description = patch.description.as_deref().unwrap_or(&current.description);
-        let position = patch.position.unwrap_or(current.position);
-        let target_date = match &patch.target_date {
-            Some(value) => value.as_deref(),
-            None => current.target_date.as_deref(),
-        };
-        let branch = match &patch.branch {
-            Some(value) => value.as_deref(),
-            None => current.branch.as_deref(),
-        };
-        let pr_url = match &patch.pr_url {
-            Some(value) => value.as_deref(),
-            None => current.pr_url.as_deref(),
-        };
-        let integration_status = patch.integration_status.unwrap_or(current.integration_status);
-        self.db.execute(
-            "UPDATE milestones SET
-                 name = ?2, description = ?3, position = ?4, target_date = ?5,
-                 branch = ?6, pr_url = ?7, integration_status = ?8, updated_at = ?9
-             WHERE id = ?1",
-            &[
-                id.into(),
-                name.into(),
-                description.into(),
-                position.into(),
-                target_date.into(),
-                branch.into(),
-                pr_url.into(),
-                integration_status.into(),
-                now.into(),
-            ],
-        )?;
-        self.milestone(id)
-    }
-
-    // -------------------------------------------------------------------------
-    // Issues
-    // -------------------------------------------------------------------------
-
-    #[cfg(test)]
-    pub fn create_issue(&self, title: &str, body: &str, now: i64) -> Result<Issue, WorkError> {
-        self.create_issue_in(
-            &IssueDraft {
-                title,
-                body,
-                ..IssueDraft::default()
-            },
-            now,
-        )
-    }
-
-    pub fn create_issue_in(&self, draft: &IssueDraft<'_>, now: i64) -> Result<Issue, WorkError> {
-        let state = draft.state.unwrap_or(IssueState::Todo);
-        self.validate_issue_refs(None, draft.project, draft.milestone, draft.parent)?;
-        let id = new_id("WORK");
-        let labels = serde_json::to_string(draft.labels)
-            .map_err(|error| WorkError::Invalid(format!("labels could not be encoded: {error}")))?;
-        self.db.execute(
-            "INSERT INTO issues (
-                 id, title, body, project, milestone, parent, state, priority, position, labels, verification,
-                 created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
-            &[
-                id.as_str().into(),
-                draft.title.into(),
-                draft.body.into(),
-                draft.project.into(),
-                draft.milestone.into(),
-                draft.parent.into(),
-                state.into(),
-                draft.priority.into(),
-                draft.position.into(),
-                labels.into(),
-                draft.verification.into(),
-                now.into(),
-            ],
-        )?;
-        self.issue(&id)
-    }
-
-    /// Updates an Issue with `patch`. Returns `(updated_issue, previous_state)` where `previous_state` is `Some`
-    /// only when `state` actually changed.
-    pub fn update_issue(
-        &self,
-        id: &str,
-        patch: &IssuePatch,
-        now: i64,
-    ) -> Result<(Issue, Option<IssueState>), WorkError> {
-        let current = self.issue(id)?;
-        let title = patch.title.as_deref().unwrap_or(&current.title);
-        let body = patch.body.as_deref().unwrap_or(&current.body);
-        let project = match &patch.project {
-            Some(value) => value.as_deref(),
-            None => current.project.as_deref(),
-        };
-        let milestone = match &patch.milestone {
-            Some(value) => value.as_deref(),
-            None => current.milestone.as_deref(),
-        };
-        let parent = match &patch.parent {
-            Some(value) => value.as_deref(),
-            None => current.parent.as_deref(),
-        };
-        let state = patch.state.unwrap_or(current.state);
-        self.validate_issue_refs(Some(id), project, milestone, parent)?;
-        let priority = patch.priority.unwrap_or(current.priority);
-        let position = patch.position.unwrap_or(current.position);
-        let labels = match &patch.labels {
-            Some(items) => serde_json::to_string(items).map_err(|error| {
-                WorkError::Invalid(format!("labels could not be encoded: {error}"))
-            })?,
-            None => serde_json::to_string(&current.labels).map_err(|error| {
-                WorkError::Invalid(format!("labels could not be encoded: {error}"))
-            })?,
-        };
-        let verification = patch
-            .verification
-            .as_deref()
-            .unwrap_or(&current.verification);
-
-        let previous_state = (state != current.state).then_some(current.state);
-
-        self.db.execute(
-            "UPDATE issues SET
-                 title = ?2, body = ?3, project = ?4, milestone = ?5, parent = ?6,
-                 state = ?7, priority = ?8, position = ?9, labels = ?10, verification = ?11,
-                 updated_at = ?12
-             WHERE id = ?1",
-            &[
-                id.into(),
-                title.into(),
-                body.into(),
-                project.into(),
-                milestone.into(),
-                parent.into(),
-                state.into(),
-                priority.into(),
-                position.into(),
-                labels.into(),
-                verification.into(),
-                now.into(),
-            ],
-        )?;
-        let updated = self.issue(id)?;
-        if previous_state.is_some()
-            && state == IssueState::Done
-            && let Some(project_id) = project
-            && let Ok(proj) = self.project(project_id)
-            && !matches!(
-                proj.status,
-                crate::state::ProjectStatus::Completed | crate::state::ProjectStatus::Canceled
-            )
-            && let Ok(proj_issues) = self.project_issues_filtered(project_id, false)
-        {
-            let has_non_canceled = proj_issues
-                .iter()
-                .any(|i| i.state != IssueState::Canceled);
-            let has_open = proj_issues.iter().any(|i| i.state.is_open());
-            if has_non_canceled && !has_open {
-                let _ = self.update_project(
-                    project_id,
-                    &ProjectPatch {
-                        status: Some(crate::state::ProjectStatus::Completed),
-                        ..ProjectPatch::default()
-                    },
-                    now,
-                );
-            }
-        }
-        Ok((updated, previous_state))
-    }
-
-    pub fn issues(&self) -> Result<Vec<Issue>, WorkError> {
-        self.issues_filtered(false)
-    }
-
-    pub fn issues_filtered(&self, include_archived: bool) -> Result<Vec<Issue>, WorkError> {
-        let sql = if include_archived {
-            format!("SELECT {ISSUE_COLUMNS} FROM issues ORDER BY created_at, id")
-        } else {
-            format!(
-                "SELECT {ISSUE_COLUMNS} FROM issues WHERE archived_at IS NULL ORDER BY created_at, id"
-            )
-        };
-        Ok(self.db.query_all(&sql, &[], issue_from_row)?)
-    }
-
-    pub fn project_issues(&self, project: &str) -> Result<Vec<Issue>, WorkError> {
-        self.project_issues_filtered(project, false)
-    }
-
-    pub fn project_issues_filtered(
-        &self,
-        project_id: &str,
-        include_archived: bool,
-    ) -> Result<Vec<Issue>, WorkError> {
-        self.project(project_id)?;
-        let sql = if include_archived {
-            format!(
-                "SELECT {ISSUE_COLUMNS} FROM issues WHERE project = ?1 ORDER BY position, created_at, id"
-            )
-        } else {
-            format!(
-                "SELECT {ISSUE_COLUMNS} FROM issues WHERE project = ?1 AND archived_at IS NULL ORDER BY position, created_at, id"
-            )
-        };
-        Ok(self
-            .db
-            .query_all(&sql, &[project_id.into()], issue_from_row)?)
-    }
-
-    pub fn set_issue_archived(
-        &self,
-        id: &str,
-        archived: bool,
-        actor: &str,
-        now: i64,
-    ) -> Result<Issue, WorkError> {
-        let current = self.issue(id)?;
-        let archived_at: Option<i64> = archived.then_some(now);
-        self.db.execute(
-            "UPDATE issues SET archived_at = ?2, updated_at = ?3 WHERE id = ?1",
-            &[id.into(), archived_at.into(), now.into()],
-        )?;
-        let kind = if archived {
-            "issue_archived"
-        } else {
-            "issue_unarchived"
-        };
-        self.record_event(
-            current.project.as_deref(),
-            Some(id),
-            actor,
-            kind,
-            &serde_json::json!({ "archived": archived }),
-            now,
-        )?;
-        self.issue(id)
-    }
-
-    /// Archives all non-archived Issues in `done` or `canceled` state, optionally scoped to one project.
-    pub fn archive_done_issues(
-        &self,
-        project_id: Option<&str>,
-        actor: &str,
-        now: i64,
-    ) -> Result<Vec<Issue>, WorkError> {
-        if let Some(pid) = project_id {
-            self.project(pid)?;
-        }
-        self.db.with_transaction(|tx| {
-            let mut candidates = match project_id {
-                Some(pid) => {
-                    let sql = format!(
-                        "SELECT {ISSUE_COLUMNS} FROM issues
-                         WHERE project = ?1 AND archived_at IS NULL AND state IN ('done', 'canceled')
-                         ORDER BY created_at, id"
-                    );
-                    tx.query_all(&sql, &[pid.into()], issue_from_row)?
-                }
-                None => {
-                    let sql = format!(
-                        "SELECT {ISSUE_COLUMNS} FROM issues
-                         WHERE archived_at IS NULL AND state IN ('done', 'canceled')
-                         ORDER BY created_at, id"
-                    );
-                    tx.query_all(&sql, &[], issue_from_row)?
-                }
-            };
-            for issue in &mut candidates {
-                tx.execute(
-                    "UPDATE issues SET archived_at = ?2, updated_at = ?2 WHERE id = ?1",
-                    &[issue.id.as_str().into(), now.into()],
-                )?;
-                let detail = serde_json::to_string(&serde_json::json!({
-                    "archived": true,
-                    "bulk": true,
-                }))
-                .map_err(|error| {
-                    WorkError::Invalid(format!("event detail could not be encoded: {error}"))
-                })?;
-                tx.execute(
-                    "INSERT INTO events (project, issue, actor, kind, detail, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    &[
-                        issue.project.as_deref().into(),
-                        issue.id.as_str().into(),
-                        actor.into(),
-                        "issue_archived".into(),
-                        detail.into(),
-                        now.into(),
-                    ],
-                )?;
-                issue.archived_at = Some(now);
-                issue.updated_at = now;
-            }
-            Ok(candidates)
-        })
-    }
-
-    pub fn issue(&self, id: &str) -> Result<Issue, WorkError> {
-        let sql = format!("SELECT {ISSUE_COLUMNS} FROM issues WHERE id = ?1");
-        self.db
-            .query_opt(&sql, &[id.into()], issue_from_row)?
-            .ok_or_else(|| WorkError::NotFound(id.to_string()))
-    }
-
-    /// Takes the Issue for `lease_secs` seconds. An agent that already holds it renews it; another agent's claim
-    /// holds until its lease runs out.
-    pub fn claim(
-        &self,
-        id: &str,
-        agent: &str,
-        now: i64,
-        lease_secs: i64,
-    ) -> Result<Issue, WorkError> {
-        let issue = self.issue(id)?;
-        if let (Some(by), Some(until)) = (&issue.claimed_by, issue.lease_until)
-            && by != agent
-            && until > now
-        {
-            return Err(WorkError::Held {
-                id: id.to_string(),
-                by: by.clone(),
-                until,
-            });
-        }
-        self.db.execute(
-            "UPDATE issues SET claimed_by = ?2, lease_until = ?3, updated_at = ?4 WHERE id = ?1",
-            &[
-                id.into(),
-                agent.into(),
-                (now + lease_secs).into(),
-                now.into(),
-            ],
-        )?;
-        self.issue(id)
-    }
-
-    /// Extends a claim the agent still holds. A claim whose lease has run out can't be renewed; it must be taken again.
-    pub fn renew(
-        &self,
-        id: &str,
-        agent: &str,
-        now: i64,
-        lease_secs: i64,
-    ) -> Result<Issue, WorkError> {
-        let issue = self.holder_of(id, agent)?;
-        if issue.lease_until.is_none_or(|until| until <= now) {
-            return Err(WorkError::Lapsed {
-                id: id.to_string(),
-                agent: agent.to_string(),
-            });
-        }
-        self.db.execute(
-            "UPDATE issues SET lease_until = ?2, updated_at = ?3 WHERE id = ?1",
-            &[id.into(), (now + lease_secs).into(), now.into()],
-        )?;
-        self.issue(id)
-    }
-
-    /// Gives the Issue back, so another agent can take it at once.
-    pub fn release(&self, id: &str, agent: &str, now: i64) -> Result<Issue, WorkError> {
-        self.holder_of(id, agent)?;
-        self.db.execute(
-            "UPDATE issues SET claimed_by = NULL, lease_until = NULL, updated_at = ?2 WHERE id = ?1",
-            &[id.into(), now.into()],
-        )?;
-        self.issue(id)
-    }
-
-    // -------------------------------------------------------------------------
-    // Links
-    // -------------------------------------------------------------------------
-
-    pub fn add_link(&self, issue: &str, other: &str, kind: LinkKind) -> Result<Link, WorkError> {
-        if issue == other {
-            return Err(WorkError::Invalid(
-                "an issue cannot be linked to itself".to_string(),
-            ));
-        }
-        self.issue(issue)?;
-        self.issue(other)?;
-        match self.db.execute(
-            "INSERT INTO links (issue, other, kind) VALUES (?1, ?2, ?3)",
-            &[issue.into(), other.into(), kind.into()],
-        ) {
-            Ok(_) => Ok(Link {
-                issue: issue.to_string(),
-                other: other.to_string(),
-                kind,
-            }),
-            Err(error) if error.is_unique_violation() => Err(WorkError::Conflict(format!(
-                "link {issue} {kind} {other} already exists"
-            ))),
-            Err(error) => Err(WorkError::Database(error)),
-        }
-    }
-
-    pub fn remove_link(&self, issue: &str, other: &str, kind: LinkKind) -> Result<(), WorkError> {
-        let changed = self.db.execute(
-            "DELETE FROM links WHERE issue = ?1 AND other = ?2 AND kind = ?3",
-            &[issue.into(), other.into(), kind.into()],
-        )?;
-        if changed == 0 {
-            return Err(WorkError::NotFound(format!("{issue} {kind} {other}")));
-        }
-        Ok(())
-    }
-
-    pub fn links_for_issue(&self, issue: &str) -> Result<Vec<Link>, WorkError> {
-        self.issue(issue)?;
-        Ok(self.db.query_all(
-            "SELECT issue, other, kind FROM links
-             WHERE issue = ?1 OR other = ?1
-             ORDER BY issue, other, kind",
-            &[issue.into()],
-            link_from_row,
-        )?)
-    }
-
-    pub fn links_for_project(&self, project: &str) -> Result<Vec<Link>, WorkError> {
-        self.project(project)?;
-        Ok(self.db.query_all(
-            "SELECT issue, other, kind FROM links
-             WHERE issue IN (SELECT id FROM issues WHERE project = ?1)
-                OR other IN (SELECT id FROM issues WHERE project = ?1)
-             ORDER BY issue, other, kind",
-            &[project.into()],
-            link_from_row,
-        )?)
-    }
-
-    // -------------------------------------------------------------------------
-    // Attachments
-    // -------------------------------------------------------------------------
-
-    pub fn attach_url(
-        &self,
-        issue: &str,
-        url: &str,
-        label: &str,
-        added_by: &str,
-        now: i64,
-    ) -> Result<Attachment, WorkError> {
-        self.issue(issue)?;
-        if url.trim().is_empty() {
-            return Err(WorkError::Invalid(
-                "attachment url must not be empty".to_string(),
-            ));
-        }
-        match self.db.query_row(
-            "INSERT INTO attachments (issue, url, label, added_by, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             RETURNING id",
-            &[
-                issue.into(),
-                url.into(),
-                label.into(),
-                added_by.into(),
-                now.into(),
-            ],
-            |row| row.get_i64(0),
-        ) {
-            Ok(id) => Ok(Attachment {
-                id,
-                issue: issue.to_string(),
-                url: url.to_string(),
-                label: label.to_string(),
-                added_by: added_by.to_string(),
-                created_at: now,
-            }),
-            Err(error) if error.is_unique_violation() => Err(WorkError::Conflict(format!(
-                "{url} is already attached to {issue}"
-            ))),
-            Err(error) => Err(WorkError::Database(error)),
-        }
-    }
-
-    pub fn detach_url(&self, issue: &str, attachment_id: i64) -> Result<(), WorkError> {
-        self.issue(issue)?;
-        let changed = self.db.execute(
-            "DELETE FROM attachments WHERE issue = ?1 AND id = ?2",
-            &[issue.into(), attachment_id.into()],
-        )?;
-        if changed == 0 {
-            return Err(WorkError::NotFound(format!(
-                "attachment {attachment_id} on {issue}"
-            )));
-        }
-        Ok(())
-    }
-
-    pub fn attachments(&self, issue: &str) -> Result<Vec<Attachment>, WorkError> {
-        self.issue(issue)?;
-        Ok(self.db.query_all(
-            "SELECT id, issue, url, label, added_by, created_at
-             FROM attachments WHERE issue = ?1 ORDER BY id",
-            &[issue.into()],
-            |row| {
-                Ok(Attachment {
-                    id: row.get_i64(0)?,
-                    issue: row.get_string(1)?,
-                    url: row.get_string(2)?,
-                    label: row.get_string(3)?,
-                    added_by: row.get_string(4)?,
-                    created_at: row.get_i64(5)?,
-                })
-            },
-        )?)
-    }
-
-    /// Looks up the first Issue that has `url` attached, for deduplicating inbound webhook deliveries.
-    pub fn find_issue_by_attachment_url(&self, url: &str) -> Result<Option<Issue>, WorkError> {
-        let sql = format!(
-            "SELECT {ISSUE_COLUMNS} FROM issues
-             WHERE id = (SELECT issue FROM attachments WHERE url = ?1 ORDER BY id ASC LIMIT 1)"
-        );
-        Ok(self.db.query_opt(&sql, &[url.into()], issue_from_row)?)
-    }
-
     // -------------------------------------------------------------------------
     // Events
     // -------------------------------------------------------------------------
 
+    #[allow(clippy::too_many_arguments)]
     pub fn record_event(
         &self,
         project: Option<&str>,
-        issue: Option<&str>,
+        workflow_run_id: Option<&str>,
+        run_id: Option<&str>,
         actor: &str,
         kind: &str,
         detail: &serde_json::Value,
@@ -1783,12 +1006,13 @@ impl Store {
             WorkError::Invalid(format!("event detail could not be encoded: {error}"))
         })?;
         let id = self.db.query_row(
-            "INSERT INTO events (project, issue, actor, kind, detail, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO events (project, workflow_run_id, run_id, actor, kind, detail, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              RETURNING id",
             &[
                 project.into(),
-                issue.into(),
+                workflow_run_id.into(),
+                run_id.into(),
                 actor.into(),
                 kind.into(),
                 encoded.into(),
@@ -1796,35 +1020,77 @@ impl Store {
             ],
             |row| row.get_i64(0),
         )?;
-        Ok(Event {
+        let event = Event {
             id,
             project: project.map(str::to_string),
-            issue: issue.map(str::to_string),
+            workflow_run_id: workflow_run_id.map(str::to_string),
+            run_id: run_id.map(str::to_string),
             actor: actor.to_string(),
             kind: kind.to_string(),
             detail: detail.clone(),
             created_at: now,
-        })
+        };
+        if let Some(ref listener) = self.event_listener {
+            listener(&event);
+        }
+        Ok(event)
     }
 
     pub fn events_for_project(&self, project: &str) -> Result<Vec<Event>, WorkError> {
         self.project(project)?;
         Ok(self.db.query_all(
-            "SELECT id, project, issue, actor, kind, detail, created_at
+            "SELECT id, project, workflow_run_id, run_id, actor, kind, detail, created_at
              FROM events WHERE project = ?1 ORDER BY id",
             &[project.into()],
             event_from_row,
         )?)
     }
 
-    pub fn events_for_issue(&self, issue: &str) -> Result<Vec<Event>, WorkError> {
-        self.issue(issue)?;
-        Ok(self.db.query_all(
-            "SELECT id, project, issue, actor, kind, detail, created_at
-             FROM events WHERE issue = ?1 ORDER BY id",
-            &[issue.into()],
-            event_from_row,
-        )?)
+    /// Returns the highest persisted event id, or `0` when the `events` table is empty.
+    pub fn latest_event_id(&self) -> Result<i64, WorkError> {
+        Ok(self
+            .db
+            .query_row("SELECT COALESCE(MAX(id), 0) FROM events", &[], |row| {
+                row.get_i64(0)
+            })?)
+    }
+
+    /// Returns persisted events with `id > after_id` matching the optional filters, ordered oldest first.
+    pub fn events_after(
+        &self,
+        after_id: i64,
+        project: Option<&str>,
+        workflow_run_id: Option<&str>,
+        kinds: &[String],
+        limit: usize,
+    ) -> Result<Vec<Event>, WorkError> {
+        let mut sql = String::from(
+            "SELECT id, project, workflow_run_id, run_id, actor, kind, detail, created_at
+             FROM events
+             WHERE id > ?1",
+        );
+        let mut params: Vec<crate::db::DbVal> = vec![after_id.into()];
+        if let Some(project_id) = project {
+            params.push(project_id.into());
+            sql.push_str(&format!(" AND project = ?{}", params.len()));
+        }
+        if let Some(wf_run_id) = workflow_run_id {
+            params.push(wf_run_id.into());
+            sql.push_str(&format!(" AND workflow_run_id = ?{}", params.len()));
+        }
+        if !kinds.is_empty() {
+            let placeholders: Vec<String> = kinds
+                .iter()
+                .map(|kind| {
+                    params.push(kind.as_str().into());
+                    format!("?{}", params.len())
+                })
+                .collect();
+            sql.push_str(&format!(" AND kind IN ({})", placeholders.join(", ")));
+        }
+        params.push((limit.max(1) as i64).into());
+        sql.push_str(&format!(" ORDER BY id ASC LIMIT ?{}", params.len()));
+        Ok(self.db.query_all(&sql, &params, event_from_row)?)
     }
 
     // -------------------------------------------------------------------------
@@ -1833,40 +1099,54 @@ impl Store {
 
     pub fn comment(
         &self,
-        id: &str,
+        project_id: &str,
+        workflow_run_id: Option<&str>,
+        run_id: Option<&str>,
         agent: &str,
         body: &str,
         now: i64,
     ) -> Result<Comment, WorkError> {
-        self.issue(id)?;
+        self.project(project_id)?;
         let comment_id = self.db.query_row(
-            "INSERT INTO comments (issue, agent, body, created_at)
-             VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO comments (project_id, workflow_run_id, run_id, agent, body, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              RETURNING id",
-            &[id.into(), agent.into(), body.into(), now.into()],
+            &[
+                project_id.into(),
+                workflow_run_id.into(),
+                run_id.into(),
+                agent.into(),
+                body.into(),
+                now.into(),
+            ],
             |row| row.get_i64(0),
         )?;
         Ok(Comment {
             id: comment_id,
-            issue: id.to_string(),
+            project_id: project_id.to_string(),
+            workflow_run_id: workflow_run_id.map(str::to_string),
+            run_id: run_id.map(str::to_string),
             agent: agent.to_string(),
             body: body.to_string(),
             created_at: now,
         })
     }
 
-    pub fn comments(&self, id: &str) -> Result<Vec<Comment>, WorkError> {
-        self.issue(id)?;
+    pub fn comments(&self, project_id: &str) -> Result<Vec<Comment>, WorkError> {
+        self.project(project_id)?;
         Ok(self.db.query_all(
-            "SELECT id, issue, agent, body, created_at FROM comments WHERE issue = ?1 ORDER BY id",
-            &[id.into()],
+            "SELECT id, project_id, workflow_run_id, run_id, agent, body, created_at
+             FROM comments WHERE project_id = ?1 ORDER BY id",
+            &[project_id.into()],
             |row| {
                 Ok(Comment {
                     id: row.get_i64(0)?,
-                    issue: row.get_string(1)?,
-                    agent: row.get_string(2)?,
-                    body: row.get_string(3)?,
-                    created_at: row.get_i64(4)?,
+                    project_id: row.get_string(1)?,
+                    workflow_run_id: row.get_opt_string(2)?,
+                    run_id: row.get_opt_string(3)?,
+                    agent: row.get_string(4)?,
+                    body: row.get_string(5)?,
+                    created_at: row.get_i64(6)?,
                 })
             },
         )?)
@@ -1906,49 +1186,6 @@ impl Store {
             &[hash(token).into()],
             |row| row.get_string(0),
         )?)
-    }
-
-    fn holder_of(&self, id: &str, agent: &str) -> Result<Issue, WorkError> {
-        let issue = self.issue(id)?;
-        if issue.claimed_by.as_deref() != Some(agent) {
-            return Err(WorkError::NotHolder {
-                id: id.to_string(),
-                agent: agent.to_string(),
-            });
-        }
-        Ok(issue)
-    }
-
-    fn validate_issue_refs(
-        &self,
-        self_id: Option<&str>,
-        project: Option<&str>,
-        milestone: Option<&str>,
-        parent: Option<&str>,
-    ) -> Result<(), WorkError> {
-        if let Some(project_id) = project {
-            self.project(project_id)?;
-        }
-        if let Some(milestone_id) = milestone {
-            let found = self.milestone(milestone_id)?;
-            if let Some(project_id) = project
-                && found.project != project_id
-            {
-                return Err(WorkError::Invalid(format!(
-                    "milestone {milestone_id} belongs to project {}, not {project_id}",
-                    found.project
-                )));
-            }
-        }
-        if let Some(parent_id) = parent {
-            if self_id == Some(parent_id) {
-                return Err(WorkError::Invalid(
-                    "an issue cannot be its own parent".to_string(),
-                ));
-            }
-            self.issue(parent_id)?;
-        }
-        Ok(())
     }
 
     /// Lists all configured agent profiles in creation order.
@@ -2439,488 +1676,6 @@ fn worker_from_row(row: &DbRow, now: i64) -> Result<Worker, DbError> {
     })
 }
 
-fn migrate_v2(connection: &mut Connection) -> Result<(), WorkError> {
-    let tx = connection.transaction()?;
-    tx.execute_batch(V2_TABLES)?;
-
-    // Inspect existing columns so a partially migrated database won't fail on duplicate column adds.
-    let existing: HashSet<String> = {
-        let mut statement = tx.prepare("PRAGMA table_info(issues)")?;
-        let mapped = statement.query_map([], |row| row.get::<_, String>(1))?;
-        mapped.collect::<Result<HashSet<_>, _>>()?
-    };
-
-    for (name, definition) in V2_ISSUE_COLUMNS {
-        if !existing.contains(*name) {
-            let sql = format!("ALTER TABLE issues ADD COLUMN {name} {definition}");
-            tx.execute_batch(&sql)?;
-        }
-    }
-
-    tx.execute_batch(V2_INDEXES)?;
-    tx.pragma_update(None, "user_version", 2)?;
-    tx.commit()?;
-    Ok(())
-}
-
-fn migrate_v3(connection: &mut Connection) -> Result<(), WorkError> {
-    let tx = connection.transaction()?;
-    let existing: HashSet<String> = {
-        let mut statement = tx.prepare("PRAGMA table_info(runs)")?;
-        let mapped = statement.query_map([], |row| row.get::<_, String>(1))?;
-        mapped.collect::<Result<HashSet<_>, _>>()?
-    };
-    if !existing.contains("step_order") {
-        tx.execute_batch("ALTER TABLE runs ADD COLUMN step_order INTEGER NOT NULL DEFAULT 0;")?;
-    }
-    tx.pragma_update(None, "user_version", 3)?;
-    tx.commit()?;
-    Ok(())
-}
-
-fn migrate_v4(connection: &mut Connection) -> Result<(), WorkError> {
-    let tx = connection.transaction()?;
-    let edge_cols: HashSet<String> = {
-        let mut statement = tx.prepare("PRAGMA table_info(workflow_edges)")?;
-        let mapped = statement.query_map([], |row| row.get::<_, String>(1))?;
-        mapped.collect::<Result<HashSet<_>, _>>()?
-    };
-    if !edge_cols.contains("max_traversals") {
-        tx.execute_batch("ALTER TABLE workflow_edges ADD COLUMN max_traversals INTEGER;")?;
-    }
-    let run_cols: HashSet<String> = {
-        let mut statement = tx.prepare("PRAGMA table_info(runs)")?;
-        let mapped = statement.query_map([], |row| row.get::<_, String>(1))?;
-        mapped.collect::<Result<HashSet<_>, _>>()?
-    };
-    if !run_cols.contains("via_edge_id") {
-        tx.execute_batch("ALTER TABLE runs ADD COLUMN via_edge_id TEXT;")?;
-    }
-    tx.pragma_update(None, "user_version", 4)?;
-    tx.commit()?;
-    Ok(())
-}
-
-fn migrate_v5(connection: &mut Connection) -> Result<(), WorkError> {
-    let tx = connection.transaction()?;
-    let schedule_cols: HashSet<String> = {
-        let mut statement = tx.prepare("PRAGMA table_info(schedules)")?;
-        let mapped = statement.query_map([], |row| row.get::<_, String>(1))?;
-        mapped.collect::<Result<HashSet<_>, _>>()?
-    };
-    if !schedule_cols.contains("workflow_id") {
-        tx.execute_batch(
-            "ALTER TABLE schedules ADD COLUMN workflow_id TEXT REFERENCES workflows(id) ON DELETE SET NULL;",
-        )?;
-    }
-    if !schedule_cols.contains("event_kind") {
-        tx.execute_batch("ALTER TABLE schedules ADD COLUMN event_kind TEXT;")?;
-    }
-    if !schedule_cols.contains("mention_filter") {
-        tx.execute_batch("ALTER TABLE schedules ADD COLUMN mention_filter TEXT;")?;
-    }
-    tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS webhooks (
-            id TEXT PRIMARY KEY,
-            name TEXT NOT NULL,
-            enabled INTEGER NOT NULL DEFAULT 1,
-            source TEXT NOT NULL DEFAULT 'generic',
-            signing_secret TEXT NOT NULL,
-            project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
-            label_filter TEXT,
-            workflow_id TEXT REFERENCES workflows(id) ON DELETE SET NULL,
-            agent_name TEXT,
-            prompt_template TEXT NOT NULL DEFAULT '',
-            created_by TEXT NOT NULL,
-            created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL
-        );",
-    )?;
-    tx.pragma_update(None, "user_version", 5)?;
-    tx.commit()?;
-    Ok(())
-}
-
-fn migrate_v6(connection: &mut Connection) -> Result<(), WorkError> {
-    let tx = connection.transaction()?;
-    let step_cols: HashSet<String> = {
-        let mut statement = tx.prepare("PRAGMA table_info(workflow_steps)")?;
-        let mapped = statement.query_map([], |row| row.get::<_, String>(1))?;
-        mapped.collect::<Result<HashSet<_>, _>>()?
-    };
-    if !step_cols.contains("step_kind") {
-        tx.execute_batch(
-            "ALTER TABLE workflow_steps ADD COLUMN step_kind TEXT NOT NULL DEFAULT 'agent';",
-        )?;
-    }
-    tx.pragma_update(None, "user_version", 6)?;
-    tx.commit()?;
-    Ok(())
-}
-
-fn migrate_v7(connection: &mut Connection) -> Result<(), WorkError> {
-    let tx = connection.transaction()?;
-    let project_cols: HashSet<String> = {
-        let mut statement = tx.prepare("PRAGMA table_info(projects)")?;
-        let mapped = statement.query_map([], |row| row.get::<_, String>(1))?;
-        mapped.collect::<Result<HashSet<_>, _>>()?
-    };
-    if !project_cols.contains("archived_at") {
-        tx.execute_batch("ALTER TABLE projects ADD COLUMN archived_at INTEGER;")?;
-    }
-    let issue_cols: HashSet<String> = {
-        let mut statement = tx.prepare("PRAGMA table_info(issues)")?;
-        let mapped = statement.query_map([], |row| row.get::<_, String>(1))?;
-        mapped.collect::<Result<HashSet<_>, _>>()?
-    };
-    if !issue_cols.contains("archived_at") {
-        tx.execute_batch("ALTER TABLE issues ADD COLUMN archived_at INTEGER;")?;
-    }
-    tx.pragma_update(None, "user_version", 7)?;
-    tx.commit()?;
-    Ok(())
-}
-
-fn migrate_v8(connection: &mut Connection) -> Result<(), WorkError> {
-    let tx = connection.transaction()?;
-    let step_cols: HashSet<String> = {
-        let mut statement = tx.prepare("PRAGMA table_info(workflow_steps)")?;
-        let mapped = statement.query_map([], |row| row.get::<_, String>(1))?;
-        mapped.collect::<Result<HashSet<_>, _>>()?
-    };
-    if !step_cols.contains("check_kind") {
-        tx.execute_batch("ALTER TABLE workflow_steps ADD COLUMN check_kind TEXT;")?;
-    }
-    tx.pragma_update(None, "user_version", 8)?;
-    tx.commit()?;
-    Ok(())
-}
-
-fn migrate_v9(connection: &mut Connection) -> Result<(), WorkError> {
-    let tx = connection.transaction()?;
-    let project_cols: HashSet<String> = {
-        let mut statement = tx.prepare("PRAGMA table_info(projects)")?;
-        let mapped = statement.query_map([], |row| row.get::<_, String>(1))?;
-        mapped.collect::<Result<HashSet<_>, _>>()?
-    };
-    if !project_cols.contains("repo") {
-        tx.execute_batch("ALTER TABLE projects ADD COLUMN repo TEXT;")?;
-    }
-    if !project_cols.contains("default_branch") {
-        tx.execute_batch(
-            "ALTER TABLE projects ADD COLUMN default_branch TEXT NOT NULL DEFAULT 'main';",
-        )?;
-    }
-    tx.pragma_update(None, "user_version", 9)?;
-    tx.commit()?;
-    Ok(())
-}
-
-fn migrate_v10(connection: &mut Connection) -> Result<(), WorkError> {
-    let tx = connection.transaction()?;
-    let step_cols: HashSet<String> = {
-        let mut statement = tx.prepare("PRAGMA table_info(workflow_steps)")?;
-        let mapped = statement.query_map([], |row| row.get::<_, String>(1))?;
-        mapped.collect::<Result<HashSet<_>, _>>()?
-    };
-    if !step_cols.contains("sub_workflow_id") {
-        tx.execute_batch(
-            "ALTER TABLE workflow_steps ADD COLUMN sub_workflow_id TEXT REFERENCES workflows(id) ON DELETE SET NULL;",
-        )?;
-    }
-    let wf_run_cols: HashSet<String> = {
-        let mut statement = tx.prepare("PRAGMA table_info(workflow_runs)")?;
-        let mapped = statement.query_map([], |row| row.get::<_, String>(1))?;
-        mapped.collect::<Result<HashSet<_>, _>>()?
-    };
-    if !wf_run_cols.contains("parent_workflow_run_id") {
-        tx.execute_batch(
-            "ALTER TABLE workflow_runs ADD COLUMN parent_workflow_run_id TEXT REFERENCES workflow_runs(id) ON DELETE SET NULL;",
-        )?;
-    }
-    tx.pragma_update(None, "user_version", 10)?;
-    tx.commit()?;
-    Ok(())
-}
-
-fn migrate_v11(connection: &mut Connection) -> Result<(), WorkError> {
-    let tx = connection.transaction()?;
-    let project_cols: HashSet<String> = {
-        let mut statement = tx.prepare("PRAGMA table_info(projects)")?;
-        let mapped = statement.query_map([], |row| row.get::<_, String>(1))?;
-        mapped.collect::<Result<HashSet<_>, _>>()?
-    };
-    if !project_cols.contains("spec_version") {
-        tx.execute_batch(
-            "ALTER TABLE projects ADD COLUMN spec_version INTEGER NOT NULL DEFAULT 1;",
-        )?;
-    }
-    if !project_cols.contains("review_agent") {
-        tx.execute_batch("ALTER TABLE projects ADD COLUMN review_agent TEXT;")?;
-    }
-    tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS project_spec_revisions (
-            project_id TEXT NOT NULL,
-            version INTEGER NOT NULL,
-            spec TEXT NOT NULL,
-            actor TEXT NOT NULL,
-            created_at INTEGER NOT NULL,
-            PRIMARY KEY (project_id, version)
-        );
-        CREATE TABLE IF NOT EXISTS spec_comments (
-            id TEXT PRIMARY KEY,
-            project_id TEXT NOT NULL,
-            spec_version INTEGER NOT NULL,
-            heading TEXT,
-            quote TEXT,
-            line_start INTEGER,
-            body TEXT NOT NULL,
-            author TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'open',
-            resolution_note TEXT,
-            created_at INTEGER NOT NULL,
-            resolved_at INTEGER,
-            resolved_by TEXT
-        );
-        INSERT OR IGNORE INTO project_spec_revisions (project_id, version, spec, actor, created_at)
-        SELECT id, 1, spec, created_by, created_at FROM projects;",
-    )?;
-    tx.pragma_update(None, "user_version", 11)?;
-    tx.commit()?;
-    Ok(())
-}
-
-fn migrate_v12(connection: &mut Connection) -> Result<(), WorkError> {
-    let tx = connection.transaction()?;
-    tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS agent_profiles (
-            id TEXT PRIMARY KEY,
-            label TEXT NOT NULL,
-            plugin_id TEXT,
-            agent TEXT NOT NULL,
-            model TEXT,
-            permission_mode TEXT NOT NULL DEFAULT 'ask',
-            sandbox TEXT NOT NULL DEFAULT 'default',
-            effort TEXT,
-            is_default_review INTEGER NOT NULL DEFAULT 0,
-            created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL
-        );",
-    )?;
-    tx.pragma_update(None, "user_version", 12)?;
-    tx.commit()?;
-    Ok(())
-}
-
-fn migrate_v13(connection: &mut Connection) -> Result<(), WorkError> {
-    let tx = connection.transaction()?;
-    tx.execute_batch(AGENT_TYPES_TABLE_AND_SEED_SQL)?;
-    tx.pragma_update(None, "user_version", 13)?;
-    tx.commit()?;
-    Ok(())
-}
-
-fn migrate_v14(connection: &mut Connection) -> Result<(), WorkError> {
-    let tx = connection.transaction()?;
-    let project_cols: HashSet<String> = {
-        let mut statement = tx.prepare("PRAGMA table_info(projects)")?;
-        let mapped = statement.query_map([], |row| row.get::<_, String>(1))?;
-        mapped.collect::<Result<HashSet<_>, _>>()?
-    };
-    if !project_cols.contains("build_agent") {
-        tx.execute_batch("ALTER TABLE projects ADD COLUMN build_agent TEXT;")?;
-    }
-    let profile_cols: HashSet<String> = {
-        let mut statement = tx.prepare("PRAGMA table_info(agent_profiles)")?;
-        let mapped = statement.query_map([], |row| row.get::<_, String>(1))?;
-        mapped.collect::<Result<HashSet<_>, _>>()?
-    };
-    if !profile_cols.contains("default_roles_json") {
-        tx.execute_batch(
-            "ALTER TABLE agent_profiles ADD COLUMN default_roles_json TEXT NOT NULL DEFAULT '[]';",
-        )?;
-    }
-    tx.execute_batch(
-        "UPDATE agent_profiles
-         SET default_roles_json = '[\"plan_review\"]'
-         WHERE is_default_review = 1 AND default_roles_json = '[]';",
-    )?;
-    tx.pragma_update(None, "user_version", 14)?;
-    tx.commit()?;
-    Ok(())
-}
-
-fn migrate_v15(connection: &mut Connection) -> Result<(), WorkError> {
-    let tx = connection.transaction()?;
-    let project_cols: HashSet<String> = {
-        let mut statement = tx.prepare("PRAGMA table_info(projects)")?;
-        let mapped = statement.query_map([], |row| row.get::<_, String>(1))?;
-        mapped.collect::<Result<HashSet<_>, _>>()?
-    };
-    if !project_cols.contains("auto_advance") {
-        tx.execute_batch(
-            "ALTER TABLE projects ADD COLUMN auto_advance INTEGER NOT NULL DEFAULT 0;",
-        )?;
-    }
-    tx.pragma_update(None, "user_version", 15)?;
-    tx.commit()?;
-    Ok(())
-}
-
-fn migrate_v16(connection: &mut Connection) -> Result<(), WorkError> {
-    let tx = connection.transaction()?;
-    let cols: HashSet<String> = {
-        let mut statement = tx.prepare("PRAGMA table_info(agent_types)")?;
-        let mapped = statement.query_map([], |row| row.get::<_, String>(1))?;
-        mapped.collect::<Result<HashSet<_>, _>>()?
-    };
-    if !cols.contains("print_prompt_flag") {
-        tx.execute_batch("ALTER TABLE agent_types ADD COLUMN print_prompt_flag TEXT;")?;
-    }
-    tx.execute_batch(
-        "UPDATE agent_types
-         SET print_prompt_flag = '-p'
-         WHERE print_prompt_flag IS NULL
-           AND id IN ('claude', 'agy', 'pi', 'omp', 'cursor-agent');",
-    )?;
-    tx.pragma_update(None, "user_version", 16)?;
-    tx.commit()?;
-    Ok(())
-}
-
-fn migrate_v17(connection: &mut Connection) -> Result<(), WorkError> {
-    let tx = connection.transaction()?;
-    tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS workers (
-            id TEXT PRIMARY KEY,
-            owner TEXT NOT NULL,
-            name TEXT NOT NULL,
-            kind TEXT NOT NULL DEFAULT 'herdr',
-            repos_json TEXT NOT NULL DEFAULT '[]',
-            status TEXT NOT NULL DEFAULT 'online',
-            last_seen_at BIGINT NOT NULL,
-            created_at BIGINT NOT NULL,
-            UNIQUE (owner, name)
-        );",
-    )?;
-    tx.pragma_update(None, "user_version", 17)?;
-    tx.commit()?;
-    Ok(())
-}
-
-fn migrate_v18(connection: &mut Connection) -> Result<(), WorkError> {
-    let tx = connection.transaction()?;
-    let cols: HashSet<String> = {
-        let mut statement = tx.prepare("PRAGMA table_info(milestones)")?;
-        let mapped = statement.query_map([], |row| row.get::<_, String>(1))?;
-        mapped.collect::<Result<HashSet<_>, _>>()?
-    };
-    if !cols.contains("branch") {
-        tx.execute_batch("ALTER TABLE milestones ADD COLUMN branch TEXT;")?;
-    }
-    if !cols.contains("pr_url") {
-        tx.execute_batch("ALTER TABLE milestones ADD COLUMN pr_url TEXT;")?;
-    }
-    if !cols.contains("integration_status") {
-        tx.execute_batch(
-            "ALTER TABLE milestones ADD COLUMN integration_status TEXT NOT NULL DEFAULT 'open';",
-        )?;
-    }
-    tx.pragma_update(None, "user_version", 18)?;
-    tx.commit()?;
-    Ok(())
-}
-
-fn migrate_v19(connection: &mut Connection) -> Result<(), WorkError> {
-    let tx = connection.transaction()?;
-    let wf_cols: HashSet<String> = {
-        let mut statement = tx.prepare("PRAGMA table_info(workflow_runs)")?;
-        let mapped = statement.query_map([], |row| row.get::<_, String>(1))?;
-        mapped.collect::<Result<HashSet<_>, _>>()?
-    };
-    if !wf_cols.contains("milestone_id") {
-        tx.execute_batch(
-            "ALTER TABLE workflow_runs ADD COLUMN milestone_id TEXT REFERENCES milestones(id) ON DELETE SET NULL;",
-        )?;
-    }
-    let run_cols: HashSet<String> = {
-        let mut statement = tx.prepare("PRAGMA table_info(runs)")?;
-        let mapped = statement.query_map([], |row| row.get::<_, String>(1))?;
-        mapped.collect::<Result<HashSet<_>, _>>()?
-    };
-    if !run_cols.contains("milestone_id") {
-        tx.execute_batch(
-            "ALTER TABLE runs ADD COLUMN milestone_id TEXT REFERENCES milestones(id) ON DELETE SET NULL;",
-        )?;
-    }
-    tx.pragma_update(None, "user_version", 19)?;
-    tx.commit()?;
-    Ok(())
-}
-
-fn migrate_v20(connection: &mut Connection) -> Result<(), WorkError> {
-    let tx = connection.transaction()?;
-    let wf_cols: HashSet<String> = {
-        let mut statement = tx.prepare("PRAGMA table_info(workflows)")?;
-        let mapped = statement.query_map([], |row| row.get::<_, String>(1))?;
-        mapped.collect::<Result<HashSet<_>, _>>()?
-    };
-    if !wf_cols.contains("version") {
-        tx.execute_batch(
-            "ALTER TABLE workflows ADD COLUMN version INTEGER NOT NULL DEFAULT 1;",
-        )?;
-    }
-    let wfr_cols: HashSet<String> = {
-        let mut statement = tx.prepare("PRAGMA table_info(workflow_runs)")?;
-        let mapped = statement.query_map([], |row| row.get::<_, String>(1))?;
-        mapped.collect::<Result<HashSet<_>, _>>()?
-    };
-    if !wfr_cols.contains("workflow_version") {
-        tx.execute_batch(
-            "ALTER TABLE workflow_runs ADD COLUMN workflow_version INTEGER NOT NULL DEFAULT 1;",
-        )?;
-    }
-    tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS workflow_revisions (
-            id TEXT PRIMARY KEY,
-            workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
-            version INTEGER NOT NULL,
-            snapshot_json TEXT NOT NULL,
-            created_by TEXT NOT NULL,
-            created_at INTEGER NOT NULL,
-            UNIQUE (workflow_id, version)
-        );",
-    )?;
-    tx.pragma_update(None, "user_version", 20)?;
-    tx.commit()?;
-    Ok(())
-}
-
-fn migrate_v21(connection: &mut Connection) -> Result<(), WorkError> {
-    let tx = connection.transaction()?;
-    let cols: HashSet<String> = {
-        let mut statement = tx.prepare("PRAGMA table_info(agent_types)")?;
-        let mapped = statement.query_map([], |row| row.get::<_, String>(1))?;
-        mapped.collect::<Result<HashSet<_>, _>>()?
-    };
-    if !cols.contains("acp_args_json") {
-        tx.execute_batch(
-            "ALTER TABLE agent_types ADD COLUMN acp_args_json TEXT NOT NULL DEFAULT '[]';",
-        )?;
-    }
-    tx.execute(
-        "UPDATE agent_types SET acp_args_json = '[\"--mode=acp\"]' WHERE id = 'omp' AND acp_args_json = '[]'",
-        [],
-    )?;
-    tx.execute(
-        "UPDATE agent_types SET acp_args_json = '[\"acp\"]' WHERE id = 'agy' AND acp_args_json = '[]'",
-        [],
-    )?;
-    tx.pragma_update(None, "user_version", 21)?;
-    tx.commit()?;
-    Ok(())
-}
-
 fn validate_default_role(raw: &str) -> Result<String, WorkError> {
     let role = raw.trim().to_ascii_lowercase();
     if role.is_empty()
@@ -2977,13 +1732,7 @@ fn clear_default_roles_on_others(
          FROM agent_profiles
          WHERE id != ?1",
         &[exclude_id.into()],
-        |row| {
-            Ok((
-                row.get_string(0)?,
-                row.get_i64(1)? != 0,
-                row.get_string(2)?,
-            ))
-        },
+        |row| Ok((row.get_string(0)?, row.get_i64(1)? != 0, row.get_string(2)?)),
     )?;
     for (other_id, was_default_review, roles_json) in rows {
         let mut other_roles =
@@ -3162,6 +1911,15 @@ where
     Option::<T>::deserialize(deserializer).map(Some)
 }
 
+fn validate_merge_method(raw: &str) -> Result<String, WorkError> {
+    match raw.trim() {
+        "squash" | "merge" | "rebase" => Ok(raw.trim().to_string()),
+        other => Err(WorkError::Invalid(format!(
+            "invalid merge_method '{other}': expected squash, merge, or rebase"
+        ))),
+    }
+}
+
 fn project_from_row(row: &DbRow) -> Result<Project, DbError> {
     Ok(Project {
         id: row.get_string(0)?,
@@ -3179,72 +1937,29 @@ fn project_from_row(row: &DbRow) -> Result<Project, DbError> {
         archived_at: row.get_opt_i64(12)?,
         repo: row.get_opt_string(13)?,
         default_branch: row.get_string(14)?,
-        spec_version: row.get_i64(15)?,
-        review_agent: row.get_opt_string(16)?,
-        build_agent: row.get_opt_string(17)?,
-        auto_advance: row.get_i64(18)? != 0,
-    })
-}
-
-fn milestone_from_row(row: &DbRow) -> Result<Milestone, DbError> {
-    Ok(Milestone {
-        id: row.get_string(0)?,
-        project: row.get_string(1)?,
-        name: row.get_string(2)?,
-        description: row.get_string(3)?,
-        position: row.get_f64(4)?,
-        target_date: row.get_opt_string(5)?,
-        branch: row.get_opt_string(6)?,
-        pr_url: row.get_opt_string(7)?,
-        integration_status: parse_col(IntegrationStatus::parse(&row.get_string(8)?))?,
-        created_at: row.get_i64(9)?,
-        updated_at: row.get_i64(10)?,
-    })
-}
-
-fn issue_from_row(row: &DbRow) -> Result<Issue, DbError> {
-    let labels_json = row.get_string(9)?;
-    let labels: Vec<String> = serde_json::from_str(&labels_json).unwrap_or_default();
-    Ok(Issue {
-        id: row.get_string(0)?,
-        title: row.get_string(1)?,
-        body: row.get_string(2)?,
-        project: row.get_opt_string(3)?,
-        milestone: row.get_opt_string(4)?,
-        parent: row.get_opt_string(5)?,
-        state: parse_col(IssueState::parse(&row.get_string(6)?))?,
-        priority: row.get_i64(7)?,
-        position: row.get_f64(8)?,
-        labels,
-        verification: row.get_string(10)?,
-        claimed_by: row.get_opt_string(11)?,
-        lease_until: row.get_opt_i64(12)?,
-        created_at: row.get_i64(13)?,
-        updated_at: row.get_i64(14)?,
-        archived_at: row.get_opt_i64(15)?,
-    })
-}
-
-fn link_from_row(row: &DbRow) -> Result<Link, DbError> {
-    Ok(Link {
-        issue: row.get_string(0)?,
-        other: row.get_string(1)?,
-        kind: parse_col(LinkKind::parse(&row.get_string(2)?))?,
+        branch: row.get_opt_string(15)?,
+        pr_url: row.get_opt_string(16)?,
+        workflow_id: row.get_opt_string(17)?,
+        merge_method: row.get_string(18)?,
+        spec_version: row.get_i64(19)?,
+        review_agent: row.get_opt_string(20)?,
+        build_agent: row.get_opt_string(21)?,
     })
 }
 
 fn event_from_row(row: &DbRow) -> Result<Event, DbError> {
-    let detail_json = row.get_string(5)?;
+    let detail_json = row.get_string(6)?;
     let detail: serde_json::Value =
         serde_json::from_str(&detail_json).unwrap_or_else(|_| serde_json::json!({}));
     Ok(Event {
         id: row.get_i64(0)?,
         project: row.get_opt_string(1)?,
-        issue: row.get_opt_string(2)?,
-        actor: row.get_string(3)?,
-        kind: row.get_string(4)?,
+        workflow_run_id: row.get_opt_string(2)?,
+        run_id: row.get_opt_string(3)?,
+        actor: row.get_string(4)?,
+        kind: row.get_string(5)?,
         detail,
-        created_at: row.get_i64(6)?,
+        created_at: row.get_i64(7)?,
     })
 }
 
@@ -3259,126 +1974,106 @@ fn hash(token: &str) -> String {
 mod tests {
     use super::*;
 
-    const LEASE: i64 = 600;
-
-    fn store_with_issue() -> (Store, String) {
+    #[test]
+    fn projects_persist_plan_workflow_fields_and_lookup_by_pr_url() {
         let store = Store::in_memory().unwrap();
-        let issue = store
-            .create_issue("Fix the cork", "It sticks.", 1_000)
+        let created = store
+            .create_project_with_repo(
+                "Plan A",
+                "Summary",
+                "# Spec",
+                Some("phin-tech/infinite-monkeys"),
+                Some("main"),
+                "alice",
+                1_000,
+            )
             .unwrap();
-        (store, issue.id)
-    }
+        assert_eq!(created.branch, None);
+        assert_eq!(created.pr_url, None);
+        assert_eq!(created.workflow_id, None);
+        assert_eq!(created.merge_method, "squash");
+        assert_eq!(created.default_branch, "main");
+        assert_eq!(created.spec_version, 1);
 
-    #[test]
-    fn a_new_issue_is_unclaimed_and_listed() {
-        let (store, id) = store_with_issue();
-        let issue = store.issue(&id).unwrap();
-        assert_eq!(issue.title, "Fix the cork");
-        assert_eq!(issue.claimed_by, None);
-        assert_eq!(issue.state, IssueState::Todo);
-        assert_eq!(issue.priority, 0);
-        assert_eq!(issue.position, 0.0);
-        assert!(issue.labels.is_empty());
-        assert_eq!(issue.verification, "");
-        assert_eq!(issue.project, None);
-        assert_eq!(issue.milestone, None);
-        assert_eq!(issue.parent, None);
-        assert_eq!(store.issues().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn an_agent_claims_an_unclaimed_issue_for_its_lease() {
-        let (store, id) = store_with_issue();
-        let issue = store.claim(&id, "builder", 1_000, LEASE).unwrap();
-        assert_eq!(issue.claimed_by.as_deref(), Some("builder"));
-        assert_eq!(issue.lease_until, Some(1_000 + LEASE));
-    }
-
-    #[test]
-    fn a_second_agent_cannot_take_an_issue_while_its_lease_holds() {
-        let (store, id) = store_with_issue();
-        store.claim(&id, "builder", 1_000, LEASE).unwrap();
-        let error = store.claim(&id, "reviewer", 1_100, LEASE).unwrap_err();
-        assert!(matches!(error, WorkError::Held { ref by, .. } if by == "builder"));
-    }
-
-    #[test]
-    fn a_second_agent_takes_an_issue_once_the_lease_has_run_out() {
-        let (store, id) = store_with_issue();
-        store.claim(&id, "builder", 1_000, LEASE).unwrap();
-        let issue = store.claim(&id, "reviewer", 1_000 + LEASE, LEASE).unwrap();
-        assert_eq!(issue.claimed_by.as_deref(), Some("reviewer"));
-    }
-
-    #[test]
-    fn the_holder_renews_its_lease_before_it_runs_out() {
-        let (store, id) = store_with_issue();
-        store.claim(&id, "builder", 1_000, LEASE).unwrap();
-        let issue = store.renew(&id, "builder", 1_500, LEASE).unwrap();
-        assert_eq!(issue.lease_until, Some(1_500 + LEASE));
-    }
-
-    #[test]
-    fn a_claim_whose_lease_ran_out_cannot_be_renewed() {
-        let (store, id) = store_with_issue();
-        store.claim(&id, "builder", 1_000, LEASE).unwrap();
-        let error = store
-            .renew(&id, "builder", 1_000 + LEASE, LEASE)
-            .unwrap_err();
-        assert!(matches!(error, WorkError::Lapsed { .. }));
-    }
-
-    #[test]
-    fn only_the_holder_can_renew_or_release_an_issue() {
-        let (store, id) = store_with_issue();
-        store.claim(&id, "builder", 1_000, LEASE).unwrap();
-        assert!(matches!(
-            store.renew(&id, "reviewer", 1_100, LEASE),
-            Err(WorkError::NotHolder { .. })
-        ));
-        assert!(matches!(
-            store.release(&id, "reviewer", 1_100),
-            Err(WorkError::NotHolder { .. })
-        ));
-    }
-
-    #[test]
-    fn releasing_an_issue_lets_another_agent_take_it_at_once() {
-        let (store, id) = store_with_issue();
-        store.claim(&id, "builder", 1_000, LEASE).unwrap();
-        let released = store.release(&id, "builder", 1_100).unwrap();
-        assert_eq!(released.claimed_by, None);
+        let updated = store
+            .update_project_by(
+                &created.id,
+                &ProjectPatch {
+                    branch: Some(Some("plan/prj-test".to_string())),
+                    pr_url: Some(Some(
+                        "https://github.com/phin-tech/infinite-monkeys/pull/42".to_string(),
+                    )),
+                    merge_method: Some("rebase".to_string()),
+                    ..ProjectPatch::default()
+                },
+                "alice",
+                1_010,
+            )
+            .unwrap();
+        assert_eq!(updated.branch.as_deref(), Some("plan/prj-test"));
         assert_eq!(
-            store
-                .claim(&id, "reviewer", 1_100, LEASE)
-                .unwrap()
-                .claimed_by
-                .as_deref(),
-            Some("reviewer")
+            updated.pr_url.as_deref(),
+            Some("https://github.com/phin-tech/infinite-monkeys/pull/42")
         );
-    }
+        assert_eq!(updated.merge_method, "rebase");
 
-    #[test]
-    fn comments_are_kept_in_the_order_they_were_written() {
-        let (store, id) = store_with_issue();
-        store.comment(&id, "builder", "First.", 1_100).unwrap();
-        store.comment(&id, "reviewer", "Second.", 1_200).unwrap();
-        let bodies: Vec<_> = store
-            .comments(&id)
+        let found = store
+            .find_project_by_pr_url("https://github.com/phin-tech/infinite-monkeys/pull/42/")
             .unwrap()
-            .into_iter()
-            .map(|c| c.body)
-            .collect();
-        assert_eq!(bodies, ["First.", "Second."]);
+            .unwrap();
+        assert_eq!(found.id, created.id);
+        assert!(
+            store
+                .find_project_by_pr_url("https://github.com/phin-tech/infinite-monkeys/pull/99")
+                .unwrap()
+                .is_none()
+        );
+
+        let bad_merge = store.update_project(
+            &created.id,
+            &ProjectPatch {
+                merge_method: Some("fast-forward".to_string()),
+                ..ProjectPatch::default()
+            },
+            1_020,
+        );
+        assert!(matches!(bad_merge, Err(WorkError::Invalid(_))));
     }
 
     #[test]
-    fn a_comment_on_a_missing_issue_is_refused() {
+    fn comments_and_events_are_keyed_on_project_and_ordered() {
         let store = Store::in_memory().unwrap();
-        assert!(matches!(
-            store.comment("WORK-nope", "builder", "Hello.", 1_000),
-            Err(WorkError::NotFound(_))
-        ));
+        let project = store
+            .create_project("Plan B", "", "", "alice", 1_000)
+            .unwrap();
+
+        let c1 = store
+            .comment(&project.id, None, None, "builder", "First note", 1_010)
+            .unwrap();
+        let c2 = store
+            .comment(&project.id, None, None, "reviewer", "Second note", 1_020)
+            .unwrap();
+        let comments = store.comments(&project.id).unwrap();
+        assert_eq!(comments, vec![c1, c2]);
+
+        let err = store.comment("PRJ-missing", None, None, "builder", "nope", 1_030);
+        assert!(matches!(err, Err(WorkError::NotFound(_))));
+
+        store
+            .record_event(
+                Some(&project.id),
+                None,
+                None,
+                "alice",
+                "plan_created",
+                &serde_json::json!({ "ok": true }),
+                1_040,
+            )
+            .unwrap();
+        let events = store.events_for_project(&project.id).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "plan_created");
+        assert_eq!(events[0].detail, serde_json::json!({ "ok": true }));
     }
 
     #[test]
@@ -3389,840 +2084,30 @@ mod tests {
             store.agent_for_token(&token).unwrap().as_deref(),
             Some("builder")
         );
-        assert_eq!(store.agent_for_token("imk_guess").unwrap(), None);
         store.revoke_agent("builder").unwrap();
         assert_eq!(store.agent_for_token(&token).unwrap(), None);
-    }
-
-    #[test]
-    fn the_store_keeps_only_a_hash_of_each_token() {
-        let store = Store::in_memory().unwrap();
-        let token = store.add_agent("builder").unwrap();
-        let stored = store
-            .db
-            .query_row(
-                "SELECT token_hash FROM agents WHERE name = 'builder'",
-                &[],
-                |row| row.get_string(0),
-            )
-            .unwrap();
-        assert_ne!(stored, token);
-        assert_eq!(stored.len(), 64);
-    }
-
-    #[test]
-    fn opening_a_v0_database_preserves_existing_rows_and_migrates_to_v2() {
-        let dir = std::env::temp_dir().join(format!(
-            "infinite-monkeys-migration-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("work.sqlite");
-
-        {
-            let conn = Connection::open(&db_path).unwrap();
-            conn.execute_batch(BASELINE_SCHEMA).unwrap();
-            conn.execute(
-                "INSERT INTO issues (id, title, body, claimed_by, lease_until, created_at, updated_at)
-                 VALUES ('WORK-old1', 'Legacy task', 'Before v2', 'builder', 2000, 1000, 1000)",
-                [],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO comments (issue, agent, body, created_at)
-                 VALUES ('WORK-old1', 'builder', 'Started.', 1100)",
-                [],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO agents (name, token_hash, revoked)
-                 VALUES ('builder', ?1, 0)",
-                rusqlite::params![hash("imk_legacy")],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO sessions (id, username, expires_at)
-                 VALUES ('sess-1', 'sam', 9999)",
-                [],
-            )
-            .unwrap();
-            let v: i64 = conn
-                .query_row("PRAGMA user_version", [], |row| row.get(0))
-                .unwrap();
-            assert_eq!(v, 0);
-        }
-
-        let store = Store::open(&db_path).unwrap();
-        let v = store
-            .db()
-            .query_row("PRAGMA user_version", &[], |row| row.get_i64(0))
-            .unwrap();
-        // v3 adds runs.step_order, v4 adds workflow_edges.max_traversals and runs.via_edge_id,
-        // v5 adds schedules.{workflow_id, event_kind, mention_filter} and webhooks,
-        // v6 adds workflow_steps.step_kind, v7 adds archived_at to projects and issues,
-        // v8 adds workflow_steps.check_kind, v9 adds repo and default_branch to projects,
-        // and v10 adds workflow_steps.sub_workflow_id and workflow_runs.parent_workflow_run_id,
-        // and v11 adds projects.{spec_version, review_agent}, project_spec_revisions, and spec_comments,
-        // and v12 adds agent_profiles,
-        // and v13 adds agent_types with seeded built-in defaults,
-        // v14 adds projects.build_agent and agent_profiles.default_roles_json,
-        // v15 adds projects.auto_advance,
-        // v16 adds agent_types.print_prompt_flag,
-        // v17 adds workers tracking by owner,
-        // and v18 adds milestones.{branch, pr_url, integration_status},
-        // and v19 adds milestone_id to workflow_runs and runs.
-        assert_eq!(v, 20);
-        store.health_check().unwrap();
-
-        let issue = store.issue("WORK-old1").unwrap();
-        assert_eq!(issue.title, "Legacy task");
-        assert_eq!(issue.body, "Before v2");
-        assert_eq!(issue.claimed_by.as_deref(), Some("builder"));
-        assert_eq!(issue.state, IssueState::Todo);
-        assert_eq!(issue.labels, Vec::<String>::new());
-
-        let comments = store.comments("WORK-old1").unwrap();
-        assert_eq!(comments.len(), 1);
-        assert_eq!(comments[0].body, "Started.");
-
-        assert_eq!(
-            store.agent_for_token("imk_legacy").unwrap().as_deref(),
-            Some("builder")
-        );
-        assert_eq!(
-            store.session_user("sess-1", 1000).unwrap().as_deref(),
-            Some("sam")
-        );
-
-        let project = store
-            .create_project("Migrated plan", "Summary", "Spec", "sam", 1200)
-            .unwrap();
-        let (updated, prev) = store
-            .update_issue(
-                "WORK-old1",
-                &IssuePatch {
-                    project: Some(Some(project.id.clone())),
-                    state: Some(IssueState::InProgress),
-                    ..IssuePatch::default()
-                },
-                1300,
-            )
-            .unwrap();
-        assert_eq!(updated.project.as_deref(), Some(project.id.as_str()));
-        assert_eq!(prev, Some(IssueState::Todo));
-
-        for table in [
-            "projects",
-            "milestones",
-            "links",
-            "attachments",
-            "events",
-            "schedules",
-            "workflows",
-            "workflow_steps",
-            "workflow_edges",
-            "workflow_runs",
-            "runs",
-            "webhooks",
-        ] {
-            let count = store
-                .db()
-                .query_row(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
-                    &[table.into()],
-                    |row| row.get_i64(0),
-                )
-                .unwrap();
-            assert_eq!(count, 1, "expected table {table} to exist");
-        }
-
-        let run_cols = store
-            .db()
-            .query_all("PRAGMA table_info(runs)", &[], |row| row.get_string(1))
-            .unwrap();
-        assert!(run_cols.iter().any(|name| name == "step_order"));
-        assert!(run_cols.iter().any(|name| name == "via_edge_id"));
-
-        let edge_cols = store
-            .db()
-            .query_all("PRAGMA table_info(workflow_edges)", &[], |row| {
-                row.get_string(1)
-            })
-            .unwrap();
-        assert!(edge_cols.iter().any(|name| name == "max_traversals"));
-
-        let schedule_cols = store
-            .db()
-            .query_all("PRAGMA table_info(schedules)", &[], |row| row.get_string(1))
-            .unwrap();
-        assert!(schedule_cols.iter().any(|name| name == "workflow_id"));
-        assert!(schedule_cols.iter().any(|name| name == "event_kind"));
-        assert!(schedule_cols.iter().any(|name| name == "mention_filter"));
-
-        let step_cols = store
-            .db()
-            .query_all("PRAGMA table_info(workflow_steps)", &[], |row| {
-                row.get_string(1)
-            })
-            .unwrap();
-        assert!(step_cols.iter().any(|name| name == "step_kind"));
-        assert!(step_cols.iter().any(|name| name == "check_kind"));
-        assert!(step_cols.iter().any(|name| name == "sub_workflow_id"));
-
-        let wf_run_cols = store
-            .db()
-            .query_all("PRAGMA table_info(workflow_runs)", &[], |row| {
-                row.get_string(1)
-            })
-            .unwrap();
-        assert!(
-            wf_run_cols
-                .iter()
-                .any(|name| name == "parent_workflow_run_id")
-        );
-
-        let project_cols = store
-            .db()
-            .query_all("PRAGMA table_info(projects)", &[], |row| row.get_string(1))
-            .unwrap();
-        assert!(project_cols.iter().any(|name| name == "archived_at"));
-        assert!(project_cols.iter().any(|name| name == "repo"));
-        assert!(project_cols.iter().any(|name| name == "default_branch"));
-
-        let issue_cols = store
-            .db()
-            .query_all("PRAGMA table_info(issues)", &[], |row| row.get_string(1))
-            .unwrap();
-        assert!(issue_cols.iter().any(|name| name == "archived_at"));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn projects_and_milestones_are_created_updated_and_approved() {
-        let store = Store::in_memory().unwrap();
-        let project = store
-            .create_project("Cork v2", "Better corks", "# Spec", "sam", 1_000)
-            .unwrap();
-        assert_eq!(project.status, ProjectStatus::Planned);
-        assert_eq!(project.approval_status, ApprovalStatus::Draft);
-        assert_eq!(project.approved_by, None);
-        assert_eq!(store.projects().unwrap().len(), 1);
-
-        let updated = store
-            .update_project(
-                &project.id,
-                &ProjectPatch {
-                    summary: Some("Even better".to_string()),
-                    status: Some(ProjectStatus::Started),
-                    ..ProjectPatch::default()
-                },
-                1_100,
-            )
-            .unwrap();
-        assert_eq!(updated.summary, "Even better");
-        assert_eq!(updated.status, ProjectStatus::Started);
-
         assert!(matches!(
-            ProjectStatus::parse("shipped"),
-            Err(WorkError::Invalid(_))
-        ));
-        assert!(serde_json::from_str::<ProjectPatch>(r#"{"status":"shipped"}"#).is_err());
-
-        let approved = store
-            .set_project_approval(
-                &project.id,
-                ApprovalStatus::Approved,
-                "sam",
-                Some("Looks good"),
-                1_200,
-            )
-            .unwrap();
-        assert_eq!(approved.approval_status, ApprovalStatus::Approved);
-        assert_eq!(approved.approved_by.as_deref(), Some("sam"));
-        assert_eq!(approved.approved_at, Some(1_200));
-        assert_eq!(approved.approval_note.as_deref(), Some("Looks good"));
-
-        let reset = store
-            .set_project_approval(&project.id, ApprovalStatus::Draft, "sam", None, 1_300)
-            .unwrap();
-        assert_eq!(reset.approval_status, ApprovalStatus::Draft);
-        assert_eq!(reset.approved_by, None);
-        assert_eq!(reset.approved_at, None);
-
-        let m2 = store
-            .add_milestone(
-                &project.id,
-                "Ship",
-                "Release it",
-                2.0,
-                Some("2027-01-15"),
-                1_400,
-            )
-            .unwrap();
-        let m1 = store
-            .add_milestone(&project.id, "Build", "Core work", 1.0, None, 1_410)
-            .unwrap();
-        let ordered: Vec<_> = store
-            .milestones(&project.id)
-            .unwrap()
-            .into_iter()
-            .map(|m| m.id)
-            .collect();
-        assert_eq!(ordered, [m1.id.clone(), m2.id]);
-        assert_eq!(store.milestone(&m1.id).unwrap().name, "Build");
-    }
-
-    #[test]
-    fn milestone_patches_update_branch_pr_and_integration_status() {
-        let store = Store::in_memory().unwrap();
-        let project = store
-            .create_project("Cork v2", "", "", "sam", 1_000)
-            .unwrap();
-        let milestone = store
-            .add_milestone(&project.id, "Build", "Core work", 1.0, None, 1_010)
-            .unwrap();
-        // New milestones start open, with no branch or PR.
-        assert_eq!(milestone.integration_status, IntegrationStatus::Open);
-        assert_eq!(milestone.branch, None);
-        assert_eq!(milestone.pr_url, None);
-
-        let updated = store
-            .update_milestone(
-                &milestone.id,
-                &MilestonePatch {
-                    branch: Some(Some("feat/cork".to_string())),
-                    pr_url: Some(Some("https://example.test/pr/1".to_string())),
-                    integration_status: Some(IntegrationStatus::PrOpen),
-                    ..MilestonePatch::default()
-                },
-                1_020,
-            )
-            .unwrap();
-        assert_eq!(updated.branch.as_deref(), Some("feat/cork"));
-        assert_eq!(updated.pr_url.as_deref(), Some("https://example.test/pr/1"));
-        assert_eq!(updated.integration_status, IntegrationStatus::PrOpen);
-        assert_eq!(updated.updated_at, 1_020);
-        // Fields the patch left alone survive.
-        assert_eq!(updated.name, "Build");
-        assert_eq!(updated.description, "Core work");
-        assert_eq!(updated.position, 1.0);
-
-        // A JSON patch round-trips a valid status and clears a field with null.
-        let json_patch: MilestonePatch =
-            serde_json::from_str(r#"{"integration_status":"merged","branch":null}"#).unwrap();
-        let merged = store
-            .update_milestone(&milestone.id, &json_patch, 1_030)
-            .unwrap();
-        assert_eq!(merged.integration_status, IntegrationStatus::Merged);
-        assert_eq!(merged.branch, None);
-        assert_eq!(merged.pr_url.as_deref(), Some("https://example.test/pr/1"));
-
-        // Every canonical status is accepted and round-trips through its wire form.
-        for &status in IntegrationStatus::ALL {
-            assert_eq!(IntegrationStatus::parse(status.as_str()).unwrap(), status);
-        }
-
-        // An unknown status is rejected before it reaches the store.
-        assert!(matches!(
-            IntegrationStatus::parse("shipped"),
-            Err(WorkError::Invalid(_))
-        ));
-        assert!(serde_json::from_str::<MilestonePatch>(r#"{"integration_status":"shipped"}"#).is_err());
-    }
-
-    #[test]
-    fn migrate_v18_adds_milestone_integration_columns() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
-        // A pre-v18 milestones table, before the integration columns existed.
-        conn.execute_batch(
-            "CREATE TABLE milestones (
-                id TEXT PRIMARY KEY,
-                project TEXT NOT NULL,
-                name TEXT NOT NULL,
-                description TEXT NOT NULL DEFAULT '',
-                position REAL NOT NULL DEFAULT 0,
-                target_date TEXT,
-                created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL
-            );
-            INSERT INTO milestones (id, project, name, description, position, target_date, created_at, updated_at)
-            VALUES ('MLS-1', 'PRJ-1', 'Legacy', '', 1.0, NULL, 1, 1);",
-        )
-        .unwrap();
-
-        migrate_v18(&mut conn).unwrap();
-
-        let v: i64 = conn
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(v, 18);
-        let (branch, pr_url, status): (Option<String>, Option<String>, String) = conn
-            .query_row(
-                "SELECT branch, pr_url, integration_status FROM milestones WHERE id = 'MLS-1'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .unwrap();
-        assert_eq!(branch, None);
-        assert_eq!(pr_url, None);
-        assert_eq!(status, "open");
-    }
-
-    #[test]
-    fn issue_patches_validate_state_and_return_previous_state_on_change() {
-        let store = Store::in_memory().unwrap();
-        let p1 = store.create_project("Alpha", "", "", "sam", 1_000).unwrap();
-        let p2 = store.create_project("Beta", "", "", "sam", 1_000).unwrap();
-        let m1 = store
-            .add_milestone(&p1.id, "M1", "", 1.0, None, 1_000)
-            .unwrap();
-
-        let labels = vec!["backend".to_string(), "urgent".to_string()];
-        let issue = store
-            .create_issue_in(
-                &IssueDraft {
-                    title: "Wire API",
-                    body: "Details",
-                    project: Some(&p1.id),
-                    milestone: Some(&m1.id),
-                    state: Some(IssueState::Backlog),
-                    priority: 2,
-                    position: 10.0,
-                    labels: &labels,
-                    verification: "cargo test",
-                    ..IssueDraft::default()
-                },
-                1_000,
-            )
-            .unwrap();
-        assert_eq!(issue.state, IssueState::Backlog);
-        assert_eq!(issue.labels, labels);
-        assert_eq!(store.project_issues(&p1.id).unwrap().len(), 1);
-
-        // Changing state reports the previous state.
-        let (moved, prev) = store
-            .update_issue(
-                &issue.id,
-                &IssuePatch {
-                    state: Some(IssueState::InProgress),
-                    priority: Some(3),
-                    ..IssuePatch::default()
-                },
-                1_100,
-            )
-            .unwrap();
-        assert_eq!(moved.state, IssueState::InProgress);
-        assert_eq!(moved.priority, 3);
-        assert_eq!(prev, Some(IssueState::Backlog));
-
-        // Setting the same state returns None for previous_state.
-        let (_, prev_same) = store
-            .update_issue(
-                &issue.id,
-                &IssuePatch {
-                    state: Some(IssueState::InProgress),
-                    ..IssuePatch::default()
-                },
-                1_150,
-            )
-            .unwrap();
-        assert_eq!(prev_same, None);
-
-        // Invalid state rejected.
-        assert!(matches!(
-            IssueState::parse("limbo"),
-            Err(WorkError::Invalid(_))
-        ));
-        assert!(serde_json::from_str::<IssuePatch>(r#"{"state":"limbo"}"#).is_err());
-
-        // Milestone belonging to another project rejected.
-        let wrong_milestone = store.update_issue(
-            &issue.id,
-            &IssuePatch {
-                project: Some(Some(p2.id)),
-                ..IssuePatch::default()
-            },
-            1_200,
-        );
-        assert!(matches!(wrong_milestone, Err(WorkError::Invalid(_))));
-
-        // Clearing project and milestone succeeds via Some(None), including through JSON deserialization.
-        let json_patch: IssuePatch =
-            serde_json::from_str(r#"{"project":null,"milestone":null}"#).unwrap();
-        let (cleared, _) = store.update_issue(&issue.id, &json_patch, 1_250).unwrap();
-        assert_eq!(cleared.project, None);
-        assert_eq!(cleared.milestone, None);
-
-        // Self-parent is refused.
-        let self_parent = store.update_issue(
-            &issue.id,
-            &IssuePatch {
-                parent: Some(Some(issue.id.clone())),
-                ..IssuePatch::default()
-            },
-            1_300,
-        );
-        assert!(matches!(self_parent, Err(WorkError::Invalid(_))));
-    }
-
-    #[test]
-    fn links_validate_kinds_refuse_self_links_and_query_by_project() {
-        let store = Store::in_memory().unwrap();
-        let project = store.create_project("Plan", "", "", "sam", 1_000).unwrap();
-        let a = store
-            .create_issue_in(
-                &IssueDraft {
-                    title: "A",
-                    project: Some(&project.id),
-                    ..IssueDraft::default()
-                },
-                1_000,
-            )
-            .unwrap();
-        let b = store.create_issue("B", "", 1_000).unwrap();
-
-        assert!(matches!(
-            store.add_link(&a.id, &a.id, LinkKind::Blocks),
-            Err(WorkError::Invalid(_))
-        ));
-        assert!(matches!(
-            LinkKind::parse("depends_on"),
-            Err(WorkError::Invalid(_))
-        ));
-
-        let link = store.add_link(&a.id, &b.id, LinkKind::Blocks).unwrap();
-        assert_eq!(link.kind, LinkKind::Blocks);
-        assert!(matches!(
-            store.add_link(&a.id, &b.id, LinkKind::Blocks),
-            Err(WorkError::Conflict(_))
-        ));
-
-        assert_eq!(store.links_for_issue(&a.id).unwrap(), vec![link.clone()]);
-        assert_eq!(store.links_for_issue(&b.id).unwrap(), vec![link.clone()]);
-        assert_eq!(store.links_for_project(&project.id).unwrap(), vec![link]);
-
-        store.remove_link(&a.id, &b.id, LinkKind::Blocks).unwrap();
-        assert!(store.links_for_issue(&a.id).unwrap().is_empty());
-        assert!(matches!(
-            store.remove_link(&a.id, &b.id, LinkKind::Blocks),
+            store.revoke_agent("missing"),
             Err(WorkError::NotFound(_))
         ));
     }
 
     #[test]
-    fn attachments_and_events_are_recorded_and_listed() {
+    fn projects_archive_unarchive_and_filter() {
         let store = Store::in_memory().unwrap();
-        let project = store.create_project("Plan", "", "", "sam", 1_000).unwrap();
-        let issue = store
-            .create_issue_in(
-                &IssueDraft {
-                    title: "Doc task",
-                    project: Some(&project.id),
-                    ..IssueDraft::default()
-                },
-                1_000,
-            )
+        let project = store
+            .create_project("Archivable", "", "", "alice", 1_000)
             .unwrap();
-
-        let att = store
-            .attach_url(&issue.id, "https://example.test/spec", "Spec", "sam", 1_050)
-            .unwrap();
-        assert!(matches!(
-            store.attach_url(&issue.id, "https://example.test/spec", "Dup", "sam", 1_060),
-            Err(WorkError::Conflict(_))
-        ));
-        assert_eq!(store.attachments(&issue.id).unwrap().len(), 1);
-        store.detach_url(&issue.id, att.id).unwrap();
-        assert!(store.attachments(&issue.id).unwrap().is_empty());
-
-        let detail = serde_json::json!({ "from": "todo", "to": "in_progress" });
-        let event = store
-            .record_event(
-                Some(&project.id),
-                Some(&issue.id),
-                "builder",
-                "state_changed",
-                &detail,
-                1_100,
-            )
-            .unwrap();
-        assert_eq!(event.detail, detail);
-        assert_eq!(
-            store.events_for_project(&project.id).unwrap(),
-            vec![event.clone()]
-        );
-        assert_eq!(store.events_for_issue(&issue.id).unwrap(), vec![event]);
-    }
-
-    #[test]
-    fn projects_and_issues_archive_unarchive_and_filter_properly() {
-        let store = Store::in_memory().unwrap();
-        let p_active = store
-            .create_project("Active", "", "", "sam", 1_000)
-            .unwrap();
-        let p_arch = store.create_project("Old", "", "", "sam", 1_010).unwrap();
-
-        let i_active = store
-            .create_issue_in(
-                &IssueDraft {
-                    title: "Open",
-                    project: Some(&p_active.id),
-                    ..IssueDraft::default()
-                },
-                1_020,
-            )
-            .unwrap();
-        let i_arch = store
-            .create_issue_in(
-                &IssueDraft {
-                    title: "Hidden",
-                    project: Some(&p_active.id),
-                    ..IssueDraft::default()
-                },
-                1_030,
-            )
-            .unwrap();
-
-        // Archive and unarchive project.
-        let archived_p = store
-            .set_project_archived(&p_arch.id, true, "sam", 1_100)
-            .unwrap();
-        assert_eq!(archived_p.archived_at, Some(1_100));
         assert_eq!(store.projects().unwrap().len(), 1);
-        assert_eq!(store.projects().unwrap()[0].id, p_active.id);
-        assert_eq!(store.projects_filtered(true).unwrap().len(), 2);
-        assert_eq!(
-            store
-                .events_for_project(&p_arch.id)
-                .unwrap()
-                .last()
-                .unwrap()
-                .kind,
-            "project_archived"
-        );
-
-        let restored_p = store
-            .set_project_archived(&p_arch.id, false, "sam", 1_150)
+        store
+            .set_project_archived(&project.id, true, "alice", 1_010)
             .unwrap();
-        assert_eq!(restored_p.archived_at, None);
-        assert_eq!(store.projects().unwrap().len(), 2);
-        assert_eq!(
-            store
-                .events_for_project(&p_arch.id)
-                .unwrap()
-                .last()
-                .unwrap()
-                .kind,
-            "project_unarchived"
-        );
-
-        // Archive and unarchive issue.
-        let archived_i = store
-            .set_issue_archived(&i_arch.id, true, "sam", 1_200)
+        assert_eq!(store.projects().unwrap().len(), 0);
+        assert_eq!(store.projects_filtered(true).unwrap().len(), 1);
+        store
+            .set_project_archived(&project.id, false, "alice", 1_020)
             .unwrap();
-        assert_eq!(archived_i.archived_at, Some(1_200));
-        assert_eq!(store.issues().unwrap().len(), 1);
-        assert_eq!(store.issues().unwrap()[0].id, i_active.id);
-        assert_eq!(store.issues_filtered(true).unwrap().len(), 2);
-        assert_eq!(store.project_issues(&p_active.id).unwrap().len(), 1);
-        assert_eq!(
-            store
-                .project_issues_filtered(&p_active.id, true)
-                .unwrap()
-                .len(),
-            2
-        );
-        assert_eq!(
-            store
-                .events_for_issue(&i_arch.id)
-                .unwrap()
-                .last()
-                .unwrap()
-                .kind,
-            "issue_archived"
-        );
-
-        let restored_i = store
-            .set_issue_archived(&i_arch.id, false, "sam", 1_250)
-            .unwrap();
-        assert_eq!(restored_i.archived_at, None);
-        assert_eq!(store.issues().unwrap().len(), 2);
-        assert_eq!(
-            store
-                .events_for_issue(&i_arch.id)
-                .unwrap()
-                .last()
-                .unwrap()
-                .kind,
-            "issue_unarchived"
-        );
-    }
-
-    #[test]
-    fn archive_done_issues_handles_project_scope_and_global_scope() {
-        let store = Store::in_memory().unwrap();
-        let p1 = store.create_project("P1", "", "", "sam", 1_000).unwrap();
-        let p2 = store.create_project("P2", "", "", "sam", 1_000).unwrap();
-
-        let p1_todo = store
-            .create_issue_in(
-                &IssueDraft {
-                    title: "P1 todo",
-                    project: Some(&p1.id),
-                    state: Some(IssueState::Todo),
-                    ..IssueDraft::default()
-                },
-                1_000,
-            )
-            .unwrap();
-        let p1_done = store
-            .create_issue_in(
-                &IssueDraft {
-                    title: "P1 done",
-                    project: Some(&p1.id),
-                    state: Some(IssueState::Done),
-                    ..IssueDraft::default()
-                },
-                1_010,
-            )
-            .unwrap();
-        let p1_canceled = store
-            .create_issue_in(
-                &IssueDraft {
-                    title: "P1 canceled",
-                    project: Some(&p1.id),
-                    state: Some(IssueState::Canceled),
-                    ..IssueDraft::default()
-                },
-                1_020,
-            )
-            .unwrap();
-        let p2_done = store
-            .create_issue_in(
-                &IssueDraft {
-                    title: "P2 done",
-                    project: Some(&p2.id),
-                    state: Some(IssueState::Done),
-                    ..IssueDraft::default()
-                },
-                1_030,
-            )
-            .unwrap();
-        let global_canceled = store
-            .create_issue_in(
-                &IssueDraft {
-                    title: "Global canceled",
-                    state: Some(IssueState::Canceled),
-                    ..IssueDraft::default()
-                },
-                1_040,
-            )
-            .unwrap();
-
-        // Scoped to p1: archives p1_done and p1_canceled only.
-        let archived_p1 = store
-            .archive_done_issues(Some(&p1.id), "sam", 1_100)
-            .unwrap();
-        let p1_ids: Vec<_> = archived_p1.iter().map(|i| i.id.as_str()).collect();
-        assert_eq!(p1_ids, vec![p1_done.id.as_str(), p1_canceled.id.as_str()]);
-        assert!(archived_p1.iter().all(|i| i.archived_at == Some(1_100)));
-        assert_eq!(store.project_issues(&p1.id).unwrap().len(), 1);
-        assert_eq!(store.project_issues(&p1.id).unwrap()[0].id, p1_todo.id);
-        assert_eq!(store.project_issues(&p2.id).unwrap().len(), 1);
-
-        // Global: archives p2_done and global_canceled, skipping already-archived p1 issues and p1_todo.
-        let archived_all = store.archive_done_issues(None, "sam", 1_200).unwrap();
-        let all_ids: Vec<_> = archived_all.iter().map(|i| i.id.as_str()).collect();
-        assert_eq!(
-            all_ids,
-            vec![p2_done.id.as_str(), global_canceled.id.as_str()]
-        );
-        assert_eq!(store.issues().unwrap().len(), 1);
-        assert_eq!(store.issues().unwrap()[0].id, p1_todo.id);
-        assert_eq!(store.issues_filtered(true).unwrap().len(), 5);
-
-        assert_eq!(
-            store
-                .events_for_issue(&p2_done.id)
-                .unwrap()
-                .last()
-                .unwrap()
-                .kind,
-            "issue_archived"
-        );
-    }
-
-    #[test]
-    fn project_repo_and_default_branch_persist_trim_and_default_to_main() {
-        let store = Store::in_memory().unwrap();
-        let default_proj = store
-            .create_project("Default Branch", "", "", "sam", 1_000)
-            .unwrap();
-        assert_eq!(default_proj.repo, None);
-        assert_eq!(default_proj.default_branch, "main");
-
-        let with_repo = store
-            .create_project_with_repo(
-                "With Repo",
-                "",
-                "",
-                Some("  phin-tech/infinite-monkeys  "),
-                Some("  develop  "),
-                "sam",
-                1_010,
-            )
-            .unwrap();
-        assert_eq!(
-            with_repo.repo.as_deref(),
-            Some("phin-tech/infinite-monkeys")
-        );
-        assert_eq!(with_repo.default_branch, "develop");
-
-        // Omitting repo/default_branch in ProjectPatch JSON preserves existing values.
-        let partial: ProjectPatch = serde_json::from_str(r#"{"summary":"Updated"}"#).unwrap();
-        let preserved = store
-            .update_project(&with_repo.id, &partial, 1_020)
-            .unwrap();
-        assert_eq!(preserved.summary, "Updated");
-        assert_eq!(
-            preserved.repo.as_deref(),
-            Some("phin-tech/infinite-monkeys")
-        );
-        assert_eq!(preserved.default_branch, "develop");
-
-        // Empty repo clears to None; empty default_branch falls back to "main".
-        let cleared = store
-            .update_project(
-                &with_repo.id,
-                &ProjectPatch {
-                    repo: Some("   ".to_string()),
-                    default_branch: Some("".to_string()),
-                    ..ProjectPatch::default()
-                },
-                1_030,
-            )
-            .unwrap();
-        assert_eq!(cleared.repo, None);
-        assert_eq!(cleared.default_branch, "main");
-
-        let set_again = store
-            .update_project(
-                &with_repo.id,
-                &ProjectPatch {
-                    repo: Some("https://github.com/phin-tech/corkboard".to_string()),
-                    default_branch: Some("trunk".to_string()),
-                    ..ProjectPatch::default()
-                },
-                1_040,
-            )
-            .unwrap();
-        assert_eq!(
-            set_again.repo.as_deref(),
-            Some("https://github.com/phin-tech/corkboard")
-        );
-        assert_eq!(set_again.default_branch, "trunk");
+        assert_eq!(store.projects().unwrap().len(), 1);
     }
 
     #[test]
@@ -4532,54 +2417,6 @@ mod tests {
     }
 
     #[test]
-    fn migrate_v14_adds_build_agent_and_backfills_default_roles() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
-        conn.execute_batch(BASELINE_SCHEMA).unwrap();
-        migrate_v2(&mut conn).unwrap();
-        migrate_v3(&mut conn).unwrap();
-        migrate_v4(&mut conn).unwrap();
-        migrate_v5(&mut conn).unwrap();
-        migrate_v6(&mut conn).unwrap();
-        migrate_v7(&mut conn).unwrap();
-        migrate_v8(&mut conn).unwrap();
-        migrate_v9(&mut conn).unwrap();
-        migrate_v10(&mut conn).unwrap();
-        migrate_v11(&mut conn).unwrap();
-        migrate_v12(&mut conn).unwrap();
-        migrate_v13(&mut conn).unwrap();
-
-        // Seed a legacy v13 project and a default-review agent profile.
-        conn.execute(
-            "INSERT INTO projects (id, name, created_at, updated_at) VALUES ('PRJ-1', 'Legacy', 1, 1)",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO agent_profiles (id, label, agent, is_default_review, created_at, updated_at)
-             VALUES ('PRF-1', 'Reviewer', 'claude', 1, 1, 1)",
-            [],
-        )
-        .unwrap();
-
-        let store = Store::with_sqlite(conn).unwrap();
-        let v: i64 = store
-            .db()
-            .query_row("PRAGMA user_version", &[], |row| row.get_i64(0))
-            .unwrap();
-        assert_eq!(v, 20);
-
-        let proj = store.project("PRJ-1").unwrap();
-        assert_eq!(proj.build_agent, None);
-        assert!(!proj.auto_advance);
-
-        let profile = store.agent_profile("PRF-1").unwrap();
-        assert!(profile.is_default_review);
-        assert!(!profile.is_default_build);
-        assert_eq!(profile.default_roles, vec!["plan_review".to_string()]);
-    }
-
-    #[test]
     fn agent_profile_multi_role_exclusivity_and_lookup() {
         let store = Store::in_memory().unwrap();
 
@@ -4590,7 +2427,11 @@ mod tests {
                     agent: "claude".to_string(),
                     is_default_review: true,
                     is_default_build: true,
-                    default_roles: vec!["BUILD".to_string(), "triage".to_string(), "triage".to_string()],
+                    default_roles: vec![
+                        "BUILD".to_string(),
+                        "triage".to_string(),
+                        "triage".to_string(),
+                    ],
                     ..NewAgentProfile::default()
                 },
                 100,

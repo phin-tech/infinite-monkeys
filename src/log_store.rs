@@ -10,8 +10,12 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub trait LogStore: Send + Sync {
-    fn append(&self, run_id: &str, full_lines: &[String], new_lines: &[String])
-        -> Result<(), String>;
+    fn append(
+        &self,
+        run_id: &str,
+        full_lines: &[String],
+        new_lines: &[String],
+    ) -> Result<(), String>;
     fn read_after(&self, run_id: &str, after_seq: u64) -> Result<(Vec<Value>, u64), String>;
 }
 
@@ -152,7 +156,9 @@ impl S3LogStore {
             .map_err(|_| "missing MONKEYS_LOG_S3_ACCESS_KEY or AWS_ACCESS_KEY_ID".to_string())?;
         let secret_key = env::var("MONKEYS_LOG_S3_SECRET_KEY")
             .or_else(|_| env::var("AWS_SECRET_ACCESS_KEY"))
-            .map_err(|_| "missing MONKEYS_LOG_S3_SECRET_KEY or AWS_SECRET_ACCESS_KEY".to_string())?;
+            .map_err(|_| {
+                "missing MONKEYS_LOG_S3_SECRET_KEY or AWS_SECRET_ACCESS_KEY".to_string()
+            })?;
         Ok(Self {
             bucket,
             region,

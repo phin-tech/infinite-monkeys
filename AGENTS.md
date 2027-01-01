@@ -19,6 +19,7 @@
 
 ## Verification
 
+- **Always add a regression test** for every bug fix or behavior change (covering the failing case before or alongside the fix) and run the relevant test suite before finishing.
 - Backend: `cargo test --lib && cargo clippy --all-targets -- -D warnings`
 - Web UI: `npm --prefix web run check && npm --prefix web run build`
 - Herdr mod: `node --test workers/herdr/infinite-monkeys/model.test.mjs && herdr-app check ~/.config/herdr-app/mods/infinite-monkeys`

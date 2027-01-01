@@ -1,4 +1,4 @@
-import type { IssueState, RunOutcome, StepKind } from "../../lib/types";
+import type { ProjectStatusValue, RunOutcome, StepKind } from "../../lib/types";
 
 export interface StepVisualRunState {
   className: string;
@@ -19,7 +19,6 @@ export interface WorkflowStepNodeData extends Record<string, unknown> {
   checkLabel: string;
   subWorkflowLabel: string;
   agentName: string;
-  enterState: IssueState | "";
   isEntry: boolean;
   isSelected: boolean;
   readOnly: boolean;
@@ -48,7 +47,7 @@ export interface WorkflowEdgeData extends Record<string, unknown> {
   edgeIndex: number;
   primaryText: string;
   onOutcome: RunOutcome;
-  setState: IssueState | "";
+  setProjectStatus: ProjectStatusValue | "";
   colorClass: EdgeColorClass;
   isLoopBack: boolean;
   loopLane: number;
