@@ -1,6 +1,50 @@
 # Infinite Monkeys
 
-Plan, schedule, and multi-agent workflow server written in Rust (`monkeys` binary, Apache-2.0).
+Plan, schedule, and multi-agent workflow server & macOS desktop app written in Rust (`monkeys` binary, Apache-2.0).
+
+## Install the macOS App
+
+Infinite Monkeys ships as a **signed and Apple-notarized** macOS desktop app with an embedded local server and built-in worker manager:
+
+1. Download **`Infinite Monkeys_0.2.0_aarch64.dmg`** from the [latest GitHub Release](https://github.com/phin-tech/infinite-monkeys/releases/latest).
+2. Open the `.dmg` and drag **Infinite Monkeys.app** into your **Applications** folder.
+3. Launch **Infinite Monkeys** from Applications (or Spotlight).
+
+> **Tip:** To also use the `monkeys` CLI from your terminal, build and copy it to `~/.local/bin/monkeys` (or run `cargo install --path .`).
+
+## Getting Started Tutorial
+
+On first launch (or anytime via **Settings → Run Onboarding Wizard**), the guided wizard walks you through setting up your local agents, worker, and a zero-cost multi-step demo run.
+
+### 1. Detect Available Agents
+
+The wizard scans your `PATH` and common tool directories (`~/.local/bin`, `~/.bun/bin`, `~/.cargo/bin`, `/opt/homebrew/bin`, etc.) for supported coding agent CLIs (`claude`, `codex`, `gemini`, `agy`, `omp`, `opencode`, `cursor-agent`).
+
+![Detect Available Agents](docs/screenshots/onboarding-agents.png)
+
+### 2. Choose a Style & Install Presets
+
+**Agent Types** define how to invoke each CLI binary; **Presets (Agent Profiles)** bind an agent type to a role (`build`, `plan_review`, `code_review`) with permission and effort settings. Pick a style (*Balanced Team*, *All Detected Builders*, or *Review-Only*) and install the matching presets in one click.
+
+![Install Agent Presets](docs/screenshots/onboarding-presets.png)
+
+### 3. Launch a Local Worker
+
+The server manages plans and queues runs; a **Worker** claims queued runs and executes agents in your real shell. In the macOS app, click **Start Local Worker Now** and optionally enable **Launch local worker automatically on app startup**. (In web-only mode, copy and run the `monkeys worker` command.)
+
+![Launch Local Worker](docs/screenshots/onboarding-worker.png)
+
+### 4. Run the Multi-Step Demo (Zero Tokens)
+
+Click **Run Multi-Step Demo** to execute a real 3-step workflow (**1. Draft Plan → 2. Implement Changes → 3. Code Review**) using the built-in deterministic `monkeys demo-agent` — no API keys or GitHub repo required.
+
+![Multi-Step Demo Run](docs/screenshots/onboarding-demo.png)
+
+Click **Open Live Run in Workflows** to inspect the visual workflow graph, step transitions, and live run logs in the **Workflows** tab:
+
+![Live Workflows Canvas](docs/screenshots/workflows-live.png)
+
+When you're done exploring, click **Clean up demo data** in the wizard to remove the sample workflow and project.
 
 ## Features
 
