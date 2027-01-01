@@ -46,6 +46,28 @@ Click **Open Live Run in Workflows** to inspect the visual workflow graph, step 
 
 When you're done exploring, click **Clean up demo data** in the wizard to remove the sample workflow and project.
 
+## Building & Running a Spec (End-to-End)
+
+Once your presets and worker are ready, the core Infinite Monkeys loop is **Author Spec → Approve → Run Workflow**:
+
+### 1. Author & Review a Spec
+
+Create a new Plan in the **Plans** tab with a Markdown spec, target repository, default branch, and acceptance criteria. You can iterate on the spec with an interactive agent or reviewer until it's ready to ship.
+
+![Author and Review a Plan Spec](docs/screenshots/plan-spec.png)
+
+### 2. Approve & Launch the Build
+
+Approve the plan and click **Start Build** (or launch a workflow against it). Your local worker claims each step in order and streams live progress in the **Execution** tab.
+
+![Live Plan Execution Pipeline](docs/screenshots/plan-running.png)
+
+### 3. Inspect the Completed Workflow Run
+
+Follow the full multi-step graph, per-step outcomes, and run logs in **Workflows** (or drill into individual runs in **Runs**).
+
+![Completed Multi-Step Workflow Run](docs/screenshots/plan-completed.png)
+
 ## Features
 
 - **Plans** — Author project DAGs with milestones, `blocked_by` dependencies, checkbox acceptance criteria, reviewer approval gates, and readiness/bottleneck exports.
